@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "claw_nx",
+  "project_id": "0e867cc4-9c21-47b2-90a7-65ae25dba305"
+}

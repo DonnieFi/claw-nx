@@ -1,0 +1,111 @@
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+dist/
+coverage/
+.turbo/
+.next/
+.cache/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.eggs/
+htmlcov/
+.coverage
+.tox/
+
+# C / C++ / QNX build
+build/
+build-*/
+*.o
+*.a
+*.obj
+*.elf
+*.bin
+*.map
+*.sym
+*.img
+*.ifs
+*.qnx
+x86/
+x86_64/
+aarch64le/
+armle-v7/
+nto-*/
+
+# ESP-IDF / embedded
+managed_components/
+sdkconfig
+sdkconfig.old
+sdkconfig.*.old
+sdkconfig.h
+compile_commands.json
+flasher_args.json
+flash_args
+
+# IDE / editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.user
+*.user.*
+.qmlproject.user
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Secrets and local env
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.p8
+*.der
+*.jks
+*.keystore
+*credentials*.json
+*secrets*.json
+
+# Logs and local databases
+*.log
+*.sqlite
+*.sqlite-*
+*.db
+
+# Beads / Dolt internals (config, metadata, and issues.jsonl may be committed)
+.dolt/
+.beads-credential-key
+.beads/proxieddb/
+.beads/embeddeddolt/
+.beads/backup/
+.beads/hooks/
+.beads/interactions.jsonl
+.beads/last-touched
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
