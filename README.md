@@ -10,67 +10,81 @@
 [![ESP32](https://img.shields.io/badge/ESP32-Claw%20Buoy-blue?style=flat-square)](https://github.com/DonnieFi/claw-buoy)
 [![Raspberry Pi](https://img.shields.io/badge/Raspberry%20Pi-4-C51A4A?style=flat-square&logo=raspberry-pi)](https://www.raspberrypi.com/)
 
-**QNX turns non-native microcontrollers and ESP-class devices into participants in the OpenClaw ecosystem.**
+**QNX connects the devices. OpenClaw connects the possibilities.**
 
-OpenClaw is the flexible agent layer. Most of the interesting physical nodes (ESP32 Claw Buoy, ESP8266 modules, simple sensor boards) are not native OpenClaw citizens. QNX on the Pi sits in the middle as the real-time fabric: it talks directly to those microcontrollers over UART/GPIO, handles sensor timing and local logging with hard guarantees, and can force safe states or overrides without waiting for the agent. When OpenClaw is available it can still see the data and drive higher-level behavior; when it isn’t, QNX keeps the system continuous.
+claw-nx is a home-device orchestrator pairing QNX 8.0 with [OpenClaw](https://github.com/openclaw/openclaw). QNX brings additional sensors and microcontrollers into the agent's world, coordinates devices locally, and executes explicit rules without an LLM call. OpenClaw adds service integrations, conversation, reasoning, and personality.
 
-![claw-nx banner](banner.png)
+[Claw Buoy](https://github.com/DonnieFi/claw-buoy), an ESP32 touchscreen companion, gives that partnership a face: lobster Dex mascots that react to the house and carry messages between rooms.
+
+**Status:** architecture and implementation roadmap. The existing Claw Buoy is a separate working prototype; QNX orchestration, direct Buoy control, and the OpenClaw adapter described below are planned, not implemented here yet.
+
+## Each makes the other more capable
+
+An ESP8266 with a DHT11 is not an OpenClaw node in this setup. A QNX adapter makes its observations available alongside an existing Buoy's readings. QNX can use both to coordinate local behavior; OpenClaw can query them, explain events, and connect those events to external services.
+
+In the other direction, OpenClaw gives the QNX-managed devices access to configured integrations such as Discord and Home Assistant lighting. Local collection, rules, acknowledgment, and default mascot behavior continue without the agent. Network-dependent actions retain their network dependencies.
+
+| Component | Responsibility |
+| --- | --- |
+| ESP8266 + DHT11 | Additional room temperature/humidity observations |
+| QNX Pi | Device adapters, live state, timed rules, alert lifecycle, local coordination, durable event outbox |
+| Claw Buoys | Local display, lobster characters, touch acknowledgment; existing OpenClaw features |
+| OpenClaw adapter | Device inventory, state/history projection, validated requests and agent tools |
+| OpenClaw | Conversation, optional generated personality, explanations and service coordination |
+
+## The demo: a room gets too warm
+
+A room sensor reports a sustained temperature condition. QNX immediately sends a built-in lobster alert directly to the Buoys over local Wi-Fi. An acknowledgment on any Buoy updates all of them.
+
+- **First warning:** temperature-and-duration rule fires; a 15-second acknowledgment window begins.
+- **Acknowledged:** displays confirm someone has seen the alert; temperature monitoring continues.
+- **Unacknowledged:** QNX escalates to OpenClaw for a Discord message and a Home Assistant light flash.
+- **Second warning:** a higher-temperature or persistent-temperature rule dispatches all configured alert paths without another acknowledgment wait.
+- **Cooling:** sustained cooling below a recovery threshold restores normal displays automatically. Missing readings produce an unavailable state rather than a recovery.
+
+OpenClaw can supply an expressive lobster response within a 15-second personality deadline. The local presentation is already visible. QNX rejects late responses that no longer match the active event. Cached characters and routine rules need no LLM tokens; generating fresh personality does.
+
+Finally, ask OpenClaw: **“What happened in that room?”** Its adapter should expose the readings, acknowledgment, escalation, and recovery as queryable evidence.
+
+This is an environmental-alert demonstration. Temperature does not establish whether an unconnected heater is switched on. Acknowledgment confirms receipt, not safety.
+
+## Two paths, one event
+
+```text
+ESP8266 + DHT11 ── observations ──> QNX Pi
+                                     │
+                    ┌────────────────┴─────────────────┐
+                    ▼                                  ▼
+            Direct local Wi-Fi                  OpenClaw adapter
+              Claw Buoys                        state + event history
+          mascot / acknowledgment                      │
+                    │                               OpenClaw
+                    └──────────> QNX             /      |       \
+                                            Discord  HA lights  reasoning
+```
+
+The local alert path bypasses the OpenClaw gateway. QNX owns decisions and deadlines; Wi-Fi delivery and remote services have variable latency. The demo will measure detection, display, acknowledgment and service delivery separately rather than claim unproven end-to-end guarantees.
+
+QNX buffers upstream events during disconnection. On recovery the adapter reconciles current state and history without replaying obsolete light flashes or messages. Agent requests carry event identity, revision and expiry.
+
+## Build scope
+
+Start with one Raspberry Pi running QNX 8.0, one ESP8266/DHT11 sensor and the assembled Office Buoy. Add a second Buoy to demonstrate cross-room acknowledgment; the intended home setup has two or three. The Pi's QNX image, networking support and device transports must be validated before implementation.
+
+The implementation is tracked in Beads under **`claw-nx-pxl`**: target validation, protocol contracts, sensor integration, direct Buoy control, QNX lifecycle, OpenClaw adapter, service/personality integration and demonstration evidence. Run `bd ready` for actionable work.
 
 ## QNX Global Hackathon 2026
 
-Entry for the [QNX Global Hackathon: The power to shape the world](https://qnx.devpost.com/).
+Built for the [QNX Global Hackathon](https://qnx.devpost.com/), with a published submission deadline of **December 15, 2026, 2 p.m. EST**. Planned category: **Robotics & Medical**, emphasizing local timing and reliability; final fit depends on the working implementation.
 
-- **Deadline**: December 15, 2026, 2:00 pm EST
-- **Platform**: QNX SDP 8.0 (QNX Everywhere), free for non-commercial use
-- **Prize pool**: $50,000 across categories
+The submission will need reproducible QNX 8.0 build/run instructions, a public open-source repository, and a public demonstration video under three minutes. See the [official rules](https://qnx.devpost.com/rules).
 
-### Categories (streams)
+Our engineering goals are visible QNX execution and timing evidence, a reusable OpenClaw integration, clear device contracts, and a complete interaction with personality. Any simulated input or accelerated footage will be labeled.
 
-- Robotics & Medical — real-time applications where timing, safety, or reliability is critical
-- Automotive & Mobility — software-defined vehicle and other mobility applications
-- Low-level Software — board support components or device drivers (QNX DDK)
-- Developer Tooling & Host Tools — tools that make building for QNX easier
-- Open-Source Contribution & Ports — porting existing open-source projects or contributing upstream
+## Design and research
 
-claw-nx targets the Robotics & Medical and Low-level Software streams by giving OpenClaw a deterministic real-time foundation and a bridge for non-native microcontroller nodes.
+- [Architecture](docs/architecture.md)
+- [Home Assistant and ESPHome lessons](doc/home-assistant-esphome-research.md)
+- [OpenClaw adapter and storage recommendation](doc/openclaw-adapter-research.md)
 
-## Layers
-
-![layers](layers.png)
-
-| Layer | Owns | Depends on |
-|-------|------|------------|
-| OpenClaw | Adaptive reasoning, external data, screen suggestions | Network + LLM (optional) |
-| QNX | Sensor timing, local log, fault/override decisions | Nothing external |
-| ESP (Claw Buoy or 8266) | Physical UI and sensors | UART or Wi-Fi to the layers above |
-
-## Data flow
-
-![dataflow](dataflow.png)
-
-DHT11 → QNX (log + decide) →  
-- Deterministic path: screen / LED (no tokens, continuity)  
-- Bridge path: UART → ESP8266 → OpenClaw (when available)
-
-## Scenarios
-
-![scenarios](scenarios.png)
-
-1. **Normal** — sensor → QNX → OpenClaw → screen  
-2. **Fault** — QNX asserts immediately and forces safe state  
-3. **Agent offline** — QNX continues alone; bridge goes quiet  
-4. **Bridge** — ESP8266 (not a native OpenClaw node) still participates via QNX
-
-## Hardware
-
-- Raspberry Pi 4 (2 GB+ supported; 1 GB not officially supported) running QNX Everywhere QSTI, headless  
-- DHT11 on GPIO  
-- ESP8266 as UART bridge  
-- Claw Buoy (ESP32 + screen) as the native OpenClaw node  
-
-Local tree: `/mnt/adata/opt/claw-nx`  
-Work tracked with Beads.
-
-## Status
-
-Early scaffolding for the QNX Global Hackathon.
+Project-owned code is [MIT licensed](LICENSE). Claw Buoy and upstream dependencies retain their own licenses.

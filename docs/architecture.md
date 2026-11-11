@@ -1,23 +1,27 @@
 # claw-nx architecture
 
-claw-nx puts QNX 8.0 on a Raspberry Pi as a real-time layer beside OpenClaw. The Pi is responsible for work that should not depend on best-effort Linux userspace timing: sensor sampling, fault detection, and overrides when a node or link fails.
+Status: proposed architecture, not a description of implemented QNX code. The README is the product overview; cited research is in ../doc/.
 
-This is the intended shape of the QNX Global Hackathon entry. It is not a description of running code yet.
+## Ownership
 
-## Layers
+One QNX Pi orchestrates room devices. ESP8266 firmware acquires DHT11 observations; QNX adapters normalize them alongside Claw Buoy observations. QNX owns current device/alert state, local rule evaluation, monotonic deadlines, acknowledgment fanout, recovery and a bounded durable upstream outbox. Network and disk work must not block the rule execution path.
 
-**QNX on the Pi.** A QNX process owns deterministic I/O. Direct DHT11 handling lives here so temperature and humidity are sampled on a known schedule, with missed or out-of-range readings treated as faults rather than dropped quietly.
+Claw Buoy retains its existing OpenClaw connection and gains an independent authenticated local interface for QNX alerts and acknowledgment. This firmware work must be validated on physical hardware; no direct listener was identified during initial inspection. Transport remains a design decision.
 
-**ESP8266 bridge.** A small Wi-Fi bridge carries telemetry and commands between the QNX layer and the existing OpenClaw node network, including ESP OpenClaw Node style devices. The bridge is a transport, not a second source of truth for sensor state.
+An OpenClaw-side adapter maintains device inventory, latest state and event history, preferably with plugin-owned SQLite if the host runtime supports it. It exposes agent tools and service coordination without invoking a model for every sample. QNX remains authoritative for the physical alert lifecycle. Do not modify OpenClaw internal database schemas.
 
-**Claw Buoy continuity.** Claw Buoy remains the desk-side OpenClaw companion (screen, mascot, and its own environmental reading). claw-nx should interoperate with that world instead of replacing it. Shared events and health should stay meaningful if the buoy, a node, or the Pi is offline.
+## Alert lifecycle
 
-**Fault overrides.** When the DHT11, the bridge, a node, or the OpenClaw gateway fails or goes silent, the QNX layer applies explicit overrides: fail the reading, hold last-known only where that is safe, and surface the fault. Silent fallback is not the design.
+A configured temperature/duration condition raises warning one, displays a local mascot immediately, and starts a 15-second acknowledgment window. Acknowledgment from any Buoy updates all Buoys and does not clear the underlying condition. An unacknowledged warning escalates upstream. A higher-temperature/duration or persistent-temperature rule raises warning two and dispatches all paths without an acknowledgment wait. Sustained cooling below a lower recovery threshold clears the alert automatically. Exact thresholds and durations remain configurable and undecided. Sensor silence is unavailable, never cooling.
 
-## Intended tree
+Telemetry reaches the adapter independently of agent invocation. Optional fresh personality generation has a 15-second real deadline, configurable to three seconds in labeled demo mode. Local defaults are immediate. Revision and expiry checks prevent late agent output from replacing a newer alert or recovered state. Routine cached/local presentation does not consume model tokens; fresh generation does.
 
-- `qnx/` — QNX applications and Raspberry Pi image work
-- `bridge/` — ESP8266 bridge firmware
-- `docs/` — architecture and later design notes
+## Contracts and recovery
 
-OpenClaw itself, Claw Buoy, and ESP OpenClaw Node stay in their own repositories.
+Use stable device/entity IDs, units, observation freshness, event IDs/revisions, bounded messages, authenticated peers, command expiry and application receipts. Sending bytes is distinct from a device applying a command. Duplicate/retried events must not repeat external side effects. Reconnect with an authoritative current snapshot and ordered history; suppress obsolete urgent delivery. Persist enough state for restart recovery and define behavior when storage fills.
+
+## Evidence and limits
+
+Demonstrate unsupported-device enablement, local response, shared acknowledgment, OpenClaw service reach and grounded history queries. Capture measured stage timings and disconnect tests. QNX scheduling does not guarantee wireless delivery bounds. This environmental demonstration cannot infer heater power from temperature, and phone Wi-Fi presence is only a contextual hint.
+
+Hardware baseline: one assembled Office Buoy (ESP32 + AHT20), five available ESP8266 boards, and a planned QNX Pi. A second Buoy can demonstrate cross-room behavior. Confirm Pi image and networking support before committing to transport dependencies.
