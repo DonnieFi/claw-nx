@@ -1,6 +1,6 @@
 # claw-nx architecture
 
-Status: proposed architecture, not a description of implemented QNX code. The README is the product overview; cited research is in ../doc/.
+Status: proposed architecture, not a description of implemented QNX code. The README is the product overview.
 
 ## Ownership
 
