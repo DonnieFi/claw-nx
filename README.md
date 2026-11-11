@@ -18,6 +18,8 @@ claw-nx is a home-device orchestrator pairing QNX 8.0 with [OpenClaw](https://gi
 
 **Status:** architecture and implementation roadmap. The existing Claw Buoy is a separate working prototype; QNX orchestration, direct Buoy control, and the OpenClaw adapter described below are planned, not implemented here yet.
 
+![claw-nx banner](banner.png)
+
 ## Each makes the other more capable
 
 An ESP8266 with a DHT11 is not an OpenClaw node in this setup. A QNX adapter makes its observations available alongside an existing Buoy's readings. QNX can use both to coordinate local behavior; OpenClaw can query them, explain events, and connect those events to external services.
