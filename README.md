@@ -1,5 +1,11 @@
 # claw-nx
 
+[![Stars](https://img.shields.io/github/stars/DonnieFi/claw-nx?style=flat-square&logo=github)](https://github.com/DonnieFi/claw-nx/stargazers)
+[![Forks](https://img.shields.io/github/forks/DonnieFi/claw-nx?style=flat-square&logo=github)](https://github.com/DonnieFi/claw-nx/network/members)
+[![Issues](https://img.shields.io/github/issues/DonnieFi/claw-nx?style=flat-square)](https://github.com/DonnieFi/claw-nx/issues)
+[![License](https://img.shields.io/github/license/DonnieFi/claw-nx?style=flat-square)](https://github.com/DonnieFi/claw-nx)
+[![Hackathon](https://img.shields.io/badge/QNX%20Global%20Hackathon-2026-FF443A?style=flat-square)](https://qnx.devpost.com/)
+
 **QNX turns non-native microcontrollers and ESP-class devices into participants in the OpenClaw ecosystem.**
 
 OpenClaw is the flexible agent layer. Most of the interesting physical nodes (ESP32 Claw Buoy, ESP8266 modules, simple sensor boards) are not native OpenClaw citizens. QNX on the Pi sits in the middle as the real-time fabric: it talks directly to those microcontrollers over UART/GPIO, handles sensor timing and local logging with hard guarantees, and can force safe states or overrides without waiting for the agent. When OpenClaw is available it can still see the data and drive higher-level behavior; when it isn’t, QNX keeps the system continuous.
