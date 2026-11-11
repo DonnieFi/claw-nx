@@ -4,7 +4,7 @@ Status: proposed architecture, not a description of implemented QNX code. The RE
 
 ## Ownership
 
-One QNX Pi orchestrates room devices. ESP8266 firmware acquires DHT11 observations; QNX adapters normalize them alongside Claw Buoy observations. QNX owns current device/alert state, local rule evaluation, monotonic deadlines, acknowledgment fanout, recovery and a bounded durable upstream outbox. Network and disk work must not block the rule execution path.
+One QNX Pi orchestrates room devices. ESP8266 firmware acquires DHT11 observations; QNX adapters normalize them alongside Claw Buoy observations. QNX owns current device/alert state, local rule evaluation, monotonic deadlines, acknowledgment fanout, recovery and a bounded durable upstream outbox. Network and disk work must not block the rule execution path. Use bounded IPC queues with explicit overload behavior, monotonic rule timers, and justified thread priorities. Select QNX-native message passing where it serves these boundaries; a custom resource manager is optional and requires a concrete interface need. Validate behavior under CPU/I/O load and upstream adapter restart, separating local evaluation timing from wireless delivery timing.
 
 Claw Buoy retains its existing OpenClaw connection and gains an independent authenticated local interface for QNX alerts and acknowledgment. This firmware work must be validated on physical hardware; no direct listener was identified during initial inspection. Transport remains a design decision.
 
@@ -25,3 +25,9 @@ Use stable device/entity IDs, units, observation freshness, event IDs/revisions,
 Demonstrate unsupported-device enablement, local response, shared acknowledgment, OpenClaw service reach and grounded history queries. Capture measured stage timings and disconnect tests. QNX scheduling does not guarantee wireless delivery bounds. This environmental demonstration cannot infer heater power from temperature, and phone Wi-Fi presence is only a contextual hint.
 
 Hardware baseline: one assembled Office Buoy (ESP32 + AHT20), five available ESP8266 boards, and a planned QNX Pi. A second Buoy can demonstrate cross-room behavior. Confirm Pi image and networking support before committing to transport dependencies.
+
+## Control tower console
+
+Planned scope: one instrument-panel overview with room telemetry, device rack, active incident/countdown, local and upstream response status, and event timeline; expandable device/incident details. The adapter supplies snapshots and event updates. The console is a projection, never a second alert engine. Display countdowns from authoritative deadlines and reconcile on reconnect. Distinguish device reachability, adapter connectivity, QNX health and observation freshness; an unreachable QNX status is unknown, not proof it stopped executing.
+
+Style: original retro-futurist phosphor instrumentation and lobster Dex portraits, with restrained scanlines and reduced-motion support. Severity must remain readable without color or animation. Verify OpenClaw embedding support before selecting deployment; otherwise serve a companion interface. Track implementation in claw-nx-pxl.11, dependent on adapter task claw-nx-pxl.7. Demonstration integration is optional until core paths work.

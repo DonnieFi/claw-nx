@@ -69,6 +69,14 @@ The local alert path bypasses the OpenClaw gateway. QNX owns decisions and deadl
 
 QNX buffers upstream events during disconnection. On recovery the adapter reconciles current state and history without replaying obsolete light flashes or messages. Agent requests carry event identity, revision and expiry.
 
+## Control tower console
+
+A planned OpenClaw-connected instrument panel will make the partnership visible: room telemetry, a device rack, active warnings with acknowledgment countdowns, local response status, service delivery outcomes, and a chronological event log. Expand a device or incident for details.
+
+The visual direction is an original retro-futurist console: dark charcoal, phosphor-green instrumentation, amber warnings, restrained CRT effects, and lobster Dex portraits. Separate indicators show QNX local-control health and OpenClaw service reach. Stale readings and disconnected views remain explicit.
+
+The console will read the adapter's state and event history; QNX retains rule authority. Embedding inside OpenClaw depends on the installed version's capabilities; a companion web interface is the fallback. This is planned UI, not a working dashboard yet.
+
 ## Build scope
 
 Start with one Raspberry Pi running QNX 8.0, one ESP8266/DHT11 sensor and the assembled Office Buoy. Add a second Buoy to demonstrate cross-room acknowledgment; the intended home setup has two or three. The Pi's QNX image, networking support and device transports must be validated before implementation.
@@ -82,6 +90,10 @@ Built for the [QNX Global Hackathon](https://qnx.devpost.com/), with a published
 The submission will need reproducible QNX 8.0 build/run instructions, a public open-source repository, and a public demonstration video under three minutes. See the [official rules](https://qnx.devpost.com/rules).
 
 Our engineering goals are visible QNX execution and timing evidence, a reusable OpenClaw integration, clear device contracts, and a complete interaction with personality. Any simulated input or accelerated footage will be labeled.
+
+The implementation plan includes deliberate QNX message passing and scheduling choices, with network delivery and logging isolated from alert evaluation. Timing evidence will include load and upstream-disconnection tests. These are planned verification goals, not completed benchmarks.
+
+Reference: [Devpost QNX build session with John Hanam](https://www.youtube.com/watch?v=wED19xeEhUg), particularly the technical implementation discussion around 41 minutes.
 
 ## Design and research
 
