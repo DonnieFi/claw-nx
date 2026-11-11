@@ -109,3 +109,7 @@ Desktop.ini
 *.zip
 *.tar
 *.tar.gz
+
+# Internal planning — local only, do not commit
+**/planning.md
+**/PLANNING.md
