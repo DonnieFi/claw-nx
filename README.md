@@ -86,7 +86,6 @@ Our engineering goals are visible QNX execution and timing evidence, a reusable 
 ## Design and research
 
 - [Architecture](docs/architecture.md)
-- [Home Assistant and ESPHome lessons](doc/home-assistant-esphome-research.md)
 - [OpenClaw adapter and storage recommendation](doc/openclaw-adapter-research.md)
 
 Project-owned code is [MIT licensed](LICENSE). Claw Buoy and upstream dependencies retain their own licenses.

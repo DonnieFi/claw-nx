@@ -113,3 +113,7 @@ Desktop.ini
 # Internal planning — local only, do not commit
 **/planning.md
 **/PLANNING.md
+
+# Local comparative research
+/doc/home-assistant-esphome-research.local.md
+/doc/claw-nx-session-export.md

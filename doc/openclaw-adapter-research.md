@@ -1,6 +1,6 @@
 # OpenClaw adapter and storage recommendation
 
-Research date: 2026-11-10. Recommendations are proposed architecture, not verified implementation. Companion: home-assistant-esphome-research.md.
+Research date: 2026-11-10. Recommendations are proposed architecture, not verified implementation.
 
 ## Findings from primary sources
 
