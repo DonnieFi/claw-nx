@@ -5,6 +5,10 @@
 [![Issues](https://img.shields.io/github/issues/DonnieFi/claw-nx?style=flat-square)](https://github.com/DonnieFi/claw-nx/issues)
 [![License](https://img.shields.io/github/license/DonnieFi/claw-nx?style=flat-square)](https://github.com/DonnieFi/claw-nx)
 [![Hackathon](https://img.shields.io/badge/QNX%20Global%20Hackathon-2026-FF443A?style=flat-square)](https://qnx.devpost.com/)
+[![OpenClaw](https://img.shields.io/badge/OpenClaw-family-FF443A?style=flat-square)](https://github.com/openclaw/openclaw)
+[![QNX](https://img.shields.io/badge/QNX-8.0-black?style=flat-square)](https://www.qnx.com/)
+[![ESP32](https://img.shields.io/badge/ESP32-Claw%20Buoy-blue?style=flat-square)](https://github.com/DonnieFi/claw-buoy)
+[![Raspberry Pi](https://img.shields.io/badge/Raspberry%20Pi-4-C51A4A?style=flat-square&logo=raspberry-pi)](https://www.raspberrypi.com/)
 
 **QNX turns non-native microcontrollers and ESP-class devices into participants in the OpenClaw ecosystem.**
 
