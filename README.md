@@ -1,13 +1,48 @@
 # claw-nx
 
-QNX as RTOS layer for OpenClaw: deterministic sensor handling, fault overrides, and ESP8266 bridge alongside Claw Buoy / OpenClaw nodes.
+**QNX turns non-native microcontrollers and ESP-class devices into participants in the OpenClaw ecosystem.**
 
-This is the QNX Global Hackathon entry. The private GitHub repo [DonnieFi/claw-nx](https://github.com/DonnieFi/claw-nx) is the source of truth. The local checkout on deba is `/mnt/adata/opt/claw-nx`.
+OpenClaw is the flexible agent layer. Most of the interesting physical nodes (ESP32 Claw Buoy, ESP8266 modules, simple sensor boards) are not native OpenClaw citizens. QNX on the Pi sits in the middle as the real-time fabric: it talks directly to those microcontrollers over UART/GPIO, handles sensor timing and local logging with hard guarantees, and can force safe states or overrides without waiting for the agent. When OpenClaw is available it can still see the data and drive higher-level behavior; when it isn’t, QNX keeps the system continuous.
 
-## Architecture
+![claw-nx banner](banner.png)
 
-See [docs/architecture.md](docs/architecture.md) for the intended layout: QNX 8.0 on a Raspberry Pi, direct DHT11 handling, an ESP8266 bridge, continuity with Claw Buoy, and explicit fault overrides.
+## Layers
 
-## Tasks
+![layers](layers.png)
 
-Work is tracked with Beads in this checkout (`bd`).
+| Layer | Owns | Depends on |
+|-------|------|------------|
+| OpenClaw | Adaptive reasoning, external data, screen suggestions | Network + LLM (optional) |
+| QNX | Sensor timing, local log, fault/override decisions | Nothing external |
+| ESP (Claw Buoy or 8266) | Physical UI and sensors | UART or Wi-Fi to the layers above |
+
+## Data flow
+
+![dataflow](dataflow.png)
+
+DHT11 → QNX (log + decide) →  
+- Deterministic path: screen / LED (no tokens, continuity)  
+- Bridge path: UART → ESP8266 → OpenClaw (when available)
+
+## Scenarios
+
+![scenarios](scenarios.png)
+
+1. **Normal** — sensor → QNX → OpenClaw → screen  
+2. **Fault** — QNX asserts immediately and forces safe state  
+3. **Agent offline** — QNX continues alone; bridge goes quiet  
+4. **Bridge** — ESP8266 (not a native OpenClaw node) still participates via QNX
+
+## Hardware
+
+- Raspberry Pi 4 (2 GB+ supported; 1 GB not officially supported) running QNX Everywhere QSTI, headless  
+- DHT11 on GPIO  
+- ESP8266 as UART bridge  
+- Claw Buoy (ESP32 + screen) as the native OpenClaw node  
+
+Local tree: `/mnt/adata/opt/claw-nx`  
+Work tracked with Beads.
+
+## Status
+
+Early scaffolding for the QNX Global Hackathon.
