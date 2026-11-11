@@ -6,6 +6,24 @@ OpenClaw is the flexible agent layer. Most of the interesting physical nodes (ES
 
 ![claw-nx banner](banner.png)
 
+## QNX Global Hackathon 2026
+
+Entry for the [QNX Global Hackathon: The power to shape the world](https://qnx.devpost.com/).
+
+- **Deadline**: December 15, 2026, 2:00 pm EST
+- **Platform**: QNX SDP 8.0 (QNX Everywhere), free for non-commercial use
+- **Prize pool**: $50,000 across categories
+
+### Categories (streams)
+
+- Robotics & Medical — real-time applications where timing, safety, or reliability is critical
+- Automotive & Mobility — software-defined vehicle and other mobility applications
+- Low-level Software — board support components or device drivers (QNX DDK)
+- Developer Tooling & Host Tools — tools that make building for QNX easier
+- Open-Source Contribution & Ports — porting existing open-source projects or contributing upstream
+
+claw-nx targets the Robotics & Medical and Low-level Software streams by giving OpenClaw a deterministic real-time foundation and a bridge for non-native microcontroller nodes.
+
 ## Layers
 
 ![layers](layers.png)
