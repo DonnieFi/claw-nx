@@ -1,0 +1,75 @@
+#!/bin/bash
+# Bring up the virbr0 bridge mkqnximage expects, then keep the container alive.
+set -euo pipefail
+
+OWNER=/run/qnx-net-owner
+DNSMASQ_PID=/run/qnx-dnsmasq.pid
+
+stop_net() {
+    [[ -f "$OWNER" ]] || return 0
+    if [[ -f "$DNSMASQ_PID" ]]; then
+        kill "$(cat "$DNSMASQ_PID")" 2>/dev/null || true
+        rm -f "$DNSMASQ_PID"
+    fi
+    if iptables -S DOCKER-USER >/dev/null 2>&1; then
+        iptables -D DOCKER-USER -i virbr0 -j ACCEPT 2>/dev/null || true
+        iptables -D DOCKER-USER -o virbr0 -j ACCEPT 2>/dev/null || true
+    fi
+    iptables -t nat -D POSTROUTING -s 192.168.122.0/24 ! -o virbr0 -j MASQUERADE 2>/dev/null || true
+    iptables -D FORWARD -i virbr0 -j ACCEPT 2>/dev/null || true
+    iptables -D FORWARD -o virbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+    ip link del virbr0 2>/dev/null || true
+    rm -f "$OWNER"
+}
+
+start_net() {
+    if ip link show virbr0 >/dev/null 2>&1; then
+        echo "virbr0: already up"
+        return 0
+    fi
+    ip link add name virbr0 type bridge
+    touch "$OWNER"
+    ip addr add 192.168.122.1/24 dev virbr0
+    ip link set virbr0 up
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null
+    iptables -t nat -A POSTROUTING -s 192.168.122.0/24 ! -o virbr0 -j MASQUERADE
+    iptables -I FORWARD -i virbr0 -j ACCEPT
+    iptables -I FORWARD -o virbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    if iptables -S DOCKER-USER >/dev/null 2>&1; then
+        iptables -I DOCKER-USER -i virbr0 -j ACCEPT
+        iptables -I DOCKER-USER -o virbr0 -j ACCEPT
+    fi
+    mkdir -p /var/lib/misc
+    dnsmasq \
+        --conf-file=/dev/null \
+        --interface=virbr0 \
+        --bind-interfaces \
+        --except-interface=lo \
+        --dhcp-range=192.168.122.10,192.168.122.250,255.255.255.0,12h \
+        --dhcp-leasefile=/var/lib/misc/qnx-dnsmasq.leases \
+        --pid-file="$DNSMASQ_PID" \
+        --log-facility=/var/log/qnx-dnsmasq.log
+    echo "virbr0: 192.168.122.1/24"
+}
+
+trap 'stop_net' EXIT
+
+start_net
+
+cmd="${1:-up}"
+if [[ $# -gt 0 ]]; then
+    shift
+fi
+
+case "$cmd" in
+    up)
+        trap 'stop_net; exit 0' TERM INT
+        while true; do
+            sleep 3600 &
+            wait $! || true
+        done
+        ;;
+    *)
+        exec "$cmd" "$@"
+        ;;
+esac

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Host-side control for the QNX QEMU container.
+set -euo pipefail
+cd "$(dirname "$0")"
+export DISPLAY="${DISPLAY:-:0}"
+
+if command -v xhost >/dev/null 2>&1; then
+    xhost +SI:localuser:root >/dev/null 2>&1 || true
+fi
+
+cmd="${1:-doctor}"
+if [[ $# -gt 0 ]]; then
+    shift
+fi
+
+case "$cmd" in
+    up|doctor)
+        docker compose up -d --build "$@"
+        docker compose exec qnx qnx-doctor
+        ;;
+    shell)
+        docker compose up -d
+        exec docker compose exec -it qnx bash
+        ;;
+    install)
+        docker compose up -d
+        exec docker compose exec -T qnx qnx-install
+        ;;
+    boot)
+        docker compose up -d
+        exec docker compose exec -it qnx qnx-boot "$@"
+        ;;
+    down)
+        docker compose down "$@"
+        ;;
+    *)
+        docker compose up -d
+        exec docker compose exec -it qnx "$cmd" "$@"
+        ;;
+esac

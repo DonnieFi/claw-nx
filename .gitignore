@@ -116,3 +116,9 @@ Desktop.ini
 
 # Internal planning and research
 /docs/plan/
+
+# Agent session memory (kept local; durable facts live in beads)
+/memory/
+
+# vendor installers
+*.run

@@ -1,0 +1,15 @@
+# Local compose state. Licensed QNX payloads stay on this machine.
+.env
+.env.*
+!.env.example
+
+var/
+
+incoming/*
+!incoming/.gitkeep
+
+*.run
+*.lic
+*.vmdk
+*.qcow2
+*.iso

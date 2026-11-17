@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+ulimit -n 65536 2>/dev/null || true
+
+sdp=/root/qnx800/qnxsdp-env.sh
+if [[ ! -f "$sdp" ]]; then
+    echo "QNX SDP is not installed in /root/qnx800."
+    echo "Run ./qnx install after the Linux Software Center installer is in incoming/."
+    exit 1
+fi
+
+# qnxsdp-env.sh expects to be sourced.
+# shellcheck disable=SC1090
+source "$sdp"
+
+base=/root/qnx800/images/qemu
+if [[ -d "$base/qemu" ]]; then
+    cd "$base/qemu"
+elif [[ -x "$base/unpack_qemu_image.sh" ]]; then
+    (cd "$base" && ./unpack_qemu_image.sh)
+    cd "$base/qemu"
+else
+    echo "Quick Start image package is not installed."
+    echo "In the Software Center, install com.qnx.qnx800.quickstart.qemu, then run ./qnx boot again."
+    exit 1
+fi
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--headless" ]]; then
+    exec mkqnximage --run=-h
+else
+    exec mkqnximage --run "$@"
+fi

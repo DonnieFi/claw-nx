@@ -1,0 +1,28 @@
+name: claw-nx-qnx
+
+services:
+  qnx:
+    build: .
+    image: claw-nx-qnx:latest
+    init: true
+    privileged: true
+    stdin_open: true
+    tty: true
+    network_mode: host
+    shm_size: 1gb
+    devices:
+      - /dev/kvm:/dev/kvm
+      - /dev/net/tun:/dev/net/tun
+      - /dev/dri/card0:/dev/dri/card0
+      - /dev/dri/renderD128:/dev/dri/renderD128
+    environment:
+      DISPLAY: ${DISPLAY:-:0}
+    volumes:
+      - ./var/home:/root
+      - ./incoming:/incoming
+      - /tmp/.X11-unix:/tmp/.X11-unix
+    working_dir: /root
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536

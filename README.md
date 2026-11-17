@@ -16,7 +16,7 @@ claw-nx is a home-device orchestrator pairing QNX 8.0 with [OpenClaw](https://gi
 
 [Claw Buoy](https://github.com/DonnieFi/claw-buoy), an ESP32 touchscreen companion, gives that partnership a face: lobster Dex mascots that react to the house and carry messages between rooms.
 
-**Status:** architecture and implementation roadmap. The existing Claw Buoy is a separate working prototype; QNX orchestration, direct Buoy control, and the OpenClaw adapter described below are planned, not implemented here yet.
+**Status:** architecture, documentation and target bring-up. The existing Claw Buoy is a separate working prototype; QNX orchestration, direct Buoy control, and the OpenClaw adapter described below are planned, not implemented here yet. What exists today: a QNX 8.0 QEMU target setup in [`qnx/qemu`](qnx/qemu), an [operating guide](docs/qnx-guide.md) and a [code-pattern reference](docs/qnx-code.md) built from the QNX codelabs and upstream ports, and the implementation backlog in beads under `claw-nx-pxl`.
 
 ![claw-nx banner](banner.png)
 
@@ -29,6 +29,7 @@ In the other direction, OpenClaw gives the QNX-managed devices access to configu
 | Component | Responsibility |
 | --- | --- |
 | ESP8266 + DHT11 | Additional room temperature/humidity observations |
+| Neighbor weather station | Outdoor temperature and humidity, with permission, as context for indoor heat |
 | QNX Pi | Device adapters, live state, timed rules, alert lifecycle, local coordination, durable event outbox |
 | Claw Buoys | Local display, lobster characters, touch acknowledgment; existing OpenClaw features |
 | OpenClaw adapter | Device inventory, state/history projection, validated requests and agent tools |
@@ -36,7 +37,7 @@ In the other direction, OpenClaw gives the QNX-managed devices access to configu
 
 ## The demo: a room gets too warm
 
-A room sensor reports a sustained temperature condition. QNX immediately sends a built-in lobster alert directly to the Buoys over local Wi-Fi. An acknowledgment on any Buoy updates all of them.
+A room sensor reports a sustained temperature condition. QNX compares it with the neighbor weather station when that outdoor reading is fresh. Indoor heat while it is cooler outside is a room incident. Indoor and outdoor both hot is weather: the Buoys can still show heat, and service escalation is labeled weather instead of a room fault. A missing outdoor reading leaves the indoor rule unchanged. QNX immediately sends a built-in lobster alert directly to the Buoys over local Wi-Fi. An acknowledgment on any Buoy updates all of them.
 
 - **First warning:** temperature-and-duration rule fires; a 15-second acknowledgment window begins.
 - **Acknowledged:** displays confirm someone has seen the alert; temperature monitoring continues.
@@ -53,7 +54,8 @@ This is an environmental-alert demonstration. Temperature does not establish whe
 ## Two paths, one event
 
 ```text
-ESP8266 + DHT11 ── observations ──> QNX Pi
+ESP8266 + DHT11 ── indoor obs ──┐
+Neighbor station ── outdoor obs ┼──> QNX Pi
                                      │
                     ┌────────────────┴─────────────────┐
                     ▼                                  ▼
@@ -79,7 +81,7 @@ The console will read the adapter's state and event history; QNX retains rule au
 
 ## Build scope
 
-Start with one Raspberry Pi running QNX 8.0, one ESP8266/DHT11 sensor and the assembled Office Buoy. Add a second Buoy to demonstrate cross-room acknowledgment; the intended home setup has two or three. The Pi's QNX image, networking support and device transports must be validated before implementation.
+Start with one Raspberry Pi running QNX 8.0, one ESP8266/DHT11 sensor and the assembled Office Buoy. The neighbor weather station is a second observation once they share a station ID or local API. It is not required for the first indoor alert slice. Add a second Buoy to demonstrate cross-room acknowledgment; the intended home setup has two or three. The Pi's QNX image, networking support and device transports must be validated before implementation.
 
 The implementation is tracked in Beads under **`claw-nx-pxl`**: target validation, protocol contracts, sensor integration, direct Buoy control, QNX lifecycle, OpenClaw adapter, service/personality integration and demonstration evidence. Run `bd ready` for actionable work.
 
@@ -95,8 +97,39 @@ The implementation plan includes deliberate QNX message passing and scheduling c
 
 Reference: [Devpost QNX build session with John Hanam](https://www.youtube.com/watch?v=wED19xeEhUg), particularly the technical implementation discussion around 41 minutes.
 
+## Working in this repo
+
+Start with [`AGENTS.md`](AGENTS.md): it carries the project context, which skills to load, the environment,
+and the red lines. Tasks live in beads under the `claw-nx-pxl` epic; `bd ready` lists what can be picked up.
+
+| Path | What it is |
+| --- | --- |
+| [`docs/qnx-guide.md`](docs/qnx-guide.md) | Operating QNX 8.0: licensing, targets, apk, build routes, porting, hardware, images, agents on target |
+| [`docs/qnx-code.md`](docs/qnx-code.md) | Code patterns from real QNX sources: resource managers, pulses and timers, libcamapi, Screen + EGL, actual port patches |
+| [`docs/architecture.md`](docs/architecture.md) | Ownership, alert lifecycle, device contracts, evidence limits |
+| [`qnx/qemu/`](qnx/qemu) | QNX 8.0 x86_64 QEMU target in an Ubuntu container: `Dockerfile`, `compose.yaml`, the `qnx` helper and host checks |
+| `bridge/` | Reserved for the OpenClaw-side adapter |
+| `weather.py` | Host probe for the neighbour weather station used as outdoor context |
+
+What is actually working, as of 2026-11-16:
+
+| Area | State |
+| --- | --- |
+| QNX host container, QEMU, bridge | Built; `./qnx doctor` passes (KVM, `virbr0`, setuid bridge helper, QEMU 8.2.2) |
+| QNX SDP 8.0 + license | Installed in the container at `/root/qnx800` |
+| Booting a QNX guest | Blocked on installing `com.qnx.qnx800.quickstart.qemu` in the Software Center |
+| Device orchestration, protocol fixtures, adapter | Not written |
+
+`qnx/qemu/var/` is the container's `/root` and is gitignored: SDP, license material and images live
+there and are never committed.
+
 ## Design and research
 
 - [Architecture](docs/architecture.md)
+- [Using QNX 8.0 — a working guide for the home lab](docs/qnx-guide.md): the practical layer over the
+  QNX codelabs — targets, apk, building and porting, drivers and sensors, images and boot, agents on the
+  target, and what to verify before trusting any QNX claim.
+- [QNX code: the patterns that actually compile](docs/qnx-code.md): resource managers, pulses and timers,
+  the camera API, Screen + EGL presentation, and what a real QNX patch looks like.
 
 Project-owned code is [MIT licensed](LICENSE). Claw Buoy and upstream dependencies retain their own licenses.

@@ -47,6 +47,86 @@ cp -rf source dest          # NOT: cp -r source dest
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
 
+## Project: claw-nx
+
+OpenClaw + QNX 8.0 for a home lab. QNX owns local device coordination, rule evaluation and monotonic
+deadlines; OpenClaw owns language, memory and external services. QNX is not Linux — read the docs
+below before writing platform code, and prefer a command you ran over a pattern you remember.
+
+**Status: documentation and target bring-up. No orchestrator code exists yet.** Do not describe planned
+behaviour as implemented, and do not close a bead whose acceptance criteria need a running target.
+
+### Documentation map
+
+| Doc | Use it for |
+| --- | --- |
+| [docs/qnx-guide.md](docs/qnx-guide.md) | Operating QNX: targets, apk, build routes, porting, hardware, images, agents on target |
+| [docs/qnx-code.md](docs/qnx-code.md) | Code patterns: resmgr/pulses/timers, libcamapi, Screen+EGL, real QNX patches, APKBUILD anatomy |
+| [docs/architecture.md](docs/architecture.md) | Ownership, alert lifecycle, contracts, evidence limits |
+| `README.md` | Product framing and hackathon scope |
+
+### Skills to load
+
+Task tracking: `beads`, vendored at `.agents/skills/beads/SKILL.md`.
+
+QNX work (everything under epic `claw-nx-pxl`, adopted in `claw-nx-pxl.24`): the
+[qnx-agent-skills](https://github.com/qnx/qnx-agent-skills) pack. Load the router first, then one skill:
+
+```text
+qnx-porting (router — always read this first)
+├── qnx-platform-facts      libc gaps, stack size, syscalls, macros, toolchain quirks
+├── alpine-qnx-porting      APKBUILD adaptation, autotools/CMake/Meson walls
+├── qnx-apk-packaging       port-to-PR workflow + validation gate
+├── aports-patch-creation   patch content and mechanics (BusyBox patch, no fuzz)
+├── qnx-port-reporting      after-action REPORT.md
+└── skill-authoring         extending the set
+```
+
+Access: clone <https://github.com/qnx/qnx-agent-skills>, start the agent inside the clone, or run
+`./setup.sh claude|codex|agents` if the client only scans a global directory. A read-only clone for
+reference already exists at `/mnt/adata/opt/qnx-src/agent-skills`. Do not load the whole pack at once;
+the router exists so the agent loads only the skill the task names.
+
+The pack's universal rules bind work in this repo: prove claims with command output, never patch an
+untested change, never `git push` or commit on a tree a human reviews, build natively on the target.
+
+### Environment
+
+- Target: QNX 8.0 x86_64 QEMU guest in an Ubuntu 24.04 container at `qnx/qemu`. `./qnx doctor|install|boot`.
+- `qnx/qemu/var/home` is the container's `/root` (SDP, license, images) and is gitignored. Never edit or commit it.
+- Guest network: `virbr0` `192.168.122.1/24`, DHCP `.10`–`.250`. Serial console is the launching terminal; leave with `Ctrl-A` then `x`.
+- Pi 5 is the eventual hardware target. The VM cannot validate radios, GPIO, cameras or Buoys — say which target produced a result.
+
+### Commands
+
+```bash
+bd ready                      # available work
+bd show <id>; bd update <id> --claim; bd close <id>
+cd qnx/qemu && ./qnx doctor   # host prerequisites
+./qnx install                 # SDP, after dropping the installer in incoming/
+./qnx boot                    # mkqnximage --run
+```
+
+No automated test suite yet. When one exists, it runs before a bead closes.
+
+### QNX code conventions
+
+- C99 or newer: QNX headers use `inline` and fail at `-std=c90`.
+- Add `#if defined(__QNX__)` inside the file's existing platform branch, not as a parallel mechanism.
+- Sockets link `-lsocket`, regex `-lregex`. Autotools may already do it — check before adding.
+- `spawn` over `fork`; `poll`/`ionotify` over `epoll`; `timer_create` + `SIGEV_PULSE` over `timerfd`.
+- Bound every blocking call, including frame waits and client replies.
+- Never block a callback the driver owns (camera viewfinder, Screen event pump): copy and hand off.
+- Rule evaluation never blocks on network, disk or logging.
+- Log through `slog2` with a buffer per subsystem and event ids for correlation.
+
+### Red lines
+
+- Never commit `qnx/qemu/var/`, `incoming/*.run`, license keys, `.env`, or any credential.
+- Never write a password into a tracked file (including `TARGET.md`); prefer SSH keys.
+- Never hand-edit `.beads/` internals; use `bd`.
+- Hardware and timing claims need measurement on the named target, labelled VM or Pi.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:970c3bf2 -->
 ## Beads Issue Tracker
 

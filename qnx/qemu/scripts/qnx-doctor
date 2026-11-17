@@ -1,0 +1,83 @@
+#!/bin/bash
+set -u
+
+fail=0
+
+say() { printf '%s\n' "$*"; }
+
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    say "kvm: ok"
+else
+    say "kvm: /dev/kvm is not usable in this container"
+    fail=1
+fi
+
+if ip -4 addr show dev virbr0 2>/dev/null | grep -q '192.168.122.1'; then
+    say "virbr0: ok"
+else
+    say "virbr0: missing"
+    fail=1
+fi
+
+if [[ -s /etc/qemu/bridge.conf ]] && grep -q 'allow virbr0' /etc/qemu/bridge.conf; then
+    say "bridge.conf: ok"
+else
+    say "bridge.conf: missing allow virbr0"
+    fail=1
+fi
+
+helper=""
+for candidate in /usr/lib/qemu/qemu-bridge-helper /usr/libexec/qemu/qemu-bridge-helper; do
+    if [[ -e "$candidate" ]]; then
+        helper="$candidate"
+        break
+    fi
+done
+if [[ -n "$helper" && -u "$helper" ]]; then
+    say "qemu-bridge-helper: ok ($helper)"
+elif [[ -n "$helper" ]]; then
+    say "qemu-bridge-helper: not setuid ($helper)"
+    fail=1
+else
+    say "qemu-bridge-helper: missing"
+    fail=1
+fi
+
+if command -v strings >/dev/null 2>&1; then
+    say "strings: ok"
+else
+    say "strings: missing (needed by check-net)"
+    fail=1
+fi
+
+if command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    say "qemu: $(qemu-system-x86_64 --version | head -1)"
+else
+    say "qemu: qemu-system-x86_64 missing"
+    fail=1
+fi
+
+avail_kb="$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)"
+say "memory available: $((avail_kb / 1024)) MiB (QNX quick start asks for 4 GiB and 8 CPUs)"
+
+shopt -s nullglob
+installers=(/incoming/qnx-setup-*.run)
+if [[ ${#installers[@]} -gt 0 ]]; then
+    say "installer: ${installers[0]}"
+else
+    say "installer: drop the Linux qnx-setup-*.run into qnx/qemu/incoming/"
+fi
+
+if [[ -f /root/qnx800/qnxsdp-env.sh ]]; then
+    say "sdp: /root/qnx800"
+else
+    say "sdp: not installed yet"
+fi
+
+if [[ -d /root/qnx800/images/qemu/qemu || -x /root/qnx800/images/qemu/unpack_qemu_image.sh ]]; then
+    say "quickstart image: present"
+else
+    say "quickstart image: install com.qnx.qnx800.quickstart.qemu from the Software Center"
+fi
+
+exit "$fail"

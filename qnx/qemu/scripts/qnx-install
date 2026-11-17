@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+shopt -s nullglob
+files=(/incoming/qnx-setup-*.run)
+if [[ ${#files[@]} -eq 0 ]]; then
+    echo "No qnx-setup-*.run in /incoming."
+    echo "Open QNX Software Centre on the download page:"
+    echo "  https://www.qnx.com/download/group.html?programid=29178"
+    echo "Download the Linux host installer and save it under qnx/qemu/incoming/."
+    exit 1
+fi
+installer="$(ls -1t "${files[@]}" | head -1)"
+chmod a+x "$installer"
+target="${QNX_INSTALL_PATH:-/root/qnx}"
+echo "Running ${installer} as root inside the container."
+echo "Install the Software Center into ${target}. This container's root account is the QNX user."
+# The .run stops on a license pager unless this flag is set. --nox11 skips Makeself's xterm handoff.
+"$installer" --nox11 -- agree-to-license-terms disable-auto-start "$target"
+launcher="${target}/qnxsoftwarecenter/qnxsoftwarecenter"
+if [[ ! -x "$launcher" ]]; then
+    echo "Software Center installed, but ${launcher} is missing."
+    exit 1
+fi
+if [[ -z "${DISPLAY:-}" ]]; then
+    echo "DISPLAY is unset. Start it with: ${launcher}"
+    exit 0
+fi
+echo "Launching Software Center on DISPLAY=${DISPLAY}"
+setsid nohup "$launcher" >/root/qnx-swcenter.log 2>&1 </dev/null &
+echo "Software Center started. Log: /root/qnx-swcenter.log"
