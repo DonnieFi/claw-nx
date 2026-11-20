@@ -1,0 +1,55 @@
+{
+  "test-qnx-orchestrator": {
+    "peer_id": "qnx.orchestrator",
+    "secret": "test-only-fixture-key-qnx-orchestrator-not-a-secret",
+    "allowed_kinds": [
+      "capability_manifest",
+      "actuator_command",
+      "state_snapshot"
+    ]
+  },
+  "test-esp8266-office": {
+    "peer_id": "esp8266.office.1",
+    "secret": "test-only-fixture-key-esp8266-office-not-a-secret",
+    "allowed_kinds": [
+      "sensor_observation"
+    ]
+  },
+  "test-buoy-office": {
+    "peer_id": "buoy.office.1",
+    "secret": "test-only-fixture-key-buoy-office-not-a-secret",
+    "allowed_kinds": [
+      "sensor_observation",
+      "command_receipt",
+      "ack_event"
+    ]
+  },
+  "test-light-office": {
+    "peer_id": "light.office.1",
+    "secret": "test-only-fixture-key-light-office-not-a-secret",
+    "allowed_kinds": [
+      "command_receipt"
+    ]
+  },
+  "test-weather-adapter": {
+    "peer_id": "adapter.weather.robieandnorth",
+    "secret": "test-only-fixture-key-weather-adapter-not-a-secret",
+    "allowed_kinds": [
+      "sensor_observation"
+    ]
+  },
+  "test-openclaw-adapter": {
+    "peer_id": "adapter.openclaw",
+    "secret": "test-only-fixture-key-openclaw-adapter-not-a-secret",
+    "allowed_kinds": [
+      "actuator_command"
+    ]
+  },
+  "test-camera-ext": {
+    "peer_id": "ext.camera.sample",
+    "secret": "test-only-fixture-key-camera-ext-not-a-secret",
+    "allowed_kinds": [
+      "camera_metadata"
+    ]
+  }
+}

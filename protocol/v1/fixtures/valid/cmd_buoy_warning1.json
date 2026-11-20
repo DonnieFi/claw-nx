@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "actuator_command",
+  "peer_id": "qnx.orchestrator",
+  "sent_mono_ms": 25005,
+  "sent_utc": "2026-11-19T21:00:25Z",
+  "command_id": "cmd-ev1-rev1-buoy",
+  "event_id": 1,
+  "revision": 1,
+  "target_device_id": "buoy.office.1",
+  "target_entity_id": "buoy.office",
+  "action": "display_alert",
+  "params": {
+    "level": "warning_1",
+    "classification": "room_incident",
+    "mascot": "dex_hot_default",
+    "ack_deadline_mono_ms": 40000
+  },
+  "issued_mono_ms": 25000,
+  "expires_mono_ms": 40000,
+  "issued_utc": "2026-11-19T21:00:25Z",
+  "expires_utc": "2026-11-19T21:00:40Z",
+  "idempotency_key": "ev1-rev1-buoy.office.1-display_alert",
+  "locality": "local_lan",
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "test-qnx-orchestrator",
+    "mac": "fb3779250b73a6dba6e426250ee81849259059b0c20a226ab735a871cac267ff"
+  }
+}

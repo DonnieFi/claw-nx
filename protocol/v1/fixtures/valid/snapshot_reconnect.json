@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "state_snapshot",
+  "peer_id": "qnx.orchestrator",
+  "sent_mono_ms": 50000,
+  "sent_utc": "2026-11-19T21:00:50Z",
+  "snapshot_id": "snap-qnx-boot1-seq4",
+  "qnx_boot_id": "qnx-boot-001",
+  "snapshot_seq": 4,
+  "captured_mono_ms": 50000,
+  "captured_utc": "2026-11-19T21:00:50Z",
+  "suppress_obsolete_urgent": true,
+  "devices": [
+    {
+      "entity_id": "room.office.dht11",
+      "locality": "local_lan",
+      "freshness": "fresh",
+      "temp_c": 27.6,
+      "last_observed_mono_ms": 48000
+    },
+    {
+      "entity_id": "buoy.office",
+      "locality": "local_lan",
+      "freshness": "fresh",
+      "temp_c": 27.3,
+      "last_observed_mono_ms": 49000
+    }
+  ],
+  "active_incident": {
+    "event_id": 1,
+    "revision": 2,
+    "state": "warning_1_acked",
+    "classification": "room_incident",
+    "acked": true
+  },
+  "outdoor_context": {
+    "entity_id": "outdoor.halifax.robieandnorth",
+    "locality": "wan",
+    "status": "fresh",
+    "temp_c": 11.2,
+    "last_observed_mono_ms": 12000
+  },
+  "outbox_watermark": 7,
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "test-qnx-orchestrator",
+    "mac": "dcf95888741302e3364c3ba4afdbb009eaa8b2e1bc8a2e59a3584310102cb959"
+  }
+}

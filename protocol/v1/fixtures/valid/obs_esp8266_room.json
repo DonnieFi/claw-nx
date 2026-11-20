@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "sensor_observation",
+  "peer_id": "esp8266.office.1",
+  "sent_mono_ms": 10050,
+  "sent_utc": "2026-11-19T21:00:10Z",
+  "device_id": "esp8266.office.1",
+  "entity_id": "room.office.dht11",
+  "location_scope": "indoor",
+  "locality": "local_lan",
+  "boot_id": "esp-boot-001",
+  "seq": 1,
+  "observed_mono_ms": 10000,
+  "observed_utc": "2026-11-19T21:00:10Z",
+  "freshness_ttl_ms": 30000,
+  "quality": "ok",
+  "readings": {
+    "temp_c": 27.4,
+    "humidity_pct": 46.0
+  },
+  "units": {
+    "temp_c": "degC",
+    "humidity_pct": "%RH"
+  },
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "test-esp8266-office",
+    "mac": "3eeff306994d8ab6ea431d71e5ffd2e0c24deb3fe0e25262d036b0753f994790"
+  }
+}

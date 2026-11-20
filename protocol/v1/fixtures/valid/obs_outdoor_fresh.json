@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "sensor_observation",
+  "peer_id": "adapter.weather.robieandnorth",
+  "sent_mono_ms": 12050,
+  "sent_utc": "2026-11-19T21:00:12Z",
+  "device_id": "weather.robieandnorth",
+  "entity_id": "outdoor.halifax.robieandnorth",
+  "location_scope": "outdoor",
+  "locality": "wan",
+  "boot_id": "wx-adapter-001",
+  "seq": 1,
+  "observed_mono_ms": 12000,
+  "observed_utc": "2026-11-19T21:00:12Z",
+  "freshness_ttl_ms": 600000,
+  "quality": "ok",
+  "readings": {
+    "temp_c": 11.2,
+    "humidity_pct": 74,
+    "feels_like_c": 10.4,
+    "dew_point_c": 6.8,
+    "wind_kmh": 14.5,
+    "pressure_kpa": 101.32
+  },
+  "units": {
+    "temp_c": "degC",
+    "humidity_pct": "%RH",
+    "feels_like_c": "degC",
+    "dew_point_c": "degC",
+    "wind_kmh": "km/h",
+    "pressure_kpa": "kPa"
+  },
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "test-weather-adapter",
+    "mac": "d6d633ddb62bb271c1566742f997449c9ec97554ee2ebb48bf5b4e92538edf2b"
+  }
+}

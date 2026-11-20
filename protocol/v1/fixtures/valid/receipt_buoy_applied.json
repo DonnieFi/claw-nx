@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "command_receipt",
+  "peer_id": "buoy.office.1",
+  "sent_mono_ms": 25045,
+  "sent_utc": "2026-11-19T21:00:25Z",
+  "receipt_id": "rcpt-ev1-rev1-buoy",
+  "command_id": "cmd-ev1-rev1-buoy",
+  "event_id": 1,
+  "revision": 1,
+  "device_id": "buoy.office.1",
+  "stage": "applied",
+  "applied_mono_ms": 25040,
+  "reason": "rendered_dex_hot_default",
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "test-buoy-office",
+    "mac": "99c8adb5c9d3f30dd54c37391596944f7372b4a68217e797f41b7afe04f94e78"
+  }
+}

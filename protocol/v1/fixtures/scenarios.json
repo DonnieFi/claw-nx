@@ -1,0 +1,831 @@
+{
+  "schema_version": "1.0.0",
+  "scenarios": [
+    {
+      "name": "duplicate_room_observation",
+      "steps": [
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 10050,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "esp8266.office.1",
+            "sent_mono_ms": 10050,
+            "sent_utc": "2026-11-19T21:00:10Z",
+            "device_id": "esp8266.office.1",
+            "entity_id": "room.office.dht11",
+            "location_scope": "indoor",
+            "locality": "local_lan",
+            "boot_id": "esp-boot-001",
+            "seq": 1,
+            "observed_mono_ms": 10000,
+            "observed_utc": "2026-11-19T21:00:10Z",
+            "freshness_ttl_ms": 30000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 27.4,
+              "humidity_pct": 46.0
+            },
+            "units": {
+              "temp_c": "degC",
+              "humidity_pct": "%RH"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-esp8266-office",
+              "mac": "3eeff306994d8ab6ea431d71e5ffd2e0c24deb3fe0e25262d036b0753f994790"
+            }
+          }
+        },
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 11050,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "esp8266.office.1",
+            "sent_mono_ms": 10050,
+            "sent_utc": "2026-11-19T21:00:10Z",
+            "device_id": "esp8266.office.1",
+            "entity_id": "room.office.dht11",
+            "location_scope": "indoor",
+            "locality": "local_lan",
+            "boot_id": "esp-boot-001",
+            "seq": 1,
+            "observed_mono_ms": 10000,
+            "observed_utc": "2026-11-19T21:00:10Z",
+            "freshness_ttl_ms": 30000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 27.4,
+              "humidity_pct": 46.0
+            },
+            "units": {
+              "temp_c": "degC",
+              "humidity_pct": "%RH"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-esp8266-office",
+              "mac": "3eeff306994d8ab6ea431d71e5ffd2e0c24deb3fe0e25262d036b0753f994790"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "ignored",
+        "reason": "duplicate_observation"
+      }
+    },
+    {
+      "name": "out_of_order_room_observation",
+      "steps": [
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 20050,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "esp8266.office.1",
+            "sent_mono_ms": 20050,
+            "sent_utc": "2026-11-19T21:00:20Z",
+            "device_id": "esp8266.office.1",
+            "entity_id": "room.office.dht11",
+            "location_scope": "indoor",
+            "locality": "local_lan",
+            "boot_id": "esp-boot-001",
+            "seq": 5,
+            "observed_mono_ms": 20000,
+            "observed_utc": "2026-11-19T21:00:20Z",
+            "freshness_ttl_ms": 30000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 27.8,
+              "humidity_pct": 46.0
+            },
+            "units": {
+              "temp_c": "degC",
+              "humidity_pct": "%RH"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-esp8266-office",
+              "mac": "a270289f9a32a899e82db969d5fa3ea9fb41249351479bfd0668ccfaec36ea8b"
+            }
+          }
+        },
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 21000,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "esp8266.office.1",
+            "sent_mono_ms": 15050,
+            "sent_utc": "2026-11-19T21:00:15Z",
+            "device_id": "esp8266.office.1",
+            "entity_id": "room.office.dht11",
+            "location_scope": "indoor",
+            "locality": "local_lan",
+            "boot_id": "esp-boot-001",
+            "seq": 4,
+            "observed_mono_ms": 15000,
+            "observed_utc": "2026-11-19T21:00:15Z",
+            "freshness_ttl_ms": 30000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 27.2,
+              "humidity_pct": 46.0
+            },
+            "units": {
+              "temp_c": "degC",
+              "humidity_pct": "%RH"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-esp8266-office",
+              "mac": "42084feeb74356d6fcb5ede39bed3d2b6df18b9358bd8942801c08110a52bf8f"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "rejected",
+        "reason": "out_of_order_observation"
+      }
+    },
+    {
+      "name": "unauthorized_peer_unknown_key",
+      "steps": [
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 10050,
+          "sign_with_test_key": false,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "rogue.sensor.99",
+            "sent_mono_ms": 10050,
+            "sent_utc": "2026-11-19T21:00:10Z",
+            "device_id": "rogue.sensor.99",
+            "entity_id": "room.office.dht11",
+            "location_scope": "indoor",
+            "locality": "local_lan",
+            "boot_id": "rogue-1",
+            "seq": 1,
+            "observed_mono_ms": 10000,
+            "observed_utc": "2026-11-19T21:00:10Z",
+            "freshness_ttl_ms": 30000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 19.0
+            },
+            "units": {
+              "temp_c": "degC"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "unknown-key",
+              "mac": "0000000000000000000000000000000000000000000000000000000000000000"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "rejected",
+        "reason": "unauthorized_peer:unknown_key_id"
+      }
+    },
+    {
+      "name": "unauthorized_peer_forged_mac",
+      "steps": [
+        {
+          "op": "evaluate_command",
+          "now_mono_ms": 26000,
+          "sign_with_test_key": false,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "actuator_command",
+            "peer_id": "qnx.orchestrator",
+            "sent_mono_ms": 25005,
+            "sent_utc": "2026-11-19T21:00:25Z",
+            "command_id": "cmd-forged",
+            "event_id": 1,
+            "revision": 1,
+            "target_device_id": "light.office.1",
+            "target_entity_id": "actuator.office.light",
+            "action": "signal_alert",
+            "params": {
+              "pattern": "amber_pulse"
+            },
+            "issued_mono_ms": 25000,
+            "expires_mono_ms": 40000,
+            "issued_utc": "2026-11-19T21:00:25Z",
+            "expires_utc": "2026-11-19T21:00:40Z",
+            "idempotency_key": "forged-cmd-1",
+            "locality": "local_lan",
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-qnx-orchestrator",
+              "mac": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "rejected",
+        "reason": "unauthorized_peer:bad_mac"
+      }
+    },
+    {
+      "name": "unauthorized_peer_kind_escalation",
+      "steps": [
+        {
+          "op": "evaluate_command",
+          "now_mono_ms": 26000,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "actuator_command",
+            "peer_id": "esp8266.office.1",
+            "sent_mono_ms": 25005,
+            "sent_utc": "2026-11-19T21:00:25Z",
+            "command_id": "cmd-wrong-role",
+            "event_id": 1,
+            "revision": 1,
+            "target_device_id": "light.office.1",
+            "target_entity_id": "actuator.office.light",
+            "action": "signal_alert",
+            "params": {
+              "pattern": "amber_pulse"
+            },
+            "issued_mono_ms": 25000,
+            "expires_mono_ms": 40000,
+            "issued_utc": "2026-11-19T21:00:25Z",
+            "expires_utc": "2026-11-19T21:00:40Z",
+            "idempotency_key": "wrong-role-1",
+            "locality": "local_lan",
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-esp8266-office",
+              "mac": "14a0b239280488a066edfb3bee9406245df51c23a28f73e2a5b858030ef039bf"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "rejected",
+        "reason": "unauthorized_peer:kind_not_permitted"
+      }
+    },
+    {
+      "name": "stale_expired_command",
+      "steps": [
+        {
+          "op": "evaluate_command",
+          "now_mono_ms": 40001,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "actuator_command",
+            "peer_id": "adapter.openclaw",
+            "sent_mono_ms": 25010,
+            "sent_utc": "2026-11-19T21:00:25Z",
+            "command_id": "cmd-personality-late",
+            "event_id": 1,
+            "revision": 1,
+            "target_device_id": "buoy.office.1",
+            "target_entity_id": "buoy.office",
+            "action": "display_personality",
+            "params": {
+              "caption": "Too hot for lobster claws!"
+            },
+            "issued_mono_ms": 25000,
+            "expires_mono_ms": 40000,
+            "issued_utc": "2026-11-19T21:00:25Z",
+            "expires_utc": "2026-11-19T21:00:40Z",
+            "idempotency_key": "ev1-rev1-personality",
+            "locality": "wan",
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-openclaw-adapter",
+              "mac": "ef96a44eb8449dff0c265719daeac5d8a429792e3389beb092a6ec6930d5da63"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "rejected",
+        "reason": "stale_command"
+      }
+    },
+    {
+      "name": "stale_revision_command",
+      "active_event_id": 2,
+      "active_revision": 1,
+      "steps": [
+        {
+          "op": "evaluate_command",
+          "now_mono_ms": 30000,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "actuator_command",
+            "peer_id": "adapter.openclaw",
+            "sent_mono_ms": 25010,
+            "sent_utc": "2026-11-19T21:00:25Z",
+            "command_id": "cmd-old-event",
+            "event_id": 1,
+            "revision": 3,
+            "target_device_id": "buoy.office.1",
+            "target_entity_id": "buoy.office",
+            "action": "display_personality",
+            "params": {
+              "caption": "Stale event reply"
+            },
+            "issued_mono_ms": 25000,
+            "expires_mono_ms": 40000,
+            "issued_utc": "2026-11-19T21:00:25Z",
+            "expires_utc": "2026-11-19T21:00:40Z",
+            "idempotency_key": "ev1-rev3-personality",
+            "locality": "wan",
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-openclaw-adapter",
+              "mac": "02f0d6812ac2a7f3c54b7fb0329e9d2a9fe7685831f48fb543d6d3a9ecf8f84c"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "rejected",
+        "reason": "stale_revision"
+      }
+    },
+    {
+      "name": "duplicate_command_idempotency",
+      "steps": [
+        {
+          "op": "evaluate_command",
+          "now_mono_ms": 26000,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "actuator_command",
+            "peer_id": "qnx.orchestrator",
+            "sent_mono_ms": 25005,
+            "sent_utc": "2026-11-19T21:00:25Z",
+            "command_id": "cmd-ev1-rev2-light",
+            "event_id": 1,
+            "revision": 2,
+            "target_device_id": "light.office.1",
+            "target_entity_id": "actuator.office.light",
+            "action": "signal_alert",
+            "params": {
+              "pattern": "amber_pulse"
+            },
+            "issued_mono_ms": 25000,
+            "expires_mono_ms": 40000,
+            "issued_utc": "2026-11-19T21:00:25Z",
+            "expires_utc": "2026-11-19T21:00:40Z",
+            "idempotency_key": "ev1-rev2-light-retry-test",
+            "locality": "local_lan",
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-qnx-orchestrator",
+              "mac": "b56f85165303ed3de4c716aa812e5233126cdb442ba70cc3a648fe9a26937c32"
+            }
+          }
+        },
+        {
+          "op": "evaluate_command",
+          "now_mono_ms": 27000,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "actuator_command",
+            "peer_id": "qnx.orchestrator",
+            "sent_mono_ms": 25005,
+            "sent_utc": "2026-11-19T21:00:25Z",
+            "command_id": "cmd-ev1-rev2-light",
+            "event_id": 1,
+            "revision": 2,
+            "target_device_id": "light.office.1",
+            "target_entity_id": "actuator.office.light",
+            "action": "signal_alert",
+            "params": {
+              "pattern": "amber_pulse"
+            },
+            "issued_mono_ms": 25000,
+            "expires_mono_ms": 40000,
+            "issued_utc": "2026-11-19T21:00:25Z",
+            "expires_utc": "2026-11-19T21:00:40Z",
+            "idempotency_key": "ev1-rev2-light-retry-test",
+            "locality": "local_lan",
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-qnx-orchestrator",
+              "mac": "b56f85165303ed3de4c716aa812e5233126cdb442ba70cc3a648fe9a26937c32"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "ignored",
+        "reason": "duplicate_command"
+      }
+    },
+    {
+      "name": "device_reboot_sequence_reset",
+      "steps": [
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 20050,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "esp8266.office.1",
+            "sent_mono_ms": 20050,
+            "sent_utc": "2026-11-19T21:00:20Z",
+            "device_id": "esp8266.office.1",
+            "entity_id": "room.office.dht11",
+            "location_scope": "indoor",
+            "locality": "local_lan",
+            "boot_id": "esp-boot-001",
+            "seq": 10,
+            "observed_mono_ms": 20000,
+            "observed_utc": "2026-11-19T21:00:20Z",
+            "freshness_ttl_ms": 30000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 27.5
+            },
+            "units": {
+              "temp_c": "degC"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-esp8266-office",
+              "mac": "d6c04df3352c86be341973a1ac04b8cfa069b031a02ac1fdbe280cecbde01cdd"
+            }
+          }
+        },
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 25050,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "esp8266.office.1",
+            "sent_mono_ms": 25050,
+            "sent_utc": "2026-11-19T21:00:25Z",
+            "device_id": "esp8266.office.1",
+            "entity_id": "room.office.dht11",
+            "location_scope": "indoor",
+            "locality": "local_lan",
+            "boot_id": "esp-boot-002",
+            "seq": 1,
+            "observed_mono_ms": 25000,
+            "observed_utc": "2026-11-19T21:00:25Z",
+            "freshness_ttl_ms": 30000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 27.6
+            },
+            "units": {
+              "temp_c": "degC"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-esp8266-office",
+              "mac": "bd8fd9b335a5614d29ea18f2ee93317be59e856969fed88e1b4c728ffadf4428"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "accepted_after_reboot",
+        "reason": "reboot_detected"
+      }
+    },
+    {
+      "name": "room_sensor_silence_unavailable",
+      "steps": [
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 10050,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "esp8266.office.1",
+            "sent_mono_ms": 10050,
+            "sent_utc": "2026-11-19T21:00:10Z",
+            "device_id": "esp8266.office.1",
+            "entity_id": "room.office.dht11",
+            "location_scope": "indoor",
+            "locality": "local_lan",
+            "boot_id": "esp-boot-001",
+            "seq": 1,
+            "observed_mono_ms": 10000,
+            "observed_utc": "2026-11-19T21:00:10Z",
+            "freshness_ttl_ms": 30000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 28.0
+            },
+            "units": {
+              "temp_c": "degC"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-esp8266-office",
+              "mac": "f757db887c351bd03cf00a811f05d745200d6aaa85fc64ae7b0368989fea703e"
+            }
+          }
+        },
+        {
+          "op": "check_freshness",
+          "entity_id": "room.office.dht11",
+          "location_scope": "indoor",
+          "now_mono_ms": 40001
+        }
+      ],
+      "expect": {
+        "status": "unavailable",
+        "reason": "sensor_silence",
+        "counts_as_cooling": false
+      }
+    },
+    {
+      "name": "outdoor_fresh_reading",
+      "steps": [
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 15000,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "adapter.weather.robieandnorth",
+            "sent_mono_ms": 12050,
+            "sent_utc": "2026-11-19T21:00:12Z",
+            "device_id": "weather.robieandnorth",
+            "entity_id": "outdoor.halifax.robieandnorth",
+            "location_scope": "outdoor",
+            "locality": "wan",
+            "boot_id": "wx-adapter-001",
+            "seq": 1,
+            "observed_mono_ms": 12000,
+            "observed_utc": "2026-11-19T21:00:12Z",
+            "freshness_ttl_ms": 600000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 11.2,
+              "humidity_pct": 74
+            },
+            "units": {
+              "temp_c": "degC",
+              "humidity_pct": "%RH"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-weather-adapter",
+              "mac": "4efb4131dc95c928f2eea11724aadfd0c2621245e1d76c1dbb61a62443bb62d7"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "accepted",
+        "freshness": "fresh"
+      }
+    },
+    {
+      "name": "outdoor_stale_reading",
+      "steps": [
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 15000,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "adapter.weather.robieandnorth",
+            "sent_mono_ms": 12050,
+            "sent_utc": "2026-11-19T21:00:12Z",
+            "device_id": "weather.robieandnorth",
+            "entity_id": "outdoor.halifax.robieandnorth",
+            "location_scope": "outdoor",
+            "locality": "wan",
+            "boot_id": "wx-adapter-001",
+            "seq": 1,
+            "observed_mono_ms": 12000,
+            "observed_utc": "2026-11-19T21:00:12Z",
+            "freshness_ttl_ms": 600000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 11.2,
+              "humidity_pct": 74
+            },
+            "units": {
+              "temp_c": "degC",
+              "humidity_pct": "%RH"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-weather-adapter",
+              "mac": "4efb4131dc95c928f2eea11724aadfd0c2621245e1d76c1dbb61a62443bb62d7"
+            }
+          }
+        },
+        {
+          "op": "check_freshness",
+          "entity_id": "outdoor.halifax.robieandnorth",
+          "location_scope": "outdoor",
+          "now_mono_ms": 612001
+        }
+      ],
+      "expect": {
+        "status": "stale",
+        "reason": "sensor_silence",
+        "counts_as_cooling": false,
+        "suppresses_indoor_alert": false
+      }
+    },
+    {
+      "name": "outdoor_missing_station",
+      "steps": [
+        {
+          "op": "check_freshness",
+          "entity_id": "outdoor.halifax.robieandnorth",
+          "location_scope": "outdoor",
+          "now_mono_ms": 30000
+        }
+      ],
+      "expect": {
+        "status": "missing",
+        "reason": "no_observation",
+        "counts_as_cooling": false,
+        "suppresses_indoor_alert": false
+      }
+    },
+    {
+      "name": "outdoor_duplicate_observation",
+      "steps": [
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 12050,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "adapter.weather.robieandnorth",
+            "sent_mono_ms": 12050,
+            "sent_utc": "2026-11-19T21:00:12Z",
+            "device_id": "weather.robieandnorth",
+            "entity_id": "outdoor.halifax.robieandnorth",
+            "location_scope": "outdoor",
+            "locality": "wan",
+            "boot_id": "wx-adapter-001",
+            "seq": 3,
+            "observed_mono_ms": 12000,
+            "observed_utc": "2026-11-19T21:00:12Z",
+            "freshness_ttl_ms": 600000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 11.2
+            },
+            "units": {
+              "temp_c": "degC"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-weather-adapter",
+              "mac": "ee309fbb0cb45e00500ad9403efd5a4743e5de269f170a941f0de6b7131d29a5"
+            }
+          }
+        },
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 13000,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "adapter.weather.robieandnorth",
+            "sent_mono_ms": 12050,
+            "sent_utc": "2026-11-19T21:00:12Z",
+            "device_id": "weather.robieandnorth",
+            "entity_id": "outdoor.halifax.robieandnorth",
+            "location_scope": "outdoor",
+            "locality": "wan",
+            "boot_id": "wx-adapter-001",
+            "seq": 3,
+            "observed_mono_ms": 12000,
+            "observed_utc": "2026-11-19T21:00:12Z",
+            "freshness_ttl_ms": 600000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 11.2
+            },
+            "units": {
+              "temp_c": "degC"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-weather-adapter",
+              "mac": "ee309fbb0cb45e00500ad9403efd5a4743e5de269f170a941f0de6b7131d29a5"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "ignored",
+        "reason": "duplicate_observation"
+      }
+    },
+    {
+      "name": "outdoor_out_of_order_observation",
+      "steps": [
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 20050,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "adapter.weather.robieandnorth",
+            "sent_mono_ms": 20050,
+            "sent_utc": "2026-11-19T21:00:20Z",
+            "device_id": "weather.robieandnorth",
+            "entity_id": "outdoor.halifax.robieandnorth",
+            "location_scope": "outdoor",
+            "locality": "wan",
+            "boot_id": "wx-adapter-001",
+            "seq": 4,
+            "observed_mono_ms": 20000,
+            "observed_utc": "2026-11-19T21:00:20Z",
+            "freshness_ttl_ms": 600000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 11.4
+            },
+            "units": {
+              "temp_c": "degC"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-weather-adapter",
+              "mac": "06b3a339ca2a242e5bc36f5c1ecc3faa4115e84903388f1faeb08c98d2d9003e"
+            }
+          }
+        },
+        {
+          "op": "ingest_observation",
+          "now_mono_ms": 21000,
+          "sign_with_test_key": true,
+          "message": {
+            "schema_version": "1.0.0",
+            "kind": "sensor_observation",
+            "peer_id": "adapter.weather.robieandnorth",
+            "sent_mono_ms": 15050,
+            "sent_utc": "2026-11-19T21:00:15Z",
+            "device_id": "weather.robieandnorth",
+            "entity_id": "outdoor.halifax.robieandnorth",
+            "location_scope": "outdoor",
+            "locality": "wan",
+            "boot_id": "wx-adapter-001",
+            "seq": 2,
+            "observed_mono_ms": 15000,
+            "observed_utc": "2026-11-19T21:00:15Z",
+            "freshness_ttl_ms": 600000,
+            "quality": "ok",
+            "readings": {
+              "temp_c": 11.1
+            },
+            "units": {
+              "temp_c": "degC"
+            },
+            "auth": {
+              "scheme": "hmac-sha256",
+              "key_id": "test-weather-adapter",
+              "mac": "ad114194784b5fda4b88c32d800a7e8b6463815c79c62202adbf81e3d84e2e32"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "rejected",
+        "reason": "out_of_order_observation"
+      }
+    }
+  ]
+}

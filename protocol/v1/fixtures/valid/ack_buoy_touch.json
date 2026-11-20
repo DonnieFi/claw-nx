@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "ack_event",
+  "peer_id": "buoy.office.1",
+  "sent_mono_ms": 31010,
+  "sent_utc": "2026-11-19T21:00:31Z",
+  "ack_id": "ack-ev1-buoy-office",
+  "event_id": 1,
+  "revision": 1,
+  "device_id": "buoy.office.1",
+  "entity_id": "buoy.office",
+  "boot_id": "buoy-boot-001",
+  "seq": 2,
+  "acked_mono_ms": 31000,
+  "acked_utc": "2026-11-19T21:00:31Z",
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "test-buoy-office",
+    "mac": "c44814505e1c419f5cb6c329738395f4276554b48cbfa5c09a8cfce3fe4d8db9"
+  }
+}

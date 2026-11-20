@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "sensor_observation",
+  "peer_id": "buoy.office.1",
+  "sent_mono_ms": 11020,
+  "sent_utc": "2026-11-19T21:00:11Z",
+  "device_id": "buoy.office.1",
+  "entity_id": "buoy.office",
+  "location_scope": "indoor",
+  "locality": "local_lan",
+  "boot_id": "buoy-boot-001",
+  "seq": 1,
+  "observed_mono_ms": 11000,
+  "observed_utc": "2026-11-19T21:00:11Z",
+  "freshness_ttl_ms": 30000,
+  "quality": "ok",
+  "readings": {
+    "temp_c": 27.1,
+    "humidity_pct": 45.2
+  },
+  "units": {
+    "temp_c": "degC",
+    "humidity_pct": "%RH"
+  },
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "test-buoy-office",
+    "mac": "7c9842b7e5a95f5e5c1297384ea4bddfc411f4263d5c5e573b11a2f2489cbfdb"
+  }
+}

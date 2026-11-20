@@ -1,0 +1,189 @@
+{
+  "schema_version": "1.0.0",
+  "protocol_name": "claw-nx-device-protocol",
+  "architecture": {
+    "runtime": "qnx-8.0-rtos",
+    "dds_rtps_required": false,
+    "transport_binding": "deferred",
+    "max_message_bytes": 2048
+  },
+  "dependencies": {
+    "local_lan": [
+      "esp8266_dht11",
+      "claw_buoy",
+      "light_actuator",
+      "camera_metadata"
+    ],
+    "wan": [
+      "outdoor_weather",
+      "openclaw_adapter"
+    ]
+  },
+  "enums": {
+    "kind": [
+      "capability_manifest",
+      "sensor_observation",
+      "actuator_command",
+      "command_receipt",
+      "ack_event",
+      "camera_metadata",
+      "state_snapshot"
+    ],
+    "locality": [
+      "local_lan",
+      "wan"
+    ],
+    "demo_scope": [
+      "required",
+      "optional_context",
+      "extension_only"
+    ],
+    "location_scope": [
+      "indoor",
+      "outdoor"
+    ],
+    "quality": [
+      "ok",
+      "degraded",
+      "unavailable"
+    ],
+    "auth_scheme": [
+      "hmac-sha256"
+    ],
+    "receipt_stage": [
+      "received",
+      "applied",
+      "rejected"
+    ],
+    "outdoor_status": [
+      "fresh",
+      "stale",
+      "missing"
+    ],
+    "incident_classification": [
+      "none",
+      "room_incident",
+      "weather",
+      "unknown"
+    ]
+  },
+  "units": {
+    "temp_c": "degC",
+    "feels_like_c": "degC",
+    "dew_point_c": "degC",
+    "humidity_pct": "%RH",
+    "wind_kmh": "km/h",
+    "gust_kmh": "km/h",
+    "wind_dir_deg": "deg",
+    "pressure_kpa": "kPa",
+    "rain_daily_mm": "mm"
+  },
+  "envelope_required": [
+    "schema_version",
+    "kind",
+    "peer_id",
+    "sent_mono_ms",
+    "sent_utc",
+    "auth"
+  ],
+  "messages": {
+    "capability_manifest": {
+      "required": ["devices"],
+      "device_required": [
+        "device_id",
+        "entity_id",
+        "capability",
+        "locality",
+        "required_for_local_control",
+        "demo_scope",
+        "permission_basis",
+        "units"
+      ]
+    },
+    "sensor_observation": {
+      "required": [
+        "device_id",
+        "entity_id",
+        "location_scope",
+        "locality",
+        "boot_id",
+        "seq",
+        "observed_mono_ms",
+        "observed_utc",
+        "freshness_ttl_ms",
+        "quality",
+        "readings",
+        "units"
+      ]
+    },
+    "actuator_command": {
+      "required": [
+        "command_id",
+        "event_id",
+        "revision",
+        "target_device_id",
+        "target_entity_id",
+        "action",
+        "params",
+        "issued_mono_ms",
+        "expires_mono_ms",
+        "issued_utc",
+        "expires_utc",
+        "idempotency_key",
+        "locality"
+      ]
+    },
+    "command_receipt": {
+      "required": [
+        "receipt_id",
+        "command_id",
+        "event_id",
+        "revision",
+        "device_id",
+        "stage",
+        "applied_mono_ms",
+        "reason"
+      ]
+    },
+    "ack_event": {
+      "required": [
+        "ack_id",
+        "event_id",
+        "revision",
+        "device_id",
+        "entity_id",
+        "boot_id",
+        "seq",
+        "acked_mono_ms",
+        "acked_utc"
+      ]
+    },
+    "camera_metadata": {
+      "required": [
+        "device_id",
+        "entity_id",
+        "demo_scope",
+        "frame_seq",
+        "captured_mono_ms",
+        "captured_utc",
+        "format",
+        "width",
+        "height"
+      ]
+    },
+    "state_snapshot": {
+      "required": [
+        "snapshot_id",
+        "qnx_boot_id",
+        "snapshot_seq",
+        "captured_mono_ms",
+        "captured_utc",
+        "suppress_obsolete_urgent",
+        "devices",
+        "active_incident",
+        "outdoor_context",
+        "outbox_watermark"
+      ]
+    }
+  }
+}

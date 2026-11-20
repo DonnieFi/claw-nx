@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "camera_metadata",
+  "peer_id": "ext.camera.sample",
+  "sent_mono_ms": 15000,
+  "sent_utc": "2026-11-19T21:00:15Z",
+  "device_id": "ext.camera.sample",
+  "entity_id": "ext.camera.sample",
+  "demo_scope": "extension_only",
+  "frame_seq": 42,
+  "captured_mono_ms": 14995,
+  "captured_utc": "2026-11-19T21:00:15Z",
+  "format": "NV12",
+  "width": 640,
+  "height": 480,
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "test-camera-ext",
+    "mac": "47419541249c59b9fff37181b87f9c503de7a304e9c24afc5018fc7d9ccb47c1"
+  }
+}

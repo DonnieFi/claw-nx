@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "actuator_command",
+  "peer_id": "qnx.orchestrator",
+  "sent_mono_ms": 40005,
+  "sent_utc": "2026-11-19T21:00:40Z",
+  "command_id": "cmd-ev1-rev2-light",
+  "event_id": 1,
+  "revision": 2,
+  "target_device_id": "light.office.1",
+  "target_entity_id": "actuator.office.light",
+  "action": "signal_alert",
+  "params": {
+    "pattern": "amber_pulse",
+    "duration_ms": 5000
+  },
+  "issued_mono_ms": 40000,
+  "expires_mono_ms": 55000,
+  "issued_utc": "2026-11-19T21:00:40Z",
+  "expires_utc": "2026-11-19T21:00:55Z",
+  "idempotency_key": "ev1-rev2-light.office.1-signal_alert",
+  "locality": "local_lan",
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "test-qnx-orchestrator",
+    "mac": "4f5a57788bbfe52f855366d40a895db0652ec9f2a7c735d34c20acfc347e727b"
+  }
+}
