@@ -1,0 +1,253 @@
+:root {
+  --bg: #0f1412;
+  --panel: #161d1a;
+  --border: #2e4238;
+  --fg: #d9ece0;
+  --muted: #93aba0;
+  --phosphor: #58f278;
+  --amber: #ffb000;
+  --crit: #ff5c5c;
+  --mono: ui-monospace, "Cascadia Mono", "Liberation Mono", Menlo, Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 1rem 1.25rem 2rem;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 14px;
+  line-height: 1.45;
+  position: relative;
+}
+
+/* Subtle CRT scanline texture disabled automatically under reduced motion. */
+body::after {
+  content: "";
+  pointer-events: none;
+  position: fixed;
+  inset: 0;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0.08) 0px,
+    rgba(0, 0, 0, 0.08) 1px,
+    transparent 2px,
+    transparent 4px
+  );
+  opacity: 0.35;
+}
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  border: 2px solid var(--border);
+  background: var(--panel);
+  margin-bottom: 1rem;
+}
+
+.brand h1 {
+  margin: 0;
+  font-size: 1.15rem;
+  letter-spacing: 0.06em;
+  color: var(--phosphor);
+}
+
+.brand p {
+  margin: 0.15rem 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.status-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.pill {
+  padding: 0.3rem 0.6rem;
+  border: 1px solid var(--border);
+  background: #0d1210;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.pill-ok {
+  border-color: var(--phosphor);
+  color: var(--phosphor);
+}
+
+.pill-warn {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.pill-crit {
+  border-color: var(--crit);
+  color: var(--crit);
+}
+
+.pill-muted {
+  border-color: var(--muted);
+  color: var(--muted);
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.card {
+  border: 2px solid var(--border);
+  background: var(--panel);
+  padding: 0.9rem 1rem;
+}
+
+.card h2 {
+  margin: 0 0 0.65rem;
+  font-size: 0.95rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--phosphor);
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.35rem;
+}
+
+.incident-card {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 1rem;
+  align-items: start;
+  margin-bottom: 1rem;
+}
+
+.incident-headline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin-bottom: 0.5rem;
+}
+
+.kv-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+}
+
+.kv {
+  border: 1px solid var(--border);
+  padding: 0.45rem 0.6rem;
+  background: #0d1210;
+}
+
+.kv-label {
+  display: block;
+  font-size: 0.72rem;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.kv-value {
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+
+.sensor-row,
+.device-row {
+  border: 1px solid var(--border);
+  background: #0d1210;
+  padding: 0.55rem 0.7rem;
+  margin-bottom: 0.5rem;
+}
+
+.row-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-weight: 700;
+}
+
+.row-meta {
+  color: var(--muted);
+  font-size: 0.82rem;
+  margin-top: 0.25rem;
+}
+
+details {
+  margin-top: 0.45rem;
+  border-top: 1px dashed var(--border);
+  padding-top: 0.35rem;
+}
+
+summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+pre {
+  margin: 0.35rem 0 0;
+  padding: 0.5rem;
+  background: #090d0b;
+  overflow-x: auto;
+  font-size: 0.78rem;
+}
+
+.timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.timeline li {
+  border-left: 3px solid var(--border);
+  padding: 0.35rem 0.65rem;
+  margin-bottom: 0.45rem;
+  background: #0d1210;
+}
+
+.timeline .ts {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.notice {
+  padding: 0.6rem 0.75rem;
+  border: 2px dashed var(--amber);
+  background: #1b170e;
+  color: var(--fg);
+  margin-bottom: 1rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body::after {
+    display: none;
+  }
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .card,
+  .pill,
+  .kv,
+  .sensor-row,
+  .device-row {
+    border: 2px solid ButtonText;
+  }
+}

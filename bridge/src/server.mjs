@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +8,15 @@ import { AdapterStore } from "./store.mjs";
 import { createTools } from "./tools.mjs";
 
 const MAX_BODY_BYTES = 8192;
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CONSOLE_DIR = path.resolve(HERE, "../console");
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json; charset=utf-8",
+};
 
 function sendJson(res, statusCode, body) {
   const payload = JSON.stringify(body);
@@ -15,6 +25,34 @@ function sendJson(res, statusCode, body) {
     "content-length": Buffer.byteLength(payload),
   });
   res.end(payload);
+}
+
+function serveConsoleAsset(res, relPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(relPath);
+  } catch {
+    return sendJson(res, 400, { error: "bad_path" });
+  }
+  if (decoded.includes("..") || decoded.startsWith("/") || decoded.includes("\\")) {
+    return sendJson(res, 403, { error: "forbidden" });
+  }
+  const full = path.resolve(CONSOLE_DIR, decoded);
+  if (full !== CONSOLE_DIR && !full.startsWith(CONSOLE_DIR + path.sep)) {
+    return sendJson(res, 403, { error: "forbidden" });
+  }
+  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+    return sendJson(res, 404, { error: "not_found" });
+  }
+  const ext = path.extname(full);
+  const contentType = MIME_TYPES[ext] || "application/octet-stream";
+  const body = fs.readFileSync(full);
+  res.writeHead(200, {
+    "content-type": contentType,
+    "content-length": body.length,
+    "cache-control": "no-store",
+  });
+  res.end(body);
 }
 
 function readJsonBody(req) {
@@ -52,6 +90,12 @@ export function createAdapterServer({ store }) {
       : Date.now();
 
     try {
+      if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/console" || url.pathname === "/console/")) {
+        return serveConsoleAsset(res, "index.html");
+      }
+      if (req.method === "GET" && url.pathname.startsWith("/console/")) {
+        return serveConsoleAsset(res, url.pathname.slice("/console/".length));
+      }
       if (req.method === "GET" && url.pathname === "/health") {
         return sendJson(res, 200, { ok: true, adapter: "claw-nx-adapter", authority: "qnx" });
       }

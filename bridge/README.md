@@ -13,9 +13,14 @@ Zero-dependency Node.js (>=22.5, verified on Node 26) OpenClaw adapter with plug
 - `clawx_event_history` — deduplicated chronological event log filterable by `event_id` or `kind`.
 - `clawx_explain_room` — grounded evidence bundle answering *"What happened in that room?"* (readings, warnings, acknowledgments, escalations, recovery, outdoor context).
 
+## Control Tower Console (`bridge/console/`)
+- Served directly at `http://127.0.0.1:8787/` (companion web UI, zero build toolchain or external libraries).
+- Strict projection of adapter state (`/api/state`, `/api/inventory`, `/api/history`): never runs a second rule engine.
+- Displays room telemetry freshness, neighbor outdoor reading & freshness (`fresh` / `stale` / `missing`, never cooling), room-incident vs. weather classification, authoritative countdowns, separate Adapter / QNX / OpenClaw health pills (unreachable adapter marks QNX `UNKNOWN`, never falsely stopped), original SVG Lobster Dex portraits, and full `@media (prefers-reduced-motion: reduce)` + text/symbol severity support.
+
 ## Running Tests & Standalone Server
 
 ```bash
-node --test bridge/test/adapter.test.mjs
+node --test bridge/test/adapter.test.mjs bridge/test/console.test.mjs
 CLAWX_DB_PATH=/tmp/clawx-adapter.sqlite node bridge/src/server.mjs
 ```
