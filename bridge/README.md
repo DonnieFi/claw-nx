@@ -18,9 +18,13 @@ Zero-dependency Node.js (>=22.5, verified on Node 26) OpenClaw adapter with plug
 - Strict projection of adapter state (`/api/state`, `/api/inventory`, `/api/history`): never runs a second rule engine.
 - Displays room telemetry freshness, neighbor outdoor reading & freshness (`fresh` / `stale` / `missing`, never cooling), room-incident vs. weather classification, authoritative countdowns, separate Adapter / QNX / OpenClaw health pills (unreachable adapter marks QNX `UNKNOWN`, never falsely stopped), original SVG Lobster Dex portraits, and full `@media (prefers-reduced-motion: reduce)` + text/symbol severity support.
 
+## Packaging, Clean Install & Extension Example
+- See [docs/INSTALL.md](docs/INSTALL.md) for pinned runtime/OpenClaw versions, clean install/uninstall via [scripts/install.mjs](scripts/install.mjs), secrets exclusion rules, and tool schemas.
+- See [examples/second-device/README.md](examples/second-device/README.md) for adding a second room sensor (`room.kitchen.dht11`) with zero core rule or adapter code changes.
+
 ## Running Tests & Standalone Server
 
 ```bash
-node --test bridge/test/adapter.test.mjs bridge/test/console.test.mjs
+node --test bridge/test/adapter.test.mjs bridge/test/console.test.mjs bridge/test/packaging.test.mjs
 CLAWX_DB_PATH=/tmp/clawx-adapter.sqlite node bridge/src/server.mjs
 ```

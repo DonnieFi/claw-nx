@@ -1,0 +1,17 @@
+{
+  "qnx-orchestrator": {
+    "peer_id": "qnx.orchestrator",
+    "secret": "REPLACE_WITH_LOCAL_HMAC_SECRET",
+    "allowed_kinds": ["capability_manifest", "actuator_command", "state_snapshot"]
+  },
+  "esp8266-office": {
+    "peer_id": "esp8266.office.1",
+    "secret": "REPLACE_WITH_LOCAL_HMAC_SECRET",
+    "allowed_kinds": ["sensor_observation"]
+  },
+  "esp8266-kitchen": {
+    "peer_id": "esp8266.kitchen.1",
+    "secret": "REPLACE_WITH_LOCAL_HMAC_SECRET",
+    "allowed_kinds": ["sensor_observation"]
+  }
+}

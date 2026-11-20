@@ -1,0 +1,26 @@
+{
+  "name": "claw-nx-openclaw-adapter",
+  "version": "1.0.0",
+  "description": "Zero-dependency OpenClaw plugin and HTTP projection adapter for QNX 8.0 home-device orchestration.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "openclaw": {
+    "pluginId": "claw-nx-adapter",
+    "manifest": "./openclaw.plugin.json",
+    "supportedOpenClawVersion": "2026.x (public register(api)/registerTool plugin interface)",
+    "verifiedRuntime": "Node v26.13.0 (built-in node:sqlite); clawhub@0.26.0"
+  },
+  "exports": {
+    ".": "./src/tools.mjs",
+    "./store": "./src/store.mjs",
+    "./server": "./src/server.mjs",
+    "./auth": "./src/auth.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/adapter.test.mjs test/console.test.mjs test/packaging.test.mjs",
+    "smoke": "node --test test/packaging.test.mjs"
+  }
+}

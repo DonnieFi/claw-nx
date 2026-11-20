@@ -1,0 +1,34 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "capability_manifest",
+  "peer_id": "qnx.orchestrator",
+  "sent_mono_ms": 2000,
+  "sent_utc": "2026-11-20T07:00:02Z",
+  "devices": [
+    {
+      "device_id": "esp8266.office.1",
+      "entity_id": "room.office.dht11",
+      "capability": "esp8266_dht11",
+      "locality": "local_lan",
+      "required_for_local_control": true,
+      "demo_scope": "required",
+      "permission_basis": "owner_hardware",
+      "units": { "temp_c": "degC", "humidity_pct": "%RH" }
+    },
+    {
+      "device_id": "esp8266.kitchen.1",
+      "entity_id": "room.kitchen.dht11",
+      "capability": "esp8266_dht11",
+      "locality": "local_lan",
+      "required_for_local_control": true,
+      "demo_scope": "required",
+      "permission_basis": "owner_hardware",
+      "units": { "temp_c": "degC", "humidity_pct": "%RH" }
+    }
+  ],
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "qnx-orchestrator",
+    "mac": "sign-with-local-keyring-at-runtime"
+  }
+}

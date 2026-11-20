@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0.0",
+  "kind": "sensor_observation",
+  "peer_id": "esp8266.kitchen.1",
+  "sent_mono_ms": 15020,
+  "sent_utc": "2026-11-20T07:00:15Z",
+  "device_id": "esp8266.kitchen.1",
+  "entity_id": "room.kitchen.dht11",
+  "location_scope": "indoor",
+  "locality": "local_lan",
+  "boot_id": "kitchen-boot-001",
+  "seq": 1,
+  "observed_mono_ms": 15000,
+  "observed_utc": "2026-11-20T07:00:15Z",
+  "freshness_ttl_ms": 30000,
+  "quality": "ok",
+  "readings": {
+    "temp_c": 23.4,
+    "humidity_pct": 48
+  },
+  "units": {
+    "temp_c": "degC",
+    "humidity_pct": "%RH"
+  },
+  "auth": {
+    "scheme": "hmac-sha256",
+    "key_id": "esp8266-kitchen",
+    "mac": "sign-with-local-keyring-at-runtime"
+  }
+}
