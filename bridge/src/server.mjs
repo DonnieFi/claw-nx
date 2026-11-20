@@ -1,0 +1,113 @@
+#!/usr/bin/env node
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadKeyring } from "./auth.mjs";
+import { AdapterStore } from "./store.mjs";
+import { createTools } from "./tools.mjs";
+
+const MAX_BODY_BYTES = 8192;
+
+function sendJson(res, statusCode, body) {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let bytes = 0;
+    const chunks = [];
+    req.on("data", (chunk) => {
+      bytes += chunk.length;
+      if (bytes > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error("body_too_large"), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      try {
+        const text = Buffer.concat(chunks).toString("utf8").trim();
+        resolve(text ? JSON.parse(text) : {});
+      } catch {
+        reject(Object.assign(new Error("invalid_json"), { statusCode: 400 }));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+export function createAdapterServer({ store }) {
+  const tools = new Map(createTools(store).map((t) => [t.name, t]));
+
+  return http.createServer(async (req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    const nowMonoMs = url.searchParams.has("now_mono_ms")
+      ? Number(url.searchParams.get("now_mono_ms"))
+      : Date.now();
+
+    try {
+      if (req.method === "GET" && url.pathname === "/health") {
+        return sendJson(res, 200, { ok: true, adapter: "claw-nx-adapter", authority: "qnx" });
+      }
+      if (req.method === "POST" && url.pathname === "/ingest") {
+        const msg = await readJsonBody(req);
+        const result = store.ingest(msg, nowMonoMs);
+        const code = result.status === "rejected" ? 400 : 200;
+        return sendJson(res, code, result);
+      }
+      if (req.method === "GET" && url.pathname === "/api/inventory") {
+        return sendJson(res, 200, { devices: store.getDeviceInventory(nowMonoMs) });
+      }
+      if (req.method === "GET" && url.pathname === "/api/state") {
+        return sendJson(res, 200, store.getRoomState(nowMonoMs));
+      }
+      if (req.method === "GET" && url.pathname === "/api/history") {
+        const eventId = url.searchParams.get("event_id");
+        const kind = url.searchParams.get("kind");
+        const limit = url.searchParams.get("limit");
+        return sendJson(res, 200, {
+          events: store.getEventHistory({
+            eventId: eventId ? Number(eventId) : null,
+            kind,
+            limit: limit ? Number(limit) : 50,
+          }),
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/api/explain") {
+        const limit = url.searchParams.get("limit");
+        return sendJson(res, 200, store.explainRoom(nowMonoMs, limit ? Number(limit) : 25));
+      }
+      if (req.method === "POST" && url.pathname.startsWith("/api/tools/")) {
+        const name = url.pathname.slice("/api/tools/".length);
+        const tool = tools.get(name);
+        if (!tool) {
+          return sendJson(res, 404, { error: `unknown_tool:${name}` });
+        }
+        const params = await readJsonBody(req);
+        return sendJson(res, 200, tool.execute(params));
+      }
+      return sendJson(res, 404, { error: "not_found" });
+    } catch (err) {
+      return sendJson(res, err.statusCode || 500, { error: err.message || "internal_error" });
+    }
+  });
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const dbPath = process.env.CLAWX_DB_PATH || "/tmp/clawx-adapter.sqlite";
+  const keyring = process.env.CLAWX_KEYRING_PATH ? loadKeyring(process.env.CLAWX_KEYRING_PATH) : null;
+  const host = process.env.CLAWX_HOST || "127.0.0.1";
+  const port = Number(process.env.CLAWX_PORT || "8787");
+  const store = new AdapterStore({ dbPath, keyring });
+  const server = createAdapterServer({ store });
+  server.listen(port, host, () => {
+    console.log(`claw-nx adapter listening on http://${host}:${port} (db=${dbPath})`);
+  });
+}

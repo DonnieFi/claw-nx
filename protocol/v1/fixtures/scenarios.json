@@ -35,7 +35,7 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-esp8266-office",
-              "mac": "3eeff306994d8ab6ea431d71e5ffd2e0c24deb3fe0e25262d036b0753f994790"
+              "mac": "695ed81fd565f88be509a4de2a414abdf8e8d6d7d9c3095e98e697a9ba7211a7"
             }
           }
         },
@@ -70,7 +70,7 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-esp8266-office",
-              "mac": "3eeff306994d8ab6ea431d71e5ffd2e0c24deb3fe0e25262d036b0753f994790"
+              "mac": "695ed81fd565f88be509a4de2a414abdf8e8d6d7d9c3095e98e697a9ba7211a7"
             }
           }
         }
@@ -114,7 +114,7 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-esp8266-office",
-              "mac": "a270289f9a32a899e82db969d5fa3ea9fb41249351479bfd0668ccfaec36ea8b"
+              "mac": "5ec7464e228dcf1cdf813c833c27d916688241265a345dee8e7c245298f5b3ed"
             }
           }
         },
@@ -149,7 +149,7 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-esp8266-office",
-              "mac": "42084feeb74356d6fcb5ede39bed3d2b6df18b9358bd8942801c08110a52bf8f"
+              "mac": "3ab37eb52c8a990dff98a8c5956713d9cfb3707c62cdef10d14693ff536529b9"
             }
           }
         }
@@ -547,7 +547,7 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-esp8266-office",
-              "mac": "f757db887c351bd03cf00a811f05d745200d6aaa85fc64ae7b0368989fea703e"
+              "mac": "d0dc454b3e37ad941e2fccb4ad68dfbea3e1adf694ef22e2dac2ab581894b31d"
             }
           }
         },

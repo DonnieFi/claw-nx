@@ -32,15 +32,26 @@ ENUMS = SCHEMA["enums"]
 UNITS = SCHEMA["units"]
 
 
+def _normalize_canonical(obj: Any) -> Any:
+    """Normalize whole-number floats (e.g. 46.0 -> 46) to match JS/JCS JSON serialization."""
+    if isinstance(obj, dict):
+        return {k: _normalize_canonical(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_normalize_canonical(v) for v in obj]
+    if isinstance(obj, float) and obj.is_integer():
+        return int(obj)
+    return obj
+
+
 def canonical_signing_bytes(message: dict[str, Any]) -> bytes:
-    """Canonical JSON excluding auth.mac so signatures are deterministic."""
+    """Canonical JSON excluding auth.mac so signatures match across Python and Node."""
     clone = copy.deepcopy(message)
     auth = clone.get("auth")
     if isinstance(auth, dict) and "mac" in auth:
         auth = dict(auth)
         auth.pop("mac", None)
         clone["auth"] = auth
-    return json.dumps(clone, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(_normalize_canonical(clone), sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def compute_mac(message: dict[str, Any], secret: str) -> str:

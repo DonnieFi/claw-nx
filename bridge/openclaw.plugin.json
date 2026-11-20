@@ -1,0 +1,29 @@
+{
+  "id": "claw-nx-adapter",
+  "name": "claw-nx QNX Device Adapter",
+  "version": "1.0.0",
+  "description": "Plugin-owned SQLite projection and grounded query tools for QNX 8.0 home-device orchestration.",
+  "entry": "./src/tools.mjs",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "dbPath": {
+        "type": "string",
+        "description": "Path to plugin-owned SQLite database file (never an OpenClaw internal DB)."
+      },
+      "keyringPath": {
+        "type": "string",
+        "description": "Path to JSON peer keyring for HMAC-SHA256 message verification."
+      },
+      "listenHost": {
+        "type": "string",
+        "default": "127.0.0.1"
+      },
+      "listenPort": {
+        "type": "integer",
+        "default": 8787
+      }
+    }
+  }
+}

@@ -25,6 +25,6 @@
   "auth": {
     "scheme": "hmac-sha256",
     "key_id": "test-esp8266-office",
-    "mac": "3eeff306994d8ab6ea431d71e5ffd2e0c24deb3fe0e25262d036b0753f994790"
+    "mac": "695ed81fd565f88be509a4de2a414abdf8e8d6d7d9c3095e98e697a9ba7211a7"
   }
 }
