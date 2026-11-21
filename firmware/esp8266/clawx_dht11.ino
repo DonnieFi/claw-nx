@@ -240,7 +240,7 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
     return;
   }
 
-  if (g_udp.beginPacket(QNX_TARGET_IP, QNX_INGRESS_PORT)) {
+  if (WiFi.status() == WL_CONNECTED && g_udp.beginPacket(QNX_TARGET_IP, QNX_INGRESS_PORT)) {
     g_udp.write((const uint8_t *)signed_buf, (size_t)n_out);
     g_udp.endPacket();
   }
