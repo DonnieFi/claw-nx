@@ -3,54 +3,73 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>claw-nx Control Tower Console</title>
+    <title>CLAW-NX // QNX 8.0 Logic Flow Console</title>
     <link rel="stylesheet" href="/console/styles.css" />
   </head>
   <body>
-    <header class="topbar">
-      <div class="brand">
-        <h1>CLAW-NX // CONTROL TOWER CONSOLE</h1>
-        <p>Adapter-backed projection — QNX 8.0 owns rules, deadlines, and local coordination</p>
-      </div>
-      <div id="status-pills" class="status-pills" aria-live="polite"></div>
-    </header>
+    <div class="crt-frame">
+      <!-- UNIFIED DEMO HUB NAVIGATION BAR -->
+      <nav class="hub-nav" aria-label="Demo hub views">
+        <span class="hub-nav-label">CLAW-NX DEMO VIEWS:</span>
+        <a href="/console/" class="hub-link active">1. Logic Flowchart Console (Live)</a>
+        <a href="/storyboard.html" class="hub-link">2. Storyboard (2:45 Demo)</a>
+        <a href="/codelab.html" class="hub-link">3. QNX 8.0 Codelab</a>
+        <a href="/qnx-tech.html" class="hub-link">4. QNX Technologies</a>
+        <a href="/fault-matrix.html" class="hub-link">5. 7-Scenario Fault Matrix</a>
+        <a href="/overview.html" class="hub-link">6. Bead Progress Graph</a>
+      </nav>
 
-    <div id="disconnect-notice" class="notice" role="alert" hidden></div>
+      <!-- COMPACT BRAND + STATUS BAR -->
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-badge">
+            <span class="qnx-logo">QNX<span class="qnx-coral">8.0</span></span>
+            <span class="qnx-everywhere">EVERYWHERE</span>
+          </div>
+          <div>
+            <h1>CLAW-NX // CONTROL TOWER CONSOLE</h1>
+            <p class="tagline">QNX connects the devices. OpenClaw connects the possibilities.</p>
+          </div>
+        </div>
+        <div id="status-pills" class="status-pills" aria-live="polite"></div>
+      </header>
 
-    <section class="card incident-card" aria-label="Active incident overview">
-      <div id="dex-slot"></div>
-      <div>
-        <h2>Active Incident &amp; Classification</h2>
-        <div id="incident-headline" class="incident-headline"></div>
-        <div id="incident-kpis" class="kv-list"></div>
-        <details>
-          <summary>Expand authoritative incident &amp; reconcile payload</summary>
-          <pre id="incident-raw">{}</pre>
-        </details>
-      </div>
-    </section>
+      <div id="disconnect-notice" class="notice" role="alert" hidden></div>
 
-    <section class="grid" aria-label="Telemetry comparison">
-      <div class="card">
-        <h2>Indoor Room Telemetry</h2>
-        <div id="indoor-list"></div>
-      </div>
-      <div class="card">
-        <h2>Outdoor Context (Neighbor Weather Station)</h2>
-        <div id="outdoor-panel"></div>
-      </div>
-    </section>
+      <!-- MAIN VISUAL LOGIC FLOWCHART (IF / AND GATES -> STATES -> OUTPUTS) -->
+      <section class="flowchart-stage" aria-label="QNX Real-Time Rule Logic Flowchart">
+        <div id="logic-flowchart"></div>
+      </section>
 
-    <section class="grid" aria-label="Device rack and timeline">
-      <div class="card">
-        <h2>Device Rack (Local LAN vs WAN)</h2>
-        <div id="device-rack"></div>
-      </div>
-      <div class="card">
-        <h2>Chronological Event Timeline</h2>
-        <ul id="timeline" class="timeline"></ul>
-      </div>
-    </section>
+      <!-- COLLAPSED INSPECTOR DRAWER (keeps existing DOM IDs & raw diagnostics tucked away) -->
+      <details class="inspector-drawer">
+        <summary>INSPECT RAW TELEMETRY, DEVICE RACK &amp; SLOG2 EVENT TAPE</summary>
+        <div class="drawer-grid">
+          <div class="drawer-box">
+            <h3>ACTIVE INCIDENT KPIs</h3>
+            <div id="incident-headline" class="incident-headline"></div>
+            <div id="incident-kpis" class="kv-list"></div>
+            <pre id="incident-raw">{}</pre>
+          </div>
+          <div class="drawer-box">
+            <h3>SENSORS &amp; WEATHER</h3>
+            <div id="indoor-list"></div>
+            <div id="outdoor-panel"></div>
+          </div>
+          <div class="drawer-box">
+            <h3>DEVICE RACK</h3>
+            <div id="device-rack"></div>
+          </div>
+          <div class="drawer-box">
+            <h3>EVENT TAPE</h3>
+            <ul id="timeline" class="timeline"></ul>
+          </div>
+        </div>
+      </details>
+
+      <!-- Hidden anchor if renderIntoDom looks for standalone dex-slot before flowchart renders -->
+      <div id="dex-slot" hidden></div>
+    </div>
 
     <script type="module" src="/console/app.mjs"></script>
   </body>

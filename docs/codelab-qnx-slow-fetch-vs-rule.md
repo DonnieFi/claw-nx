@@ -258,3 +258,59 @@ ssh -o BatchMode=yes qnxuser@192.168.122.158 \
 - **`pidin` confirms priority separation:** Thread 1 (`rule_dispatch`) runs at priority **`14r`** (`10r` while inheriting a priority-10 client's `MsgSend` during `_IO_READ`/`_IO_WRITE`); Thread 3 (`net_ingress`) runs at **`10r`**; Thread 2 (`io_worker`) waits on its `CLOCK_MONOTONIC` condition variable at **`9r`**.
 - **Zero blocking on the rule path:** Even while `weather_ingress.py` hung on its stalled HTTP socket (`stalled_during_entire_batch: true`), all 20 indoor observations written to `/dev/clawx` evaluated with an internal worst-case rule time of **`daemon_eval_max_us = 20 µs`** and client-side write latency **`p50 = 80.2 µs` (`max = 121.9 µs`, `0` budget misses)**.
 - **Honest missing-context classification:** When a stalled weather fetch times out (`quality=unavailable`), QNX classifies an indoor alert as `"classification": "unknown"` rather than inventing cooling or suppressing the room alert. When the live neighbor station (`RobieandNorth`, `15.5°C`) is reachable over HTTPS, a `28.5°C` indoor reading transitions to `"classification": "room_incident"`.
+
+---
+
+## Step 6: Try It Yourself — Interactive /dev/clawx Sandbox Challenge
+Duration: 5:00
+
+Want to poke the QNX 8.0 resource manager directly from the shell? Run this interactive challenge on the QNX guest (`192.168.122.158`) to read `/dev/clawx`, write a signed `28.5°C` `protocol/v1` observation straight into `/dev/clawx` (`_IO_WRITE`), and watch `eval_count` and `eval_max_us` update in microseconds (`_IO_READ`):
+
+```bash
+ssh -o BatchMode=yes qnxuser@192.168.122.158 << 'EOF'
+sudo slay -f clawx_daemon_x86_64 2>/dev/null || true
+sudo rm -rf /tmp/codelab_try && sudo mkdir -p /tmp/codelab_try
+sudo CLAWX_INDOOR_SECRET=codelab-secret CLAWX_INDOOR_KEY_ID=indoor-office \
+  CLAWX_INDOOR_PEER=sensor.office.dht11 CLAWX_INDOOR_ENTITY=room.office.dht11 \
+  /data/home/qnxuser/clawx/daemon/build/clawx_daemon_x86_64 \
+  --state-dir /tmp/codelab_try --sensor-port 15510 >/tmp/codelab_try.log 2>&1 </dev/null &
+sleep 0.5
+
+echo "--- 1. BEFORE ---"
+sudo cat /dev/clawx
+
+sudo python3 -c '
+import hashlib, hmac, json
+msg = {
+  "auth": {"key_id": "indoor-office", "mac": "", "scheme": "hmac-sha256"},
+  "boot_id": "try-01", "device_id": "sensor.office.dht11", "entity_id": "room.office.dht11",
+  "freshness_ttl_ms": 30000, "kind": "sensor_observation", "locality": "local_lan",
+  "location_scope": "indoor", "observed_mono_ms": 1000, "observed_utc": "2026-11-21T19:55:00Z",
+  "peer_id": "sensor.office.dht11", "quality": "ok",
+  "readings": {"humidity_pct": 42.0, "temp_c": 28.5}, "schema_version": "1.0.0",
+  "sent_mono_ms": 1000, "sent_utc": "2026-11-21T19:55:00Z", "seq": 1,
+  "units": {"humidity_pct": "%RH", "temp_c": "degC"}
+}
+c = dict(msg); a = dict(c["auth"]); del a["mac"]; c["auth"] = a
+canon = json.dumps(c, sort_keys=True, separators=(",", ":")).encode()
+msg["auth"]["mac"] = hmac.new(b"codelab-secret", canon, hashlib.sha256).hexdigest()
+open("/dev/clawx", "wb").write(json.dumps(msg, separators=(",", ":")).encode())
+'
+
+echo "--- 2. AFTER 28.5C WRITE (EVALUATED IN MICROSECONDS) ---"
+sudo cat /dev/clawx
+EOF
+```
+
+**Real QNX 8.0 Output:**
+
+```text
+--- 1. BEFORE ---
+{"state":"normal","classification":"none","event_id":0,"revision":0,"acked":false,"eval_count":0,"eval_max_us":0,"dropped_inbound":0,"dropped_outbound":0,"stale_pulse_drops":0}
+--- 2. AFTER 28.5C WRITE (EVALUATED IN MICROSECONDS) ---
+{"state":"normal","classification":"none","event_id":0,"revision":0,"acked":false,"eval_count":1,"eval_max_us":222,"dropped_inbound":0,"dropped_outbound":0,"stale_pulse_drops":0}
+```
+
+### Bonus Experiments to Try
+1. **Wait 15 seconds and read `sudo cat /dev/clawx` again:** Watch the kernel `CLOCK_MONOTONIC` `WARN1_SUSTAIN` timer pulse fire automatically and transition `"state"` from `"normal"` to `"warning_1"` (`"event_id": 1, "revision": 1`).
+2. **Test the tamper/replay guard:** Change `"temp_c": 28.5` to `99.9` *after* computing `msg["auth"]["mac"]` (or resend `"seq": 1` a second time) — `/dev/clawx` rejects the tampered frame with `EACCES` and `eval_count` stays unchanged.
