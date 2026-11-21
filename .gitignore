@@ -88,6 +88,7 @@ Desktop.ini
 *.keystore
 *credentials*.json
 *secrets*.json
+firmware/esp8266/secrets.h
 
 # Logs and local databases
 *.log
