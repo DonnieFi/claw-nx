@@ -2,135 +2,184 @@
 
 [![Stars](https://img.shields.io/github/stars/DonnieFi/claw-nx?style=flat-square&logo=github)](https://github.com/DonnieFi/claw-nx/stargazers)
 [![Forks](https://img.shields.io/github/forks/DonnieFi/claw-nx?style=flat-square&logo=github)](https://github.com/DonnieFi/claw-nx/network/members)
-[![Issues](https://img.shields.io/github/issues/DonnieFi/claw-nx?style=flat-square)](https://github.com/DonnieFi/claw-nx/issues)
-[![License](https://img.shields.io/github/license/DonnieFi/claw-nx?style=flat-square)](https://github.com/DonnieFi/claw-nx)
+[![Issues](https://img.shields.io/github/issues/DonnieFi/claw-nx?style=flat-square&logo=github)](https://github.com/DonnieFi/claw-nx/issues)
+[![License](https://img.shields.io/github/license/DonnieFi/claw-nx?style=flat-square)](LICENSE)
 [![Hackathon](https://img.shields.io/badge/QNX%20Global%20Hackathon-2026-FF443A?style=flat-square)](https://qnx.devpost.com/)
 [![OpenClaw](https://img.shields.io/badge/OpenClaw-family-FF443A?style=flat-square)](https://github.com/openclaw/openclaw)
 [![QNX](https://img.shields.io/badge/QNX-8.0-black?style=flat-square)](https://www.qnx.com/)
 [![ESP32](https://img.shields.io/badge/ESP32-Claw%20Buoy-blue?style=flat-square)](https://github.com/DonnieFi/claw-buoy)
-[![Raspberry Pi](https://img.shields.io/badge/Raspberry%20Pi-4-C51A4A?style=flat-square&logo=raspberry-pi)](https://www.raspberrypi.com/)
+[![Raspberry Pi](https://img.shields.io/badge/Raspberry%20Pi-5-C51A4A?style=flat-square&logo=raspberry-pi)](https://www.raspberrypi.com/)
 
 **QNX connects the devices. OpenClaw connects the possibilities.**
 
-claw-nx is a home-device orchestrator pairing QNX 8.0 with [OpenClaw](https://github.com/openclaw/openclaw). QNX brings additional sensors and microcontrollers into the agent's world, coordinates devices locally, and executes explicit rules without an LLM call. OpenClaw adds service integrations, conversation, reasoning, and personality.
+`claw-nx` is a home-device orchestrator pairing **QNX 8.0** with **[OpenClaw](https://github.com/openclaw/openclaw)**. QNX owns deterministic local device coordination, bounded IPC, `CLOCK_MONOTONIC` alert deadlines, cross-Buoy acknowledgment fanout, and local light actuation — with zero LLM calls on the rule path. OpenClaw owns grounded room-history queries, conversation, optional bounded lobster personality, and WAN service escalations.
 
-[Claw Buoy](https://github.com/DonnieFi/claw-buoy), an ESP32 touchscreen companion, gives that partnership a face: lobster Dex mascots that react to the house and carry messages between rooms.
-
-**Status (2026-11-20):** Core software foundation landed (`protocol/v1/`, pure C99 rule engine in `engine/`, zero-dependency OpenClaw SQLite adapter + Control Tower Console + clean-host installer in `bridge/`, and [docs/storyboard.md](docs/storyboard.md)), and the QNX 8.0 QEMU guest boots headless on `virbr0` (`192.168.122.158`). The QNX IPC runtime (`claw-nx-pxl.13`), durable outbox (`.14`), direct Buoy listener (`.5`), ESP8266 ingress (`.4`), local light actuator (`.15`), and live QNX weather ingress (`.21`) are next under epic `claw-nx-pxl`.
+[Claw Buoy](https://github.com/DonnieFi/claw-buoy) (an ESP32 touchscreen companion with an AHT20 sensor) gives that partnership a face: original Lobster **Dex** portraits that react to the house and sync acknowledgments across rooms even when OpenClaw or WAN is offline.
 
 ![claw-nx banner](banner.png)
 
-## Each makes the other more capable
+> **Status (2026-11-21):**
+> - **Implemented, Hydrogen-reviewed, and host-tested on `main`:** Versioned `protocol/v1/` contract (`25` fixtures/scenarios, `9/9` tests), pure C99 rule engine (`engine/`, `11/11` virtual-clock suites), zero-dependency OpenClaw SQLite plugin + Control Tower Console + clean-host installer (`bridge/`, `11/11` tests), QNX 8.0 IPC/pulse/timer probe (`qnx/probe/`), QNX UDP sensor ingress + ESP8266 DHT11 sketch (`qnx/ingress/`, `7/7` tests + `firmware/esp8266/`), QNX multi-Buoy coordinator + ESP-IDF 5.4.2 Claw Buoy LAN bridge (`qnx/buoy/`, `4/4` tests + `firmware/claw-buoy-qnx/`), low-priority Ambient Weather ingress (`qnx/weather_ingress/`, `5/5` tests), and [docs/storyboard.md](docs/storyboard.md).
+> - **QNX 8.0 SDP cross-compilation verified:** `qcc 12.2.0` (`-std=c99 -D_QNX_SOURCE -Werror`) produces clean `x86_64` and `aarch64le` ELF binaries for `qnx/probe`, `qnx/ingress`, `qnx/buoy`, and `qnx/light` (`8/8` ELF binaries); QNX 8.0 x86_64 QEMU guest boots headless (`192.168.122.158` on `virbr0`).
+> - **In progress (Batch 4):** QNX local LAN light adapter (`qnx/light/`, `3/3` mock-HTTP host tests + QNX cross-compiled), QNX `/dev/clawx` resmgr IPC daemon (`claw-nx-pxl.13`), durable outbox (`.14`), OpenClaw escalations + bounded Dex personality (`.8`), live QNX guest execution (awaiting `ssh-copy-id`), and physical hardware verification (`.4`, `.5`, `.15`).
 
-An ESP8266 with a DHT11 is not an OpenClaw node in this setup. A QNX adapter makes its observations available alongside an existing Buoy's readings. QNX can use both to coordinate local behavior; OpenClaw can query them, explain events, and connect those events to external services.
+---
 
-In the other direction, OpenClaw gives the QNX-managed devices access to configured integrations such as Discord and Home Assistant lighting. Local collection, rules, acknowledgment, and default mascot behavior continue without the agent. Network-dependent actions retain their network dependencies.
+## System Architecture
 
-| Component | Responsibility |
-| --- | --- |
-| ESP8266 + DHT11 | Additional room temperature/humidity observations |
-| Neighbor weather station | Outdoor temperature and humidity, with permission, as context for indoor heat |
-| QNX Pi | Device adapters, live state, timed rules, alert lifecycle, local coordination, durable event outbox |
-| Claw Buoys | Local display, lobster characters, touch acknowledgment; existing OpenClaw features |
-| OpenClaw adapter | Device inventory, state/history projection, validated requests and agent tools |
-| OpenClaw | Conversation, optional generated personality, explanations and service coordination |
+Local detection, rule evaluation, monotonic deadlines, Claw Buoy alerts/ACKs, and local light actuation run strictly on the **local LAN under QNX 8.0**. Slow WAN weather fetches, disk/outbox flushing, and OpenClaw escalations are isolated from the rule path so a stalled fetch or agent outage never moves an indoor evaluation deadline.
 
-## The demo: a room gets too warm
+```mermaid
+flowchart LR
+    subgraph LAN["Local LAN (Works Without OpenClaw or WAN)"]
+        ESP["ESP8266 + DHT11\n(HMAC-SHA256 UDP)"]
+        BUOYS["Claw Buoys (ESP32)\nDisplay + Touch ACK + AHT20"]
+        LIGHT["Local Light Actuator\n(Hue Bridge or Local HA)"]
+    end
 
-A room sensor reports a sustained temperature condition. QNX compares it with the neighbor weather station when that outdoor reading is fresh. Indoor heat while it is cooler outside is a room incident. Indoor and outdoor both hot is weather: the Buoys can still show heat, and service escalation is labeled weather instead of a room fault. A missing outdoor reading leaves the indoor rule unchanged. QNX immediately sends a built-in lobster alert directly to the Buoys over local Wi-Fi. An acknowledgment on any Buoy updates all of them.
+    subgraph QNX["QNX 8.0 RTOS Target (VM / Pi 5)"]
+        ING["qnx/ingress\n(Low-Prio io-sock UDP)"]
+        ENG["Pure C99 Rule Engine\n(CLOCK_MONOTONIC + Pulses)"]
+        BCOORD["qnx/buoy\n(Multi-Buoy Fanout + ACK Sync)"]
+        LADP["qnx/light\n(Bounded Local HTTP)"]
+        OUTBOX["Durable Outbox\n(qnx6 Partition - Planned)"]
+        ING -->|"Validated Obs"| ENG
+        ENG -->|"Alert / Sync / Clear"| BCOORD
+        BCOORD -->|"Verified ACK"| ENG
+        ENG -->|"Local Actuate"| LADP
+        ENG -->|"Non-Blocking Enqueue"| OUTBOX
+    end
 
-- **First warning:** temperature-and-duration rule fires; a 15-second acknowledgment window begins.
-- **Acknowledged:** displays confirm someone has seen the alert; temperature monitoring continues.
-- **Unacknowledged:** QNX escalates to OpenClaw for a Discord message and a Home Assistant light flash.
-- **Second warning:** a higher-temperature or persistent-temperature rule dispatches all configured alert paths without another acknowledgment wait.
-- **Cooling:** sustained cooling below a recovery threshold restores normal displays automatically. Missing readings produce an unavailable state rather than a recovery.
+    subgraph WAN["Optional WAN / Reasoning Plane"]
+        WX["Ambient Weather Station\n(RobieandNorth)"]
+        WXI["qnx/weather_ingress\n(Low-Prio Bounded Timeout)"]
+        BRIDGE["OpenClaw Plugin (bridge/)\nSQLite + Tools + Console"]
+        OC["OpenClaw Agent\nQueries + 15s Dex Quip"]
+        SVC["Discord + HA Escalations"]
+        WX --> WXI
+        WXI -.->|"Optional Outdoor Obs"| ING
+        OUTBOX -.->|"Snapshot + Events"| BRIDGE
+        BRIDGE <--> OC
+        BRIDGE --> SVC
+    end
 
-OpenClaw can supply an expressive lobster response within a 15-second personality deadline. The local presentation is already visible. QNX rejects late responses that no longer match the active event. Cached characters and routine rules need no LLM tokens; generating fresh personality does.
-
-Finally, ask OpenClaw: **“What happened in that room?”** Its adapter should expose the readings, acknowledgment, escalation, and recovery as queryable evidence.
-
-This is an environmental-alert demonstration. Temperature does not establish whether an unconnected heater is switched on. Acknowledgment confirms receipt, not safety.
-
-## Two paths, one event
-
-```text
-ESP8266 + DHT11 ── indoor obs ──┐
-Neighbor station ── outdoor obs ┼──> QNX Pi
-                                     │
-                    ┌────────────────┴─────────────────┐
-                    ▼                                  ▼
-            Direct local Wi-Fi                  OpenClaw adapter
-              Claw Buoys                        state + event history
-          mascot / acknowledgment                      │
-                    │                               OpenClaw
-                    └──────────> QNX             /      |       \
-                                            Discord  HA lights  reasoning
+    ESP --> ING
+    BCOORD <-->|"Signed LAN UDP"| BUOYS
+    LADP -->|"Direct LAN HTTP"| LIGHT
 ```
 
-The local alert path bypasses the OpenClaw gateway. QNX owns decisions and deadlines; Wi-Fi delivery and remote services have variable latency. The demo will measure detection, display, acknowledgment and service delivery separately rather than claim unproven end-to-end guarantees.
+| Layer | Component | Responsibility |
+| --- | --- | --- |
+| **Local LAN** | `firmware/esp8266/` | Acquires DHT11 room temp/humidity; emits BearSSL HMAC-SHA256 signed `protocol/v1` UDP frames |
+| **Local LAN** | `firmware/claw-buoy-qnx/` | ESP-IDF 5.4.2 drop-in LAN QNX listener for [Claw Buoy](https://github.com/DonnieFi/claw-buoy) (`mbedtls` HMAC, touch ACK, applied receipts) |
+| **QNX 8.0** | `engine/` + `qnx/probe/` | Deterministic C99 alert state machine + native QNX `ChannelCreate` / `resmgr_attach` / `SIGEV_PULSE_PRIO_INHERIT` / `CLOCK_MONOTONIC` timers |
+| **QNX 8.0** | `qnx/ingress/`, `qnx/buoy/`, `qnx/light/` | Isolated `io-sock` workers (`priority 10`, `slog2`) for sensor verification, cross-Buoy ACK fanout, and bounded local light actuation |
+| **WAN (Optional)** | `qnx/weather_ingress/` | Separate low-priority stdlib process (`os.nice(10)`, bounded HTTP timeout) for neighbor Ambient station `RobieandNorth` |
+| **OpenClaw** | `bridge/` | Zero-dependency OpenClaw plugin (`node:sqlite`), 4 agent tools, Control Tower Console with original SVG Lobster Dex portraits, clean-host installer |
 
-QNX buffers upstream events during disconnection. On recovery the adapter reconciles current state and history without replaying obsolete light flashes or messages. Agent requests carry event identity, revision and expiry.
+---
 
-## Control tower console
+## Alert & Classification Flow
 
-A planned OpenClaw-connected instrument panel will make the partnership visible: room telemetry, a device rack, active warnings with acknowledgment countdowns, local response status, service delivery outcomes, and a chronological event log. Expand a device or incident for details.
+QNX evaluates sustained indoor heat deterministically on `CLOCK_MONOTONIC` and compares it with the neighbor weather station **only when the outdoor reading is fresh**. Silence or missing readings always evaluate to `unavailable` or `unknown` — never cooling.
 
-The visual direction is an original retro-futurist console: dark charcoal, phosphor-green instrumentation, amber warnings, restrained CRT effects, and lobster Dex portraits. Separate indicators show QNX local-control health and OpenClaw service reach. Stale readings and disconnected views remain explicit.
+```mermaid
+flowchart TD
+    OBS["Validated Room Observation\n(ESP8266 / Buoy)"] --> FRESH{"Fresh within\nfreshness_ttl_ms?"}
+    FRESH -- "No / Silence" --> UNAVAIL["State: UNAVAILABLE\nNotify Buoys (Never Cooling)"]
+    FRESH -- "Yes" --> HOT{"Sustained >=\nWarning 1?"}
+    HOT -- "No (Cooled <= Recovery)" --> CLEAR["State: NORMAL\nClear Buoys + Local Light"]
+    HOT -- "Yes" --> OUT{"Fresh Outdoor\nReading?"}
 
-The console will read the adapter's state and event history; QNX retains rule authority. Embedding inside OpenClaw depends on the installed version's capabilities; a companion web interface is the fallback. This is planned UI, not a working dashboard yet.
+    OUT -- "Cooler Outside\n(delta >= margin)" --> ROOM["Label: room_incident"]
+    OUT -- "Both Hot\n(delta < margin)" --> WEATHER["Label: weather\n(No Room-Fault Label)"]
+    OUT -- "Stale or Missing" --> UNK["Label: unknown\n(Indoor Rule Unchanged)"]
 
-## Build scope
+    ROOM --> W1["WARNING 1\nImmediate Local Dex Alert\nStart 15s Monotonic ACK Timer"]
+    WEATHER --> W1
+    UNK --> W1
 
-Start with one Raspberry Pi running QNX 8.0, one ESP8266/DHT11 sensor and the assembled Office Buoy. The neighbor weather station is a second observation once they share a station ID or local API. It is not required for the first indoor alert slice. Add a second Buoy to demonstrate cross-room acknowledgment; the intended home setup has two or three. The Pi's QNX image, networking support and device transports must be validated before implementation.
+    W1 --> ACK{"Touch ACK\non Any Buoy?"}
+    ACK -- "Yes (Before 15s)" --> SYNC["Cancel ACK Timer\nFan Out sync_ack to All Buoys\n(Monitoring Continues)"]
+    ACK -- "No (15s Expires)" --> ESC["WARNING 1 ESCALATED\nActuate Local Light\nEnqueue Upstream Escalation"]
 
-The implementation is tracked in Beads under **`claw-nx-pxl`**: target validation, protocol contracts, sensor integration, direct Buoy control, QNX lifecycle, OpenClaw adapter, service/personality integration and demonstration evidence. Run `bd ready` for actionable work.
+    SYNC --> W2{"Higher Temp or\nSustained Persist?"}
+    ESC --> W2
+    W2 -- "Yes" --> CRIT["WARNING 2 (Urgent)\nAll Buoys + Local Light\n+ Upstream Escalation"]
+```
+
+- **Zero tokens on routine operation:** Local rules, cached Dex mascots, and ACK fanout need zero LLM calls. Optional OpenClaw personality generation runs under a strict 15-second deadline (3s in labeled demo mode) and is rejected by QNX if its `event_id`/`revision` is stale.
+- **Grounded agent Q&A:** Ask OpenClaw *“What happened in that room?”* — the `bridge/` plugin answers from its SQLite event log with exact indoor/outdoor readings, classification (`room_incident` vs `weather` vs `unknown`), acknowledgment, and recovery evidence.
+- **Honest scope:** This is an environmental-alert demonstration, not a certified safety or medical device. Temperature alone does not prove whether an unconnected heater is switched on, and acknowledgment confirms receipt, not safety.
+
+---
+
+## Control Tower Console (`bridge/console/`)
+
+The OpenClaw plugin serves a zero-dependency retro-futurist instrument console (`/` and `/console/*`) directly from [bridge/src/server.mjs](bridge/src/server.mjs):
+- **Strict projection (no second rule engine):** Renders authoritative QNX state, indoor/outdoor freshness, `room_incident` vs `weather` vs `unknown` badges, live ACK countdowns, local vs. upstream response receipts, device rack, and chronological event log.
+- **Original Lobster Dex portraits ([dex.mjs](bridge/console/dex.mjs)):** Custom inline SVG artwork for every alert state, readable without color or animation (`prefers-reduced-motion` supported).
+- **Honest disconnect handling:** Displays `QNX LINK UNKNOWN` and freezes countdowns when QNX stops reporting rather than pretending the target stopped running.
+
+---
+
+## Repository Map
+
+| Path | Description | Status |
+| --- | --- | --- |
+| [`protocol/v1/`](protocol/v1/) | Versioned `1.0.0` message schema, canonical HMAC-SHA256 validator, `10` signed fixtures, `15` edge-case scenarios | Verified (`9/9` tests) |
+| [`engine/`](engine/) | Pure C99 deterministic alert state machine (zero OS/network/disk/LLM deps) | Verified (`11/11` suites) |
+| [`bridge/`](bridge/) | OpenClaw plugin (`openclaw.plugin.json`, `node:sqlite`), 4 agent tools, Control Tower Console, clean-host installer, kitchen second-device example | Verified (`11/11` tests) |
+| [`qnx/qemu/`](qnx/qemu/) | Ubuntu 24.04 container hosting QNX SDP 8.0 + x86_64 QEMU Quickstart guest (`./qnx doctor\|install\|boot`) | Booted headless (`192.168.122.158`) |
+| [`qnx/probe/`](qnx/probe/) | Native QNX 8.0 resmgr + `SIGEV_PULSE_PRIO_INHERIT` + `CLOCK_MONOTONIC` timer IPC probe | Cross-compiled (`x86_64`, `aarch64le`); awaits SSH key |
+| [`qnx/ingress/`](qnx/ingress/) | C99 `io-sock` UDP sensor ingress (`hmac_sha256`, depth-aware JSON parser, monotonic age translation, `slog2`) | Host-tested (`7/7`) + QNX cross-compiled |
+| [`qnx/buoy/`](qnx/buoy/) | C99 multi-Buoy local-LAN coordinator (alert fanout, receipt dedupe, cross-Buoy `sync_ack`) | Host-tested (`4/4`) + QNX cross-compiled |
+| [`qnx/light/`](qnx/light/) | C99 bounded local-LAN light actuator (Philips Hue Bridge + local HA REST, signed `command_receipt`) | Host-tested (`3/3`) + QNX cross-compiled |
+| [`qnx/weather_ingress/`](qnx/weather_ingress/) | Stdlib Python 3 low-priority Ambient Weather (`RobieandNorth`) UDP ingress with bounded HTTP timeouts | Host-tested (`5/5` incl. live C99 UDP) |
+| [`firmware/esp8266/`](firmware/esp8266/) | ESP8266 + DHT11 BearSSL HMAC-SHA256 UDP sketch + `secrets.h.example` | Ready to flash |
+| [`firmware/claw-buoy-qnx/`](firmware/claw-buoy-qnx/) | ESP-IDF 5.4.2 drop-in LAN QNX alert/receipt/ACK bridge for [Claw Buoy](https://github.com/DonnieFi/claw-buoy) | Ready to integrate & flash |
+| [`docs/`](docs/) | [`architecture.md`](docs/architecture.md), [`storyboard.md`](docs/storyboard.md), [`qnx-guide.md`](docs/qnx-guide.md), [`qnx-code.md`](docs/qnx-code.md), [`overview.html`](docs/overview.html) | Current |
+
+---
+
+## Running Verification Suites
+
+```bash
+# Protocol v1 contracts & fixtures
+python3 -m unittest discover -s protocol/v1 -v
+
+# Pure C99 alert state machine (virtual clock)
+make -C engine test
+
+# QNX C99 host suites (UDP ingress, 2-Buoy loopback, mock-HTTP light)
+make -C qnx/ingress test
+make -C qnx/buoy test
+make -C qnx/light test
+
+# Low-priority outdoor weather ingress (mock HTTP + live Python -> C99 UDP)
+python3 -m unittest discover -s qnx/weather_ingress -v
+
+# OpenClaw plugin, Control Tower Console & clean-host packaging
+node --test bridge/test/adapter.test.mjs bridge/test/console.test.mjs bridge/test/packaging.test.mjs
+```
+
+QNX 8.0 target cross-builds (`x86_64` and `aarch64le`) run inside the SDP container (`qnx/qemu/`):
+```bash
+source /root/qnx800/qnxsdp-env.sh
+make -C qnx/probe x86_64 aarch64le
+make -C qnx/ingress x86_64 aarch64le
+make -C qnx/buoy x86_64 aarch64le
+make -C qnx/light x86_64 aarch64le
+```
+
+*(Note: `qnx/qemu/var/`, `.env`, `secrets.h`, and `private_buoy_config.h` are gitignored and never committed.)*
+
+---
 
 ## QNX Global Hackathon 2026
 
-Built for the [QNX Global Hackathon](https://qnx.devpost.com/), with a published submission deadline of **December 15, 2026, 2 p.m. EST**. Planned category: **Robotics & Medical**, emphasizing local timing and reliability; final fit depends on the working implementation.
+Built for the [QNX Global Hackathon](https://qnx.devpost.com/) (submission deadline: **December 15, 2026, 2:00 p.m. EST**; planned category: **Robotics & Medical**, without medical or safety certification claims). See [docs/storyboard.md](docs/storyboard.md) for the 2:45 demo plan, prior Claw Buoy vs. new hackathon work breakdown, and verified-vs-planned rubric map. Reference workshop: [Devpost QNX build session with John Hanam](https://www.youtube.com/watch?v=wED19xeEhUg).
 
-The submission will need reproducible QNX 8.0 build/run instructions, a public open-source repository, and a public demonstration video under three minutes. See the [official rules](https://qnx.devpost.com/rules).
-
-Our engineering goals are visible QNX execution and timing evidence, a reusable OpenClaw integration, clear device contracts, and a complete interaction with personality. Any simulated input or accelerated footage will be labeled.
-
-The implementation plan includes deliberate QNX message passing and scheduling choices, with network delivery and logging isolated from alert evaluation. Timing evidence will include load and upstream-disconnection tests. These are planned verification goals, not completed benchmarks.
-
-Reference: [Devpost QNX build session with John Hanam](https://www.youtube.com/watch?v=wED19xeEhUg), particularly the technical implementation discussion around 41 minutes.
-
-## Working in this repo
-
-Start with [`AGENTS.md`](AGENTS.md): it carries the project context, which skills to load, the environment,
-and the red lines. Tasks live in beads under the `claw-nx-pxl` epic; `bd ready` lists what can be picked up.
-
-| Path | What it is |
-| --- | --- |
-| [`docs/qnx-guide.md`](docs/qnx-guide.md) | Operating QNX 8.0: licensing, targets, apk, build routes, porting, hardware, images, agents on target |
-| [`docs/qnx-code.md`](docs/qnx-code.md) | Code patterns from real QNX sources: resource managers, pulses and timers, libcamapi, Screen + EGL, actual port patches |
-| [`docs/architecture.md`](docs/architecture.md) | Ownership, alert lifecycle, device contracts, evidence limits |
-| [`qnx/qemu/`](qnx/qemu) | QNX 8.0 x86_64 QEMU target in an Ubuntu container: `Dockerfile`, `compose.yaml`, the `qnx` helper and host checks |
-| `bridge/` | Reserved for the OpenClaw-side adapter |
-| `weather.py` | Host probe for the neighbour weather station used as outdoor context |
-
-What is actually working, as of 2026-11-20:
-
-| Area | State |
-| --- | --- |
-| QNX host container, QEMU, bridge, SDP 8.0, Quickstart image | Built & verified; `./qnx doctor` passes and QNX 8.0 x86_64 guest boots headless (`192.168.122.158` on `virbr0`, awaiting SSH key for native IPC probe) |
-| Protocol v1 contracts & fixtures ([`protocol/v1/`](protocol/v1)) | Implemented & verified (`25/25` fixtures/scenarios, Python/Node HMAC-SHA256 parity) |
-| Pure C99 alert state machine ([`engine/`](engine)) | Implemented & verified (`-std=c99 -Werror`, virtual-clock test suites passing) |
-| OpenClaw SQLite adapter, Control Tower Console & clean-host package ([`bridge/`](bridge)) | Implemented & verified on Node v26.13.0 (built-in `node:sqlite`, original SVG Dex portraits, second-device extension example) |
-| QNX IPC daemon, durable outbox & physical hardware integrations | Next (`.2` probe → `.13`, `.14`, `.4`, `.5`, `.15`, `.21`) |
-
-`qnx/qemu/var/` is the container's `/root` and is gitignored: SDP, license material and images live
-there and are never committed.
-
-## Design and research
-
-- [Architecture](docs/architecture.md)
-- [Using QNX 8.0 — a working guide for the home lab](docs/qnx-guide.md): the practical layer over the
-  QNX codelabs — targets, apk, building and porting, drivers and sensors, images and boot, agents on the
-  target, and what to verify before trusting any QNX claim.
-- [QNX code: the patterns that actually compile](docs/qnx-code.md): resource managers, pulses and timers,
-  the camera API, Screen + EGL presentation, and what a real QNX patch looks like.
+Task tracking lives in Beads under epic **`claw-nx-pxl`** (`bd ready` for actionable items; visual board in [docs/overview.html](docs/overview.html)).
 
 Project-owned code is [MIT licensed](LICENSE). Claw Buoy and upstream dependencies retain their own licenses.
