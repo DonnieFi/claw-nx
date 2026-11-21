@@ -1,5 +1,5 @@
 /*
- * claw-nx ESP8266 + DHT11 local-LAN sensor firmware (claw-nx-pxl.4)
+ * claw-nx ESP8266 + DHT22 local-LAN sensor firmware (claw-nx-pxl.4)
  *
  * Emits signed compact canonical protocol/v1 sensor_observation UDP frames to QNX 8.0.
  * Operates strictly on local LAN without WAN or NTP dependencies: monotonic timestamps
@@ -17,7 +17,7 @@
 
 #include "secrets.h"
 
-#define DHT_TYPE DHT11
+#define DHT_TYPE DHT22
 #define MAX_FRAME_BYTES 2048
 #define MAX_CONSECUTIVE_READ_FAILS 3
 #define WIFI_RETRY_INTERVAL_MS 15000ULL
@@ -82,7 +82,7 @@ static void format_tenths(char *buf, size_t cap, float value) {
 }
 
 static void hmac_sha256_hex(const char *secret, const char *msg, size_t msg_len, char hex_out[65]) {
-  static const char HEX[] = "0123456789abcdef";
+  static const char HEX_DIGITS[] = "0123456789abcdef";
   br_hmac_key_context kc;
   br_hmac_context ctx;
   uint8_t digest[32];
@@ -93,8 +93,8 @@ static void hmac_sha256_hex(const char *secret, const char *msg, size_t msg_len,
   br_hmac_out(&ctx, digest);
 
   for (size_t i = 0; i < 32; ++i) {
-    hex_out[i * 2] = HEX[(digest[i] >> 4) & 0x0f];
-    hex_out[i * 2 + 1] = HEX[digest[i] & 0x0f];
+    hex_out[i * 2] = HEX_DIGITS[(digest[i] >> 4) & 0x0f];
+    hex_out[i * 2 + 1] = HEX_DIGITS[digest[i] & 0x0f];
   }
   hex_out[64] = '\0';
 }
@@ -284,12 +284,9 @@ void loop() {
   }
   g_next_sample_ms = now + SAMPLE_INTERVAL_MS;
 
-  if (WiFi.status() != WL_CONNECTED) {
-    return;
-  }
-
   float hum = g_dht.readHumidity();
   float temp_c = g_dht.readTemperature(false);
+  Serial.printf("DHT temperature_c=%.1f humidity_pct=%.1f\n", temp_c, hum);
   if (!isfinite(hum) || !isfinite(temp_c)) {
     if (g_read_fails < MAX_CONSECUTIVE_READ_FAILS) {
       g_read_fails += 1;

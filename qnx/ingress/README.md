@@ -35,4 +35,4 @@ CLAWX_ESP8266_SECRET='<shared-secret>' ./clawx_sensor_ingress_x86_64 \
 
 - Standalone `clawx_sensor_ingress` validates UDP intake, HMAC auth, age translation, and staleness detection against a local engine instance; full multi-timer QNX orchestration (`WARN1_SUSTAIN`, `ACK_DEADLINE`, `WARN2_PERSIST`) lives in the `/dev/clawx` rule daemon (`claw-nx-pxl.13`).
 - Host C99 unit + UDP loopback tests and QNX SDP 8.0 `x86_64` / `aarch64le` cross-builds are run during development.
-- Bead `claw-nx-pxl.4` stays `in_progress` until live physical ESP8266 + DHT11 UDP observations are captured and verified on the QNX target (disconnect -> `unavailable`, reconnect -> restored).
+- Bead `claw-nx-pxl.4` stays `in_progress` until live physical ESP8266 + DHT22 UDP observations are captured and verified on the QNX target (disconnect -> `unavailable`, reconnect -> restored).

@@ -19,7 +19,7 @@
 ![claw-nx banner](banner.png)
 
 > **Status (2026-11-21):**
-> - **Implemented, host-tested (`58/58`), QNX 8.0 SDP cross-compiled (`10/10` ELFs), and live-verified on QNX 8.0 (`192.168.122.158`):** Versioned `protocol/v1/` contract (`25` fixtures/scenarios, `9/9` tests), pure C99 rule engine (`engine/`, `11/11` virtual-clock suites), zero-dependency OpenClaw SQLite plugin + Control Tower Console + clean-host installer + Discord/HA escalations & bounded 15s Dex personality (`bridge/`, `15/15` tests), QNX 8.0 IPC/pulse/timer probe (`qnx/probe/`, verified live on QNX 8.0 + `slog2info`), QNX UDP sensor ingress + ESP8266 DHT11 sketch (`qnx/ingress/`, `7/7` tests + `firmware/esp8266/`), QNX multi-Buoy coordinator + ESP-IDF 5.4.2 Claw Buoy LAN bridge (`qnx/buoy/`, `4/4` tests + `firmware/claw-buoy-qnx/`), QNX local LAN light adapter (`qnx/light/`, `3/3` mock-HTTP tests), QNX durable outbox & packed little-endian CRC-32 checkpoint (`qnx/outbox/`, `4/4` fault tests verified on QNX `qnx6` `/data` across daemon restart & OS reboot), unified QNX 8.0 `/dev/clawx` resmgr IPC daemon (`qnx/daemon/`, `--selftest`, `pidin` priorities `14r > 10r > 9r`, and stalled-worker timing isolation verified live on QNX 8.0), low-priority Ambient Weather ingress (`qnx/weather_ingress/`, `5/5` tests + live `RobieandNorth` HTTPS -> QNX UDP verified on QNX 8.0 Python 3.14), [TARGET.md](TARGET.md), and [docs/storyboard.md](docs/storyboard.md).
+> - **Implemented, host-tested (`58/58`), QNX 8.0 SDP cross-compiled (`10/10` ELFs), and live-verified on QNX 8.0 (`192.168.122.158`):** Versioned `protocol/v1/` contract (`25` fixtures/scenarios, `9/9` tests), pure C99 rule engine (`engine/`, `11/11` virtual-clock suites), zero-dependency OpenClaw SQLite plugin + Control Tower Console + clean-host installer + Discord/HA escalations & bounded 15s Dex personality (`bridge/`, `15/15` tests), QNX 8.0 IPC/pulse/timer probe (`qnx/probe/`, verified live on QNX 8.0 + `slog2info`), QNX UDP sensor ingress + ESP8266 DHT22 sketch (`qnx/ingress/`, `7/7` tests + `firmware/esp8266/`), QNX multi-Buoy coordinator + ESP-IDF 5.4.2 Claw Buoy LAN bridge (`qnx/buoy/`, `4/4` tests + `firmware/claw-buoy-qnx/`), QNX local LAN light adapter (`qnx/light/`, `3/3` mock-HTTP tests), QNX durable outbox & packed little-endian CRC-32 checkpoint (`qnx/outbox/`, `4/4` fault tests verified on QNX `qnx6` `/data` across daemon restart & OS reboot), unified QNX 8.0 `/dev/clawx` resmgr IPC daemon (`qnx/daemon/`, `--selftest`, `pidin` priorities `14r > 10r > 9r`, and stalled-worker timing isolation verified live on QNX 8.0), low-priority Ambient Weather ingress (`qnx/weather_ingress/`, `5/5` tests + live `RobieandNorth` HTTPS -> QNX UDP verified on QNX 8.0 Python 3.14), [TARGET.md](TARGET.md), and [docs/storyboard.md](docs/storyboard.md).
 > - **QNX 8.0 live target & cross-compilation verified:** `qcc 12.2.0` (`-std=c99 -D_QNX_SOURCE -Werror`) produces clean `x86_64` and `aarch64le` ELF binaries for `qnx/probe`, `qnx/ingress`, `qnx/buoy`, `qnx/light`, and unified `qnx/daemon` (`10/10` ELF binaries); QNX 8.0.0 x86_64 guest (`QNX qnxqemu 8.0.0 2026/06/05-16:26:03EDT x86pc x86_64`) executes `/dev/clawx` (`eval_max_us=35-185 µs`), `qnx6` `/data` durability, and live `RobieandNorth` weather classification.
 > - **Pending physical hardware & final submission gates:** Physical hardware checks on ESP8266 (`.4`), Office Buoy flash (`.5`), Penny's lamp (`.15`, `.8`), physical local slice gate (`.16`), full fault matrix & demo video (`.18`, `.9`, `.20`), and optional QNX bonuses (`.22`, `.23`).
 
@@ -32,7 +32,7 @@ Local detection, rule evaluation, monotonic deadlines, Claw Buoy alerts/ACKs, an
 ```mermaid
 flowchart LR
     subgraph LAN["Local LAN (Works Without OpenClaw or WAN)"]
-        ESP["ESP8266 + DHT11\n(HMAC-SHA256 UDP)"]
+        ESP["ESP8266 + DHT22\n(HMAC-SHA256 UDP)"]
         BUOYS["Claw Buoys (ESP32)\nDisplay + Touch ACK + AHT20"]
         LIGHT["Local Light Actuator\n(Hue Bridge or Local HA)"]
     end
@@ -70,7 +70,7 @@ flowchart LR
 
 | Layer | Component | Responsibility |
 | --- | --- | --- |
-| **Local LAN** | `firmware/esp8266/` | Acquires DHT11 room temp/humidity; emits BearSSL HMAC-SHA256 signed `protocol/v1` UDP frames |
+| **Local LAN** | `firmware/esp8266/` | Acquires DHT22 room temp/humidity; emits BearSSL HMAC-SHA256 signed `protocol/v1` UDP frames |
 | **Local LAN** | `firmware/claw-buoy-qnx/` | ESP-IDF 5.4.2 drop-in LAN QNX listener for [Claw Buoy](https://github.com/DonnieFi/claw-buoy) (`mbedtls` HMAC, touch ACK, applied receipts) |
 | **QNX 8.0** | `engine/` + `qnx/probe/` | Deterministic C99 alert state machine + native QNX `ChannelCreate` / `resmgr_attach` / `SIGEV_PULSE_PRIO_INHERIT` / `CLOCK_MONOTONIC` timers |
 | **QNX 8.0** | `qnx/ingress/`, `qnx/buoy/`, `qnx/light/` | Isolated `io-sock` workers (`priority 10`, `slog2`) for sensor verification, cross-Buoy ACK fanout, and bounded local light actuation |
@@ -138,7 +138,7 @@ The OpenClaw plugin serves a zero-dependency retro-futurist instrument console (
 | [`qnx/outbox/`](qnx/outbox/) | C99 packed little-endian atomic CRC-32 lifecycle checkpoint + bounded durable outbox (`qnx6`), obsolete-urgent suppression, permanent-4xx dead-lettering, reconnect `state_snapshot` HTTP flush | Verified live on QNX 8.0 `qnx6` `/data` (`4/4` suites + OS reboot) |
 | [`qnx/daemon/`](qnx/daemon/) | Unified QNX 8.0 `/dev/clawx` resmgr IPC rule daemon (`ChannelCreate(_NTO_CHF_UNBLOCK \| _NTO_CHF_DISCONNECT)`, `PTHREAD_PRIO_INHERIT`, priority-separated threads `14r > 10r > 9r`, monotonic timer pulses, CLI/env wiring, `--selftest`) | Verified live on QNX 8.0 (`--selftest`, `pidin`, stalled-worker isolation) |
 | [`qnx/weather_ingress/`](qnx/weather_ingress/) | Stdlib Python 3 low-priority Ambient Weather (`RobieandNorth`) UDP ingress with bounded HTTP timeouts | Verified live on QNX 8.0 Python 3.14 (`5/5` tests + live `15.5°C` UDP) |
-| [`firmware/esp8266/`](firmware/esp8266/) | ESP8266 + DHT11 BearSSL HMAC-SHA256 UDP sketch + `secrets.h.example` | Ready to flash |
+| [`firmware/esp8266/`](firmware/esp8266/) | ESP8266 + DHT22 BearSSL HMAC-SHA256 UDP sketch + `secrets.h.example` | Serial readings verified; QNX delivery pending |
 | [`firmware/claw-buoy-qnx/`](firmware/claw-buoy-qnx/) | ESP-IDF 5.4.2 drop-in LAN QNX alert/receipt/ACK bridge for [Claw Buoy](https://github.com/DonnieFi/claw-buoy) | Ready to integrate & flash |
 | [`docs/`](docs/) | [`architecture.md`](docs/architecture.md), [`storyboard.md`](docs/storyboard.md), [`qnx-guide.md`](docs/qnx-guide.md), [`qnx-code.md`](docs/qnx-code.md), [`overview.html`](docs/overview.html) | Current |
 
