@@ -1,0 +1,903 @@
+#if !defined(__QNX__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "buoy_bridge.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "hmac_sha256.h"
+
+static bool is_lower_hex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+static bool extract_json_str(const char *json, const char *key, char *dst, size_t dst_cap) {
+    char needle[64];
+    const char *p;
+    size_t i = 0;
+
+    snprintf(needle, sizeof(needle), "\"%s\":\"", key);
+    p = strstr(json, needle);
+    if (!p) {
+        return false;
+    }
+    p += strlen(needle);
+    while (*p != '\0' && *p != '"') {
+        if (*p == '\\' || i + 1 >= dst_cap) {
+            return false;
+        }
+        dst[i++] = *p++;
+    }
+    if (*p != '"') {
+        return false;
+    }
+    dst[i] = '\0';
+    return i > 0;
+}
+
+static bool extract_json_u64(const char *json, const char *key, uint64_t *val) {
+    char needle[64];
+    const char *p;
+    char *end = NULL;
+    unsigned long long parsed;
+
+    snprintf(needle, sizeof(needle), "\"%s\":", key);
+    p = strstr(json, needle);
+    if (!p) {
+        return false;
+    }
+    p += strlen(needle);
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    errno = 0;
+    parsed = strtoull(p, &end, 10);
+    if (errno != 0 || end == p || (*end != ',' && *end != '}')) {
+        return false;
+    }
+    *val = (uint64_t)parsed;
+    return true;
+}
+
+static bool verify_canonical_hmac(const char *frame, size_t frame_len, const char *secret) {
+    char signing_buf[CLAWX_BUOY_MAX_MSG_BYTES + 1];
+    char expected_hex[CLAWX_SHA256_HEX_LEN + 1];
+    const char *auth_start;
+    const char *auth_end;
+    const char *mac_marker;
+    const char *mac_hex;
+    size_t prefix_len;
+    size_t suffix_offset;
+    size_t suffix_len;
+    size_t i;
+
+    if (frame_len == 0 || frame_len > CLAWX_BUOY_MAX_MSG_BYTES || !secret) {
+        return false;
+    }
+    auth_start = strstr(frame, "\"auth\":{");
+    if (!auth_start) {
+        return false;
+    }
+    auth_end = strchr(auth_start, '}');
+    if (!auth_end) {
+        return false;
+    }
+    mac_marker = strstr(auth_start, ",\"mac\":\"");
+    if (!mac_marker || mac_marker >= auth_end) {
+        return false;
+    }
+    mac_hex = mac_marker + 8;
+    if (mac_hex + CLAWX_SHA256_HEX_LEN >= auth_end || mac_hex[CLAWX_SHA256_HEX_LEN] != '"') {
+        return false;
+    }
+    for (i = 0; i < CLAWX_SHA256_HEX_LEN; ++i) {
+        if (!is_lower_hex(mac_hex[i])) {
+            return false;
+        }
+    }
+
+    prefix_len = (size_t)(mac_marker - frame);
+    suffix_offset = (size_t)((mac_hex + CLAWX_SHA256_HEX_LEN + 1) - frame);
+    suffix_len = frame_len - suffix_offset;
+    if (prefix_len + suffix_len > CLAWX_BUOY_MAX_MSG_BYTES) {
+        return false;
+    }
+
+    memcpy(signing_buf, frame, prefix_len);
+    memcpy(signing_buf + prefix_len, frame + suffix_offset, suffix_len);
+    signing_buf[prefix_len + suffix_len] = '\0';
+
+    clawx_hmac_sha256_hex(
+        (const uint8_t *)secret,
+        strlen(secret),
+        (const uint8_t *)signing_buf,
+        prefix_len + suffix_len,
+        expected_hex
+    );
+    return clawx_ct_eq_hex(mac_hex, expected_hex, CLAWX_SHA256_HEX_LEN);
+}
+
+static const char *level_name(clawx_state_t st) {
+    switch (st) {
+    case CLAWX_STATE_NORMAL:              return "normal";
+    case CLAWX_STATE_UNAVAILABLE:         return "unavailable";
+    case CLAWX_STATE_WARNING_1:           return "warning_1";
+    case CLAWX_STATE_WARNING_1_ESCALATED: return "warning_1_escalated";
+    case CLAWX_STATE_WARNING_2:           return "warning_2";
+    default:                              return "normal";
+    }
+}
+
+static const char *class_name(clawx_classification_t cls) {
+    switch (cls) {
+    case CLAWX_CLASS_ROOM_INCIDENT: return "room_incident";
+    case CLAWX_CLASS_WEATHER:       return "weather";
+    case CLAWX_CLASS_UNKNOWN:       return "unknown";
+    case CLAWX_CLASS_NONE:
+    default:                        return "none";
+    }
+}
+
+static bool is_buoy_action(clawx_action_kind_t kind) {
+    return kind == CLAWX_ACT_BUOY_ALERT ||
+           kind == CLAWX_ACT_BUOY_ACK_SYNC ||
+           kind == CLAWX_ACT_BUOY_CLEAR ||
+           kind == CLAWX_ACT_BUOY_UNAVAILABLE ||
+           kind == CLAWX_ACT_BUOY_PERSONALITY;
+}
+
+/* Pure UTC ISO-8601 offset helper (Howard Hinnant civil-days math; no TZ/mktime pitfalls). */
+static void offset_utc_iso(const char *base_iso, uint64_t add_sec, char *out, size_t out_cap) {
+    int y, m, d, H, M, S;
+    int64_t days, z, era, yoe, doy, mp;
+    uint64_t total_sec, rem_sec;
+    unsigned doe;
+
+    if (!base_iso || sscanf(base_iso, "%d-%d-%dT%d:%d:%dZ", &y, &m, &d, &H, &M, &S) != 6) {
+        snprintf(out, out_cap, "%s", base_iso ? base_iso : "1970-01-01T00:00:15Z");
+        return;
+    }
+    if (m <= 2) {
+        y -= 1;
+    }
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = (int64_t)y - era * 400;
+    doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = (unsigned)(yoe * 365 + yoe / 4 - yoe / 100 + doy);
+    days = era * 146097 + (int64_t)doe - 719468;
+
+    total_sec = (uint64_t)(days * 86400 + H * 3600 + M * 60 + S) + add_sec;
+    days = (int64_t)(total_sec / 86400ULL);
+    rem_sec = total_sec % 86400ULL;
+
+    z = days + 719468;
+    era = (z >= 0 ? z : z - 146096) / 146097;
+    doe = (unsigned)(z - era * 146097);
+    yoe = (int64_t)((doe - doe / 1460 + doe / 36524 - doe / 146096) / 365);
+    y = (int)(yoe + era * 400);
+    doy = (int64_t)doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    d = (int)(doy - (153 * mp + 2) / 5 + 1);
+    m = (int)(mp + (mp < 10 ? 3 : -9));
+    if (m <= 2) {
+        y += 1;
+    }
+    H = (int)(rem_sec / 3600ULL);
+    M = (int)((rem_sec % 3600ULL) / 60ULL);
+    S = (int)(rem_sec % 60ULL);
+    snprintf(
+        out,
+        out_cap,
+        "%04u-%02u-%02uT%02u:%02u:%02uZ",
+        (unsigned)(y & 0x3fff),
+        (unsigned)(m & 0x0f),
+        (unsigned)(d & 0x1f),
+        (unsigned)(H & 0x1f),
+        (unsigned)(M & 0x3f),
+        (unsigned)(S & 0x3f)
+    );
+}
+
+void clawx_buoy_hub_init(clawx_buoy_hub_t *hub, const clawx_qnx_signer_t *signer) {
+    if (!hub) {
+        return;
+    }
+    memset(hub, 0, sizeof(*hub));
+    if (signer) {
+        hub->signer = *signer;
+    }
+}
+
+bool clawx_buoy_hub_add(
+    clawx_buoy_hub_t *hub,
+    const char *peer_id,
+    const char *entity_id,
+    const char *key_id,
+    const char *secret,
+    const char *ip,
+    uint16_t port
+) {
+    clawx_buoy_peer_t *b;
+    if (!hub || hub->buoy_count >= CLAWX_MAX_BUOYS ||
+        !peer_id || !entity_id || !key_id || !secret || !ip || port == 0) {
+        return false;
+    }
+    b = &hub->buoys[hub->buoy_count++];
+    memset(b, 0, sizeof(*b));
+    b->peer_id = peer_id;
+    b->entity_id = entity_id;
+    b->key_id = key_id;
+    b->secret = secret;
+    b->ip = ip;
+    b->port = port;
+    return true;
+}
+
+int clawx_buoy_format_cmd(
+    char *buf,
+    size_t buf_cap,
+    const clawx_qnx_signer_t *signer,
+    const clawx_buoy_peer_t *buoy,
+    const clawx_action_t *action,
+    uint64_t now_ms,
+    const char *issued_utc,
+    const char *expires_utc
+) {
+    char unsigned_msg[CLAWX_BUOY_MAX_MSG_BYTES + 1];
+    char mac_hex[CLAWX_SHA256_HEX_LEN + 1];
+    char cmd_id[96];
+    char idem_key[128];
+    char params_json[256];
+    char computed_exp_utc[32];
+    const char *act_name = NULL;
+    const char *exp_utc_use;
+    uint64_t expires_ms = now_ms + 15000ULL;
+    int n_uns;
+    int n_out;
+
+    if (!buf || !signer || !signer->peer_id || !signer->key_id || !signer->secret ||
+        !buoy || !buoy->peer_id || !buoy->entity_id || !action || !issued_utc) {
+        return -1;
+    }
+
+    if (action->deadline_ms > now_ms) {
+        expires_ms = action->deadline_ms;
+    }
+    if (expires_utc && expires_utc[0] != '\0') {
+        exp_utc_use = expires_utc;
+    } else {
+        uint64_t delta_s = (expires_ms - now_ms + 999ULL) / 1000ULL;
+        offset_utc_iso(issued_utc, delta_s > 0 ? delta_s : 15ULL, computed_exp_utc, sizeof(computed_exp_utc));
+        exp_utc_use = computed_exp_utc;
+    }
+
+    switch (action->kind) {
+    case CLAWX_ACT_BUOY_ALERT:
+        act_name = "display_alert";
+        snprintf(
+            params_json,
+            sizeof(params_json),
+            "{\"ack_deadline_mono_ms\":%" PRIu64 ",\"classification\":\"%s\",\"level\":\"%s\",\"mascot\":\"%s\"}",
+            action->deadline_ms,
+            class_name(action->classification),
+            level_name(action->state),
+            action->urgent ? "dex_urgent_default" : "dex_hot_default"
+        );
+        break;
+    case CLAWX_ACT_BUOY_ACK_SYNC:
+        act_name = "sync_ack";
+        snprintf(
+            params_json,
+            sizeof(params_json),
+            "{\"acked\":true,\"classification\":\"%s\",\"level\":\"%s\"}",
+            class_name(action->classification),
+            level_name(action->state)
+        );
+        break;
+    case CLAWX_ACT_BUOY_CLEAR:
+        act_name = "clear_alert";
+        snprintf(params_json, sizeof(params_json), "{\"level\":\"normal\"}");
+        break;
+    case CLAWX_ACT_BUOY_UNAVAILABLE:
+        act_name = "display_unavailable";
+        snprintf(
+            params_json,
+            sizeof(params_json),
+            "{\"classification\":\"%s\",\"level\":\"%s\"}",
+            class_name(action->classification),
+            level_name(action->state)
+        );
+        break;
+    case CLAWX_ACT_BUOY_PERSONALITY:
+        act_name = "display_personality";
+        snprintf(
+            params_json,
+            sizeof(params_json),
+            "{\"classification\":\"%s\",\"level\":\"%s\",\"mascot\":\"dex_quip\"}",
+            class_name(action->classification),
+            level_name(action->state)
+        );
+        break;
+    default:
+        return -1;
+    }
+
+    snprintf(
+        cmd_id,
+        sizeof(cmd_id),
+        "cmd-ev%" PRIu32 "-rev%" PRIu32 "-%s-%s",
+        action->event_id,
+        action->revision,
+        buoy->peer_id,
+        act_name
+    );
+    snprintf(
+        idem_key,
+        sizeof(idem_key),
+        "ev%" PRIu32 "-rev%" PRIu32 "-%s-%s",
+        action->event_id,
+        action->revision,
+        buoy->peer_id,
+        act_name
+    );
+
+    /* Strict ASCII key order for protocol/v1 canonical signing parity across C, Python, and Node. */
+    n_uns = snprintf(
+        unsigned_msg,
+        sizeof(unsigned_msg),
+        "{\"action\":\"%s\",\"auth\":{\"key_id\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"command_id\":\"%s\",\"event_id\":%" PRIu32 ",\"expires_mono_ms\":%" PRIu64 ","
+        "\"expires_utc\":\"%s\",\"idempotency_key\":\"%s\",\"issued_mono_ms\":%" PRIu64 ","
+        "\"issued_utc\":\"%s\",\"kind\":\"actuator_command\",\"locality\":\"local_lan\","
+        "\"params\":%s,\"peer_id\":\"%s\",\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\","
+        "\"target_device_id\":\"%s\",\"target_entity_id\":\"%s\"}",
+        act_name,
+        signer->key_id,
+        cmd_id,
+        action->event_id,
+        expires_ms,
+        exp_utc_use,
+        idem_key,
+        now_ms,
+        issued_utc,
+        params_json,
+        signer->peer_id,
+        action->revision,
+        now_ms,
+        issued_utc,
+        buoy->peer_id,
+        buoy->entity_id
+    );
+    if (n_uns <= 0 || (size_t)n_uns >= sizeof(unsigned_msg)) {
+        return -1;
+    }
+
+    clawx_hmac_sha256_hex(
+        (const uint8_t *)signer->secret,
+        strlen(signer->secret),
+        (const uint8_t *)unsigned_msg,
+        (size_t)n_uns,
+        mac_hex
+    );
+
+    n_out = snprintf(
+        buf,
+        buf_cap,
+        "{\"action\":\"%s\",\"auth\":{\"key_id\":\"%s\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"command_id\":\"%s\",\"event_id\":%" PRIu32 ",\"expires_mono_ms\":%" PRIu64 ","
+        "\"expires_utc\":\"%s\",\"idempotency_key\":\"%s\",\"issued_mono_ms\":%" PRIu64 ","
+        "\"issued_utc\":\"%s\",\"kind\":\"actuator_command\",\"locality\":\"local_lan\","
+        "\"params\":%s,\"peer_id\":\"%s\",\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\","
+        "\"target_device_id\":\"%s\",\"target_entity_id\":\"%s\"}",
+        act_name,
+        signer->key_id,
+        mac_hex,
+        cmd_id,
+        action->event_id,
+        expires_ms,
+        exp_utc_use,
+        idem_key,
+        now_ms,
+        issued_utc,
+        params_json,
+        signer->peer_id,
+        action->revision,
+        now_ms,
+        issued_utc,
+        buoy->peer_id,
+        buoy->entity_id
+    );
+    if (n_out <= 0 || (size_t)n_out >= buf_cap || (size_t)n_out > CLAWX_BUOY_MAX_MSG_BYTES) {
+        return -1;
+    }
+    return n_out;
+}
+
+int clawx_buoy_format_ack(
+    char *buf,
+    size_t buf_cap,
+    const clawx_buoy_peer_t *buoy,
+    const char *ack_id,
+    uint32_t event_id,
+    uint32_t revision,
+    const char *boot_id,
+    uint32_t seq,
+    uint64_t acked_mono_ms,
+    const char *utc_iso
+) {
+    char unsigned_msg[CLAWX_BUOY_MAX_MSG_BYTES + 1];
+    char mac_hex[CLAWX_SHA256_HEX_LEN + 1];
+    int n_uns;
+    int n_out;
+
+    if (!buf || !buoy || !buoy->peer_id || !buoy->entity_id || !buoy->key_id || !buoy->secret ||
+        !ack_id || !boot_id || !utc_iso) {
+        return -1;
+    }
+
+    n_uns = snprintf(
+        unsigned_msg,
+        sizeof(unsigned_msg),
+        "{\"ack_id\":\"%s\",\"acked_mono_ms\":%" PRIu64 ",\"acked_utc\":\"%s\","
+        "\"auth\":{\"key_id\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
+        "\"event_id\":%" PRIu32 ",\"kind\":\"ack_event\",\"peer_id\":\"%s\","
+        "\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"seq\":%" PRIu32 "}",
+        ack_id,
+        acked_mono_ms,
+        utc_iso,
+        buoy->key_id,
+        boot_id,
+        buoy->peer_id,
+        buoy->entity_id,
+        event_id,
+        buoy->peer_id,
+        revision,
+        acked_mono_ms,
+        utc_iso,
+        seq
+    );
+    if (n_uns <= 0 || (size_t)n_uns >= sizeof(unsigned_msg)) {
+        return -1;
+    }
+
+    clawx_hmac_sha256_hex(
+        (const uint8_t *)buoy->secret,
+        strlen(buoy->secret),
+        (const uint8_t *)unsigned_msg,
+        (size_t)n_uns,
+        mac_hex
+    );
+
+    n_out = snprintf(
+        buf,
+        buf_cap,
+        "{\"ack_id\":\"%s\",\"acked_mono_ms\":%" PRIu64 ",\"acked_utc\":\"%s\","
+        "\"auth\":{\"key_id\":\"%s\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
+        "\"event_id\":%" PRIu32 ",\"kind\":\"ack_event\",\"peer_id\":\"%s\","
+        "\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"seq\":%" PRIu32 "}",
+        ack_id,
+        acked_mono_ms,
+        utc_iso,
+        buoy->key_id,
+        mac_hex,
+        boot_id,
+        buoy->peer_id,
+        buoy->entity_id,
+        event_id,
+        buoy->peer_id,
+        revision,
+        acked_mono_ms,
+        utc_iso,
+        seq
+    );
+    if (n_out <= 0 || (size_t)n_out >= buf_cap || (size_t)n_out > CLAWX_BUOY_MAX_MSG_BYTES) {
+        return -1;
+    }
+    return n_out;
+}
+
+int clawx_buoy_format_receipt(
+    char *buf,
+    size_t buf_cap,
+    const clawx_buoy_peer_t *buoy,
+    const char *receipt_id,
+    const char *command_id,
+    uint32_t event_id,
+    uint32_t revision,
+    const char *stage,
+    uint64_t applied_mono_ms,
+    const char *utc_iso,
+    const char *reason
+) {
+    char unsigned_msg[CLAWX_BUOY_MAX_MSG_BYTES + 1];
+    char mac_hex[CLAWX_SHA256_HEX_LEN + 1];
+    int n_uns;
+    int n_out;
+
+    if (!buf || !buoy || !buoy->peer_id || !buoy->key_id || !buoy->secret ||
+        !receipt_id || !command_id || !stage || !utc_iso || !reason) {
+        return -1;
+    }
+
+    n_uns = snprintf(
+        unsigned_msg,
+        sizeof(unsigned_msg),
+        "{\"applied_mono_ms\":%" PRIu64 ",\"auth\":{\"key_id\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"command_id\":\"%s\",\"device_id\":\"%s\",\"event_id\":%" PRIu32 ","
+        "\"kind\":\"command_receipt\",\"peer_id\":\"%s\",\"reason\":\"%s\","
+        "\"receipt_id\":\"%s\",\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"stage\":\"%s\"}",
+        applied_mono_ms,
+        buoy->key_id,
+        command_id,
+        buoy->peer_id,
+        event_id,
+        buoy->peer_id,
+        reason,
+        receipt_id,
+        revision,
+        applied_mono_ms,
+        utc_iso,
+        stage
+    );
+    if (n_uns <= 0 || (size_t)n_uns >= sizeof(unsigned_msg)) {
+        return -1;
+    }
+
+    clawx_hmac_sha256_hex(
+        (const uint8_t *)buoy->secret,
+        strlen(buoy->secret),
+        (const uint8_t *)unsigned_msg,
+        (size_t)n_uns,
+        mac_hex
+    );
+
+    n_out = snprintf(
+        buf,
+        buf_cap,
+        "{\"applied_mono_ms\":%" PRIu64 ",\"auth\":{\"key_id\":\"%s\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"command_id\":\"%s\",\"device_id\":\"%s\",\"event_id\":%" PRIu32 ","
+        "\"kind\":\"command_receipt\",\"peer_id\":\"%s\",\"reason\":\"%s\","
+        "\"receipt_id\":\"%s\",\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"stage\":\"%s\"}",
+        applied_mono_ms,
+        buoy->key_id,
+        mac_hex,
+        command_id,
+        buoy->peer_id,
+        event_id,
+        buoy->peer_id,
+        reason,
+        receipt_id,
+        revision,
+        applied_mono_ms,
+        utc_iso,
+        stage
+    );
+    if (n_out <= 0 || (size_t)n_out >= buf_cap || (size_t)n_out > CLAWX_BUOY_MAX_MSG_BYTES) {
+        return -1;
+    }
+    return n_out;
+}
+
+bool clawx_buoy_verify_cmd(
+    const char *frame,
+    size_t frame_len,
+    const clawx_qnx_signer_t *signer,
+    const char *expected_device_id,
+    const char *expected_entity_id
+) {
+    char copy[CLAWX_BUOY_MAX_MSG_BYTES + 1];
+    char version[16];
+    char kind[32];
+    char peer_id[64];
+    char key_id[64];
+    char scheme[24];
+    char target_dev[64];
+    char target_ent[64];
+
+    if (!frame || !signer || !signer->peer_id || !signer->key_id || !signer->secret ||
+        frame_len == 0 || frame_len > CLAWX_BUOY_MAX_MSG_BYTES ||
+        memchr(frame, '\0', frame_len) != NULL) {
+        return false;
+    }
+    memcpy(copy, frame, frame_len);
+    copy[frame_len] = '\0';
+
+    if (!extract_json_str(copy, "schema_version", version, sizeof(version)) || strcmp(version, "1.0.0") != 0 ||
+        !extract_json_str(copy, "kind", kind, sizeof(kind)) || strcmp(kind, "actuator_command") != 0 ||
+        !extract_json_str(copy, "peer_id", peer_id, sizeof(peer_id)) ||
+        !extract_json_str(copy, "key_id", key_id, sizeof(key_id)) ||
+        !extract_json_str(copy, "scheme", scheme, sizeof(scheme)) ||
+        !extract_json_str(copy, "target_device_id", target_dev, sizeof(target_dev)) ||
+        !extract_json_str(copy, "target_entity_id", target_ent, sizeof(target_ent))) {
+        return false;
+    }
+    if (strcmp(scheme, "hmac-sha256") != 0 ||
+        strcmp(peer_id, signer->peer_id) != 0 ||
+        strcmp(key_id, signer->key_id) != 0) {
+        return false;
+    }
+    if (expected_device_id && strcmp(target_dev, expected_device_id) != 0) {
+        return false;
+    }
+    if (expected_entity_id && strcmp(target_ent, expected_entity_id) != 0) {
+        return false;
+    }
+    return verify_canonical_hmac(copy, frame_len, signer->secret);
+}
+
+static int find_buoy_peer(const clawx_buoy_hub_t *hub, const char *peer_id, const char *key_id) {
+    size_t i;
+    for (i = 0; i < hub->buoy_count; ++i) {
+        if (strcmp(hub->buoys[i].peer_id, peer_id) == 0 &&
+            strcmp(hub->buoys[i].key_id, key_id) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+clawx_buoy_status_t clawx_buoy_parse_inbound(
+    clawx_buoy_hub_t *hub,
+    const char *frame,
+    size_t frame_len,
+    clawx_buoy_inbound_t *out
+) {
+    char copy[CLAWX_BUOY_MAX_MSG_BYTES + 1];
+    char version[16];
+    char kind[32];
+    char peer_id[64];
+    char device_id[64];
+    char key_id[64];
+    char scheme[24];
+    uint64_t ev_id = 0;
+    uint64_t rev = 0;
+    int idx;
+    clawx_buoy_peer_t *buoy;
+
+    if (!hub || !frame || !out) {
+        return CLAWX_BUOY_ERR_PARSE;
+    }
+    if (frame_len == 0 || frame_len > CLAWX_BUOY_MAX_MSG_BYTES) {
+        return CLAWX_BUOY_ERR_SIZE;
+    }
+    if (memchr(frame, '\0', frame_len) != NULL) {
+        return CLAWX_BUOY_ERR_PARSE;
+    }
+
+    memcpy(copy, frame, frame_len);
+    copy[frame_len] = '\0';
+    memset(out, 0, sizeof(*out));
+
+    if (!extract_json_str(copy, "schema_version", version, sizeof(version)) || strcmp(version, "1.0.0") != 0 ||
+        !extract_json_str(copy, "kind", kind, sizeof(kind)) ||
+        !extract_json_str(copy, "peer_id", peer_id, sizeof(peer_id)) ||
+        !extract_json_str(copy, "device_id", device_id, sizeof(device_id)) ||
+        !extract_json_str(copy, "key_id", key_id, sizeof(key_id)) ||
+        !extract_json_str(copy, "scheme", scheme, sizeof(scheme)) ||
+        !extract_json_u64(copy, "event_id", &ev_id) || ev_id > UINT32_MAX ||
+        !extract_json_u64(copy, "revision", &rev) || rev == 0 || rev > UINT32_MAX) {
+        return CLAWX_BUOY_ERR_PARSE;
+    }
+
+    if (strcmp(scheme, "hmac-sha256") != 0 || strcmp(peer_id, device_id) != 0) {
+        return CLAWX_BUOY_ERR_AUTH;
+    }
+    idx = find_buoy_peer(hub, peer_id, key_id);
+    if (idx < 0) {
+        return CLAWX_BUOY_ERR_AUTH;
+    }
+    buoy = &hub->buoys[(size_t)idx];
+
+    if (!verify_canonical_hmac(copy, frame_len, buoy->secret)) {
+        return CLAWX_BUOY_ERR_AUTH;
+    }
+
+    out->buoy_index = (size_t)idx;
+    out->event_id = (uint32_t)ev_id;
+    out->revision = (uint32_t)rev;
+
+    if (strcmp(kind, "ack_event") == 0) {
+        char entity_id[64];
+        uint64_t seq = 0;
+        uint64_t acked_ms = 0;
+
+        if (!extract_json_str(copy, "entity_id", entity_id, sizeof(entity_id)) ||
+            !extract_json_str(copy, "ack_id", out->id, sizeof(out->id)) ||
+            !extract_json_str(copy, "boot_id", out->boot_id, sizeof(out->boot_id)) ||
+            !extract_json_u64(copy, "seq", &seq) || seq == 0 || seq > UINT32_MAX ||
+            !extract_json_u64(copy, "acked_mono_ms", &acked_ms)) {
+            return CLAWX_BUOY_ERR_PARSE;
+        }
+        if (strcmp(entity_id, buoy->entity_id) != 0) {
+            return CLAWX_BUOY_ERR_ENTITY;
+        }
+        if (buoy->ack_seen) {
+            if (strncmp(buoy->last_ack_boot_id, out->boot_id, CLAWX_BOOT_ID_MAX) == 0) {
+                if ((uint32_t)seq <= buoy->last_ack_seq) {
+                    return CLAWX_BUOY_ERR_REPLAY;
+                }
+            } else if (seq != 1) {
+                return CLAWX_BUOY_ERR_REPLAY;
+            }
+        }
+        buoy->ack_seen = true;
+        snprintf(buoy->last_ack_boot_id, sizeof(buoy->last_ack_boot_id), "%s", out->boot_id);
+        buoy->last_ack_seq = (uint32_t)seq;
+
+        out->kind = CLAWX_BUOY_MSG_ACK;
+        out->seq = (uint32_t)seq;
+        out->mono_ms = acked_ms;
+        return CLAWX_BUOY_OK;
+    }
+
+    if (strcmp(kind, "command_receipt") == 0) {
+        uint64_t applied_ms = 0;
+        if (!extract_json_str(copy, "command_id", out->id, sizeof(out->id)) ||
+            !extract_json_str(copy, "stage", out->stage, sizeof(out->stage)) ||
+            !extract_json_str(copy, "reason", out->reason, sizeof(out->reason)) ||
+            !extract_json_u64(copy, "applied_mono_ms", &applied_ms)) {
+            return CLAWX_BUOY_ERR_PARSE;
+        }
+        if (strcmp(out->stage, "received") != 0 &&
+            strcmp(out->stage, "applied") != 0 &&
+            strcmp(out->stage, "rejected") != 0) {
+            return CLAWX_BUOY_ERR_PARSE;
+        }
+        if (strcmp(out->stage, "applied") == 0) {
+            buoy->applied_count += 1;
+            buoy->last_applied_event_id = out->event_id;
+            buoy->last_applied_revision = out->revision;
+        }
+        out->kind = CLAWX_BUOY_MSG_RECEIPT;
+        out->mono_ms = applied_ms;
+        return CLAWX_BUOY_OK;
+    }
+
+    return CLAWX_BUOY_ERR_PARSE;
+}
+
+static int send_udp_to(int sock_fd, const char *ip, uint16_t port, const char *buf, size_t len) {
+    struct sockaddr_in dst;
+    ssize_t sent;
+
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip, &dst.sin_addr) != 1) {
+        return -1;
+    }
+    sent = sendto(sock_fd, buf, len, 0, (struct sockaddr *)&dst, sizeof(dst));
+    return (sent == (ssize_t)len) ? 0 : -1;
+}
+
+int clawx_buoy_dispatch_actions(
+    int sock_fd,
+    clawx_buoy_hub_t *hub,
+    const clawx_output_t *actions,
+    uint64_t now_ms,
+    const char *utc_iso
+) {
+    char frame[CLAWX_BUOY_MAX_MSG_BYTES + 1];
+    size_t i;
+    size_t b;
+    int sent_total = 0;
+
+    if (!hub || !actions || !utc_iso) {
+        return -1;
+    }
+
+    for (i = 0; i < actions->count; ++i) {
+        const clawx_action_t *a = &actions->items[i];
+        if (!is_buoy_action(a->kind)) {
+            continue;
+        }
+        for (b = 0; b < hub->buoy_count; ++b) {
+            int n = clawx_buoy_format_cmd(
+                frame,
+                sizeof(frame),
+                &hub->signer,
+                &hub->buoys[b],
+                a,
+                now_ms,
+                utc_iso,
+                NULL
+            );
+            if (n <= 0) {
+                return -1;
+            }
+            if (send_udp_to(sock_fd, hub->buoys[b].ip, hub->buoys[b].port, frame, (size_t)n) == 0) {
+                hub->buoys[b].sent_count += 1;
+                sent_total += 1;
+            }
+        }
+    }
+    return sent_total;
+}
+
+int clawx_buoy_poll_step(
+    int sock_fd,
+    int timeout_ms,
+    clawx_buoy_hub_t *hub,
+    clawx_engine_t *eng,
+    uint64_t now_ms,
+    const char *utc_iso,
+    clawx_output_t *out,
+    clawx_buoy_inbound_t *inbound_out,
+    clawx_buoy_status_t *status_out
+) {
+    struct pollfd pfd;
+    char pkt[CLAWX_BUOY_MAX_MSG_BYTES + 2];
+    ssize_t n;
+    int rc;
+    clawx_buoy_inbound_t parsed;
+    clawx_buoy_status_t st;
+
+    if (!hub || !eng || !out || !utc_iso) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (inbound_out) {
+        memset(inbound_out, 0, sizeof(*inbound_out));
+    }
+    if (status_out) {
+        *status_out = CLAWX_BUOY_OK;
+    }
+
+    pfd.fd = sock_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
+    rc = poll(&pfd, 1, timeout_ms);
+    if (rc < 0) {
+        return (errno == EINTR) ? 0 : -1;
+    }
+    if (rc == 0) {
+        return 0;
+    }
+
+    n = recvfrom(sock_fd, pkt, sizeof(pkt), 0, NULL, NULL);
+    if (n <= 0) {
+        return -1;
+    }
+    if ((size_t)n > CLAWX_BUOY_MAX_MSG_BYTES) {
+        if (status_out) {
+            *status_out = CLAWX_BUOY_ERR_SIZE;
+        }
+        return 1;
+    }
+
+    st = clawx_buoy_parse_inbound(hub, pkt, (size_t)n, &parsed);
+    if (status_out) {
+        *status_out = st;
+    }
+    if (st != CLAWX_BUOY_OK) {
+        return 1;
+    }
+    if (inbound_out) {
+        *inbound_out = parsed;
+    }
+
+    if (parsed.kind == CLAWX_BUOY_MSG_ACK) {
+        clawx_on_ack(eng, parsed.event_id, parsed.revision, now_ms, out);
+        (void)clawx_buoy_dispatch_actions(sock_fd, hub, out, now_ms, utc_iso);
+    }
+    return 1;
+}

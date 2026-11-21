@@ -1,0 +1,603 @@
+/*
+ * claw_buoy_qnx_lan.c — ESP-IDF 5.4.2 Local LAN QNX Alert & ACK Bridge for Claw Buoy
+ *
+ * Designed to drop cleanly into /mnt/adata/opt/trap/firmware/esp-openclaw-node/examples/esp32-node/main/
+ * alongside esp_openclaw_node so Claw Buoy alerts and acknowledges over local LAN even when
+ * OpenClaw Gateway or WAN is disconnected.
+ */
+
+#include "claw_buoy_qnx_lan.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "cJSON.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
+#include "mbedtls/md.h"
+
+#define CLAW_QNX_MAX_MSG_BYTES 2048
+#define CLAW_QNX_SHA256_HEX    64
+
+static const char *TAG = "claw_buoy_qnx";
+
+static claw_buoy_qnx_config_t s_cfg;
+static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_tx_lock;
+static char s_tx_uns[CLAW_QNX_MAX_MSG_BYTES + 1];
+static char s_tx_out[CLAW_QNX_MAX_MSG_BYTES + 1];
+static int s_sock = -1;
+static char s_boot_id[32];
+static uint32_t s_ack_seq = 0;
+static uint32_t s_obs_seq = 0;
+static uint32_t s_rcpt_seq = 0;
+static claw_buoy_qnx_state_t s_state;
+static bool s_started = false;
+
+static uint64_t mono_now_ms(void) {
+    return (uint64_t)(esp_timer_get_time() / 1000LL);
+}
+
+static void format_utc_iso(char *buf, size_t cap, uint64_t mono_ms) {
+    time_t now = time(NULL);
+    time_t t = (now > 1700000000) ? now : (time_t)(mono_ms / 1000ULL);
+    struct tm tm_utc;
+    if (gmtime_r(&t, &tm_utc) != NULL && strftime(buf, cap, "%Y-%m-%dT%H:%M:%SZ", &tm_utc) > 0) {
+        return;
+    }
+    snprintf(buf, cap, "1970-01-01T00:00:00Z");
+}
+
+static bool ct_eq_hex(const char *a, const char *b, size_t n) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < n; ++i) {
+        diff |= (uint8_t)((unsigned char)a[i] ^ (unsigned char)b[i]);
+    }
+    return diff == 0;
+}
+
+static bool hmac_sha256_hex(const char *secret, const char *msg, size_t len, char hex_out[65]) {
+    static const char HEX[] = "0123456789abcdef";
+    uint8_t digest[32];
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!md || !secret || !msg) {
+        return false;
+    }
+    if (mbedtls_md_hmac(
+            md,
+            (const unsigned char *)secret,
+            strlen(secret),
+            (const unsigned char *)msg,
+            len,
+            digest) != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < 32; ++i) {
+        hex_out[i * 2] = HEX[(digest[i] >> 4) & 0x0f];
+        hex_out[i * 2 + 1] = HEX[digest[i] & 0x0f];
+    }
+    hex_out[64] = '\0';
+    return true;
+}
+
+/* Strips ,"mac":"<64hex>" inside the canonical auth block and verifies constant-time HMAC-SHA256. */
+static bool verify_canonical_frame(const char *frame, size_t len, const char *secret) {
+    static char signing_buf[CLAW_QNX_MAX_MSG_BYTES + 1];
+    char expected_hex[65];
+    const char *auth_start;
+    const char *auth_end;
+    const char *mac_marker;
+    const char *mac_hex;
+    size_t prefix_len;
+    size_t suffix_off;
+    size_t suffix_len;
+
+    if (len == 0 || len > CLAW_QNX_MAX_MSG_BYTES || memchr(frame, '\0', len) != NULL) {
+        return false;
+    }
+    auth_start = strstr(frame, "\"auth\":{");
+    if (!auth_start) {
+        return false;
+    }
+    auth_end = strchr(auth_start, '}');
+    if (!auth_end) {
+        return false;
+    }
+    mac_marker = strstr(auth_start, ",\"mac\":\"");
+    if (!mac_marker || mac_marker >= auth_end) {
+        return false;
+    }
+    mac_hex = mac_marker + 8;
+    if (mac_hex + CLAW_QNX_SHA256_HEX >= auth_end || mac_hex[CLAW_QNX_SHA256_HEX] != '"') {
+        return false;
+    }
+
+    prefix_len = (size_t)(mac_marker - frame);
+    suffix_off = (size_t)((mac_hex + CLAW_QNX_SHA256_HEX + 1) - frame);
+    suffix_len = len - suffix_off;
+    memcpy(signing_buf, frame, prefix_len);
+    memcpy(signing_buf + prefix_len, frame + suffix_off, suffix_len);
+    signing_buf[prefix_len + suffix_len] = '\0';
+
+    if (!hmac_sha256_hex(secret, signing_buf, prefix_len + suffix_len, expected_hex)) {
+        return false;
+    }
+    return ct_eq_hex(mac_hex, expected_hex, CLAW_QNX_SHA256_HEX);
+}
+
+static esp_err_t send_udp_qnx(uint16_t port, const char *buf, size_t len) {
+    struct sockaddr_in dst;
+    if (s_sock < 0 || !s_cfg.qnx_ip || port == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    if (inet_pton(AF_INET, s_cfg.qnx_ip, &dst.sin_addr) != 1) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    int sent = sendto(s_sock, buf, len, 0, (struct sockaddr *)&dst, sizeof(dst));
+    return (sent == (int)len) ? ESP_OK : ESP_FAIL;
+}
+
+static void send_receipt(const char *cmd_id, uint32_t event_id, uint32_t rev, const char *stage, const char *reason) {
+    char mac[65];
+    char utc[32];
+    char rcpt_id[48];
+    uint64_t now_ms = mono_now_ms();
+
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    format_utc_iso(utc, sizeof(utc), now_ms);
+    snprintf(rcpt_id, sizeof(rcpt_id), "rcpt-ev%" PRIu32 "-rev%" PRIu32 "-%" PRIu32, event_id, rev, ++s_rcpt_seq);
+
+    int n_uns = snprintf(
+        s_tx_uns,
+        sizeof(s_tx_uns),
+        "{\"applied_mono_ms\":%" PRIu64 ",\"auth\":{\"key_id\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"command_id\":\"%s\",\"device_id\":\"%s\",\"event_id\":%" PRIu32 ","
+        "\"kind\":\"command_receipt\",\"peer_id\":\"%s\",\"reason\":\"%s\","
+        "\"receipt_id\":\"%s\",\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"stage\":\"%s\"}",
+        now_ms,
+        s_cfg.buoy_key_id,
+        cmd_id,
+        s_cfg.buoy_peer_id,
+        event_id,
+        s_cfg.buoy_peer_id,
+        reason,
+        rcpt_id,
+        rev,
+        now_ms,
+        utc,
+        stage
+    );
+    if (n_uns <= 0 || (size_t)n_uns >= sizeof(s_tx_uns) ||
+        !hmac_sha256_hex(s_cfg.buoy_hmac_secret, s_tx_uns, (size_t)n_uns, mac)) {
+        xSemaphoreGive(s_tx_lock);
+        return;
+    }
+
+    int n_out = snprintf(
+        s_tx_out,
+        sizeof(s_tx_out),
+        "{\"applied_mono_ms\":%" PRIu64 ",\"auth\":{\"key_id\":\"%s\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"command_id\":\"%s\",\"device_id\":\"%s\",\"event_id\":%" PRIu32 ","
+        "\"kind\":\"command_receipt\",\"peer_id\":\"%s\",\"reason\":\"%s\","
+        "\"receipt_id\":\"%s\",\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"stage\":\"%s\"}",
+        now_ms,
+        s_cfg.buoy_key_id,
+        mac,
+        cmd_id,
+        s_cfg.buoy_peer_id,
+        event_id,
+        s_cfg.buoy_peer_id,
+        reason,
+        rcpt_id,
+        rev,
+        now_ms,
+        utc,
+        stage
+    );
+    if (n_out > 0 && n_out <= CLAW_QNX_MAX_MSG_BYTES) {
+        (void)send_udp_qnx(s_cfg.qnx_buoy_port, s_tx_out, (size_t)n_out);
+    }
+    xSemaphoreGive(s_tx_lock);
+}
+
+static void handle_qnx_packet(const char *pkt, size_t len) {
+    if (!verify_canonical_frame(pkt, len, s_cfg.qnx_hmac_secret)) {
+        ESP_LOGW(TAG, "rejected QNX packet: HMAC verification failed");
+        return;
+    }
+
+    cJSON *root = cJSON_ParseWithLength(pkt, len);
+    if (!root) {
+        return;
+    }
+
+    const cJSON *ver = cJSON_GetObjectItemCaseSensitive(root, "schema_version");
+    const cJSON *auth = cJSON_GetObjectItemCaseSensitive(root, "auth");
+    const cJSON *key_id = cJSON_IsObject(auth) ? cJSON_GetObjectItemCaseSensitive(auth, "key_id") : NULL;
+    const cJSON *scheme = cJSON_IsObject(auth) ? cJSON_GetObjectItemCaseSensitive(auth, "scheme") : NULL;
+    const cJSON *kind = cJSON_GetObjectItemCaseSensitive(root, "kind");
+    const cJSON *peer = cJSON_GetObjectItemCaseSensitive(root, "peer_id");
+    const cJSON *tdev = cJSON_GetObjectItemCaseSensitive(root, "target_device_id");
+    const cJSON *tent = cJSON_GetObjectItemCaseSensitive(root, "target_entity_id");
+    const cJSON *act = cJSON_GetObjectItemCaseSensitive(root, "action");
+    const cJSON *cid = cJSON_GetObjectItemCaseSensitive(root, "command_id");
+    const cJSON *ev = cJSON_GetObjectItemCaseSensitive(root, "event_id");
+    const cJSON *rev = cJSON_GetObjectItemCaseSensitive(root, "revision");
+    const cJSON *params = cJSON_GetObjectItemCaseSensitive(root, "params");
+
+    if (!cJSON_IsString(ver) || strcmp(ver->valuestring, "1.0.0") != 0 ||
+        !cJSON_IsString(key_id) || strcmp(key_id->valuestring, s_cfg.qnx_key_id) != 0 ||
+        !cJSON_IsString(scheme) || strcmp(scheme->valuestring, "hmac-sha256") != 0 ||
+        !cJSON_IsString(kind) || strcmp(kind->valuestring, "actuator_command") != 0 ||
+        !cJSON_IsString(peer) || strcmp(peer->valuestring, s_cfg.qnx_peer_id) != 0 ||
+        !cJSON_IsString(tdev) || strcmp(tdev->valuestring, s_cfg.buoy_peer_id) != 0 ||
+        !cJSON_IsString(tent) || strcmp(tent->valuestring, s_cfg.buoy_entity_id) != 0 ||
+        !cJSON_IsString(act) || !cJSON_IsString(cid) ||
+        !cJSON_IsNumber(ev) || !cJSON_IsNumber(rev)) {
+        cJSON_Delete(root);
+        return;
+    }
+
+    uint32_t event_id = (uint32_t)ev->valuedouble;
+    uint32_t revision = (uint32_t)rev->valuedouble;
+
+    claw_buoy_qnx_action_t mapped = CLAW_BUOY_QNX_ACT_NONE;
+    if (strcmp(act->valuestring, "display_alert") == 0) {
+        mapped = CLAW_BUOY_QNX_ACT_DISPLAY_ALERT;
+    } else if (strcmp(act->valuestring, "sync_ack") == 0) {
+        mapped = CLAW_BUOY_QNX_ACT_SYNC_ACK;
+    } else if (strcmp(act->valuestring, "clear_alert") == 0) {
+        mapped = CLAW_BUOY_QNX_ACT_CLEAR_ALERT;
+    } else if (strcmp(act->valuestring, "display_unavailable") == 0) {
+        mapped = CLAW_BUOY_QNX_ACT_DISPLAY_UNAVAILABLE;
+    } else if (strcmp(act->valuestring, "display_personality") == 0) {
+        mapped = CLAW_BUOY_QNX_ACT_DISPLAY_PERSONALITY;
+    } else {
+        send_receipt(cid->valuestring, event_id, revision, "rejected", "unsupported_action");
+        cJSON_Delete(root);
+        return;
+    }
+
+    claw_buoy_qnx_state_t next_state;
+    bool stale = false;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    /* Reject stale or older revisions so replayed/late packets never overwrite active state. */
+    if (event_id < s_state.event_id ||
+        (event_id == s_state.event_id && revision < s_state.revision &&
+         mapped != CLAW_BUOY_QNX_ACT_DISPLAY_UNAVAILABLE)) {
+        stale = true;
+    } else {
+        memset(&next_state, 0, sizeof(next_state));
+        next_state.action = mapped;
+        next_state.event_id = event_id;
+        next_state.revision = revision;
+        next_state.acked = (mapped == CLAW_BUOY_QNX_ACT_SYNC_ACK);
+
+        if (cJSON_IsObject(params)) {
+            const cJSON *lvl = cJSON_GetObjectItemCaseSensitive(params, "level");
+            const cJSON *cls = cJSON_GetObjectItemCaseSensitive(params, "classification");
+            const cJSON *mas = cJSON_GetObjectItemCaseSensitive(params, "mascot");
+            const cJSON *dl = cJSON_GetObjectItemCaseSensitive(params, "ack_deadline_mono_ms");
+            if (cJSON_IsString(lvl)) {
+                snprintf(next_state.level, sizeof(next_state.level), "%s", lvl->valuestring);
+            }
+            if (cJSON_IsString(cls)) {
+                snprintf(next_state.classification, sizeof(next_state.classification), "%s", cls->valuestring);
+            }
+            if (cJSON_IsString(mas)) {
+                snprintf(next_state.mascot, sizeof(next_state.mascot), "%s", mas->valuestring);
+            }
+            if (cJSON_IsNumber(dl)) {
+                next_state.ack_deadline_mono_ms = (uint64_t)dl->valuedouble;
+            }
+        }
+        s_state = next_state;
+    }
+    xSemaphoreGive(s_lock);
+
+    if (stale) {
+        send_receipt(cid->valuestring, event_id, revision, "rejected", "stale_revision");
+        cJSON_Delete(root);
+        return;
+    }
+
+    if (s_cfg.on_alert) {
+        s_cfg.on_alert(&next_state, s_cfg.user_ctx);
+    }
+    send_receipt(cid->valuestring, event_id, revision, "applied", act->valuestring);
+    cJSON_Delete(root);
+}
+
+static void qnx_lan_task(void *arg) {
+    (void)arg;
+    static char rx_buf[CLAW_QNX_MAX_MSG_BYTES + 2];
+
+    while (1) {
+        int n = recvfrom(s_sock, rx_buf, sizeof(rx_buf), 0, NULL, NULL);
+        if (n <= 0) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        if (n > CLAW_QNX_MAX_MSG_BYTES) {
+            ESP_LOGW(TAG, "dropped oversized QNX packet (%d bytes)", n);
+            continue;
+        }
+        handle_qnx_packet(rx_buf, (size_t)n);
+    }
+}
+
+esp_err_t claw_buoy_qnx_lan_start(const claw_buoy_qnx_config_t *cfg) {
+    if (!cfg || !cfg->qnx_ip || !cfg->qnx_peer_id || !cfg->qnx_key_id || !cfg->qnx_hmac_secret ||
+        !cfg->buoy_peer_id || !cfg->buoy_entity_id || !cfg->buoy_key_id || !cfg->buoy_hmac_secret) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_started) {
+        return ESP_OK;
+    }
+
+    s_cfg = *cfg;
+    if (s_cfg.qnx_buoy_port == 0) {
+        s_cfg.qnx_buoy_port = 41235;
+    }
+    if (s_cfg.qnx_ingress_port == 0) {
+        s_cfg.qnx_ingress_port = 41234;
+    }
+    if (s_cfg.listen_port == 0) {
+        s_cfg.listen_port = 41236;
+    }
+
+    s_lock = xSemaphoreCreateMutex();
+    s_tx_lock = xSemaphoreCreateMutex();
+    if (!s_lock || !s_tx_lock) {
+        return ESP_ERR_NO_MEM;
+    }
+    memset(&s_state, 0, sizeof(s_state));
+    snprintf(s_boot_id, sizeof(s_boot_id), "buoy-%08" PRIx32, (uint32_t)esp_random());
+
+    s_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (s_sock < 0) {
+        return ESP_FAIL;
+    }
+    struct sockaddr_in bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind_addr.sin_port = htons(s_cfg.listen_port);
+    if (bind(s_sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0) {
+        close(s_sock);
+        s_sock = -1;
+        return ESP_FAIL;
+    }
+
+    BaseType_t ok = xTaskCreate(qnx_lan_task, "qnx_lan_buoy", 6144, NULL, 5, NULL);
+    if (ok != pdPASS) {
+        close(s_sock);
+        s_sock = -1;
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_started = true;
+    ESP_LOGI(TAG, "QNX LAN bridge listening on UDP %u (boot_id=%s)", (unsigned)s_cfg.listen_port, s_boot_id);
+    return ESP_OK;
+}
+
+esp_err_t claw_buoy_qnx_send_ack(void) {
+    char mac[65];
+    char utc[32];
+    char ack_id[48];
+    uint32_t ev_id;
+    uint32_t rev;
+    uint32_t seq;
+    uint64_t now_ms = mono_now_ms();
+    esp_err_t res = ESP_FAIL;
+
+    if (!s_started) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    ev_id = s_state.event_id;
+    rev = s_state.revision;
+    seq = ++s_ack_seq;
+    xSemaphoreGive(s_lock);
+
+    if (ev_id == 0 || rev == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    format_utc_iso(utc, sizeof(utc), now_ms);
+    snprintf(ack_id, sizeof(ack_id), "ack-ev%" PRIu32 "-%" PRIu32, ev_id, seq);
+
+    int n_uns = snprintf(
+        s_tx_uns,
+        sizeof(s_tx_uns),
+        "{\"ack_id\":\"%s\",\"acked_mono_ms\":%" PRIu64 ",\"acked_utc\":\"%s\","
+        "\"auth\":{\"key_id\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
+        "\"event_id\":%" PRIu32 ",\"kind\":\"ack_event\",\"peer_id\":\"%s\","
+        "\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"seq\":%" PRIu32 "}",
+        ack_id,
+        now_ms,
+        utc,
+        s_cfg.buoy_key_id,
+        s_boot_id,
+        s_cfg.buoy_peer_id,
+        s_cfg.buoy_entity_id,
+        ev_id,
+        s_cfg.buoy_peer_id,
+        rev,
+        now_ms,
+        utc,
+        seq
+    );
+    if (n_uns > 0 && (size_t)n_uns < sizeof(s_tx_uns) &&
+        hmac_sha256_hex(s_cfg.buoy_hmac_secret, s_tx_uns, (size_t)n_uns, mac)) {
+        int n_out = snprintf(
+            s_tx_out,
+            sizeof(s_tx_out),
+            "{\"ack_id\":\"%s\",\"acked_mono_ms\":%" PRIu64 ",\"acked_utc\":\"%s\","
+            "\"auth\":{\"key_id\":\"%s\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+            "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
+            "\"event_id\":%" PRIu32 ",\"kind\":\"ack_event\",\"peer_id\":\"%s\","
+            "\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+            "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"seq\":%" PRIu32 "}",
+            ack_id,
+            now_ms,
+            utc,
+            s_cfg.buoy_key_id,
+            mac,
+            s_boot_id,
+            s_cfg.buoy_peer_id,
+            s_cfg.buoy_entity_id,
+            ev_id,
+            s_cfg.buoy_peer_id,
+            rev,
+            now_ms,
+            utc,
+            seq
+        );
+        if (n_out > 0 && n_out <= CLAW_QNX_MAX_MSG_BYTES) {
+            res = send_udp_qnx(s_cfg.qnx_buoy_port, s_tx_out, (size_t)n_out);
+        }
+    }
+    xSemaphoreGive(s_tx_lock);
+    return res;
+}
+
+bool claw_buoy_qnx_get_state(claw_buoy_qnx_state_t *out) {
+    if (!s_started || !out) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    *out = s_state;
+    xSemaphoreGive(s_lock);
+    return true;
+}
+
+esp_err_t claw_buoy_qnx_send_aht20(double temp_c, double humidity_pct, bool ok) {
+    char mac[65];
+    char utc[32];
+    char t_str[16];
+    char h_str[16];
+    uint64_t now_ms = mono_now_ms();
+    uint32_t seq;
+    int n_uns;
+    int n_out;
+    esp_err_t res = ESP_FAIL;
+
+    if (!s_started) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    seq = ++s_obs_seq;
+    xSemaphoreGive(s_lock);
+
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    format_utc_iso(utc, sizeof(utc), now_ms);
+    if (ok && isfinite(temp_c) && isfinite(humidity_pct)) {
+        long t10 = lround(temp_c * 10.0);
+        long h10 = lround(humidity_pct * 10.0);
+        if ((labs(t10) % 10) == 0) {
+            snprintf(t_str, sizeof(t_str), "%ld", t10 / 10);
+        } else {
+            snprintf(t_str, sizeof(t_str), "%s%ld.%ld", t10 < 0 ? "-" : "", labs(t10) / 10, labs(t10) % 10);
+        }
+        if ((labs(h10) % 10) == 0) {
+            snprintf(h_str, sizeof(h_str), "%ld", h10 / 10);
+        } else {
+            snprintf(h_str, sizeof(h_str), "%s%ld.%ld", h10 < 0 ? "-" : "", labs(h10) / 10, labs(h10) % 10);
+        }
+        n_uns = snprintf(
+            s_tx_uns,
+            sizeof(s_tx_uns),
+            "{\"auth\":{\"key_id\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+            "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
+            "\"freshness_ttl_ms\":30000,\"kind\":\"sensor_observation\","
+            "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
+            "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
+            "\"peer_id\":\"%s\",\"quality\":\"ok\","
+            "\"readings\":{\"humidity_pct\":%s,\"temp_c\":%s},"
+            "\"schema_version\":\"1.0.0\",\"sent_mono_ms\":%" PRIu64 ","
+            "\"sent_utc\":\"%s\",\"seq\":%" PRIu32 ","
+            "\"units\":{\"humidity_pct\":\"%%RH\",\"temp_c\":\"degC\"}}",
+            s_cfg.buoy_key_id, s_boot_id, s_cfg.buoy_peer_id, s_cfg.buoy_entity_id,
+            now_ms, utc, s_cfg.buoy_peer_id, h_str, t_str, now_ms, utc, seq
+        );
+    } else {
+        n_uns = snprintf(
+            s_tx_uns,
+            sizeof(s_tx_uns),
+            "{\"auth\":{\"key_id\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+            "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
+            "\"freshness_ttl_ms\":30000,\"kind\":\"sensor_observation\","
+            "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
+            "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
+            "\"peer_id\":\"%s\",\"quality\":\"unavailable\","
+            "\"readings\":{},\"schema_version\":\"1.0.0\","
+            "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"seq\":%" PRIu32 ",\"units\":{}}",
+            s_cfg.buoy_key_id, s_boot_id, s_cfg.buoy_peer_id, s_cfg.buoy_entity_id,
+            now_ms, utc, s_cfg.buoy_peer_id, now_ms, utc, seq
+        );
+    }
+    if (n_uns > 0 && (size_t)n_uns < sizeof(s_tx_uns) &&
+        hmac_sha256_hex(s_cfg.buoy_hmac_secret, s_tx_uns, (size_t)n_uns, mac)) {
+        if (ok && isfinite(temp_c) && isfinite(humidity_pct)) {
+            n_out = snprintf(
+                s_tx_out,
+                sizeof(s_tx_out),
+                "{\"auth\":{\"key_id\":\"%s\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+                "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
+                "\"freshness_ttl_ms\":30000,\"kind\":\"sensor_observation\","
+                "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
+                "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
+                "\"peer_id\":\"%s\",\"quality\":\"ok\","
+                "\"readings\":{\"humidity_pct\":%s,\"temp_c\":%s},"
+                "\"schema_version\":\"1.0.0\",\"sent_mono_ms\":%" PRIu64 ","
+                "\"sent_utc\":\"%s\",\"seq\":%" PRIu32 ","
+                "\"units\":{\"humidity_pct\":\"%%RH\",\"temp_c\":\"degC\"}}",
+                s_cfg.buoy_key_id, mac, s_boot_id, s_cfg.buoy_peer_id, s_cfg.buoy_entity_id,
+                now_ms, utc, s_cfg.buoy_peer_id, h_str, t_str, now_ms, utc, seq
+            );
+        } else {
+            n_out = snprintf(
+                s_tx_out,
+                sizeof(s_tx_out),
+                "{\"auth\":{\"key_id\":\"%s\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+                "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
+                "\"freshness_ttl_ms\":30000,\"kind\":\"sensor_observation\","
+                "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
+                "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
+                "\"peer_id\":\"%s\",\"quality\":\"unavailable\","
+                "\"readings\":{},\"schema_version\":\"1.0.0\","
+                "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"seq\":%" PRIu32 ",\"units\":{}}",
+                s_cfg.buoy_key_id, mac, s_boot_id, s_cfg.buoy_peer_id, s_cfg.buoy_entity_id,
+                now_ms, utc, s_cfg.buoy_peer_id, now_ms, utc, seq
+            );
+        }
+        if (n_out > 0 && n_out <= CLAW_QNX_MAX_MSG_BYTES) {
+            res = send_udp_qnx(s_cfg.qnx_ingress_port, s_tx_out, (size_t)n_out);
+        }
+    }
+    xSemaphoreGive(s_tx_lock);
+    return res;
+}
