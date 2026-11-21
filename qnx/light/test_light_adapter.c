@@ -22,7 +22,8 @@ typedef enum {
     MOCK_OK_HUE = 1,
     MOCK_HUE_ERROR = 2,
     MOCK_STALL = 3,
-    MOCK_FAIL_ONCE_THEN_OK = 4
+    MOCK_FAIL_ONCE_THEN_OK = 4,
+    MOCK_KEEPALIVE_CL = 5
 } mock_mode_t;
 
 typedef struct {
@@ -64,13 +65,22 @@ static void *mock_server_thread(void *arg) {
         } else if (srv->mode == MOCK_OK_HUE) {
             resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n[{\"success\":{\"/lights/3/on\":1}}]";
         } else if (srv->mode == MOCK_HUE_ERROR) {
-            resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n[{\"error\":{\"type\":1,\"description\":\"unauth\"}}]";
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 43\r\nConnection: close\r\n\r\n[{\"error\" :{\"type\":1,\"description\":\"unauth\"}}]";
         } else if (srv->mode == MOCK_FAIL_ONCE_THEN_OK) {
             if (srv->handled_conns == 1) {
                 resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             } else {
                 resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
             }
+        } else if (srv->mode == MOCK_KEEPALIVE_CL) {
+            struct timespec ts;
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n[]";
+            (void)send(cfd, resp, strlen(resp), 0);
+            ts.tv_sec = 0;
+            ts.tv_nsec = 400000000L;
+            (void)nanosleep(&ts, NULL);
+            close(cfd);
+            continue;
         }
         if (resp) {
             (void)send(cfd, resp, strlen(resp), 0);
@@ -262,11 +272,54 @@ static void test_bounded_timeout_and_retry_recovery_and_injection_guard(void) {
     assert(res.attempts == 2 && st.online && st.consecutive_failures == 0);
     stop_mock(&srv, tid);
 
-    /* 3. CR/LF header injection in token or target rejected before opening socket */
-    cfg.auth_token = "bad\r\nX-Injected: 1";
-    assert(clawx_light_apply_action(
-               &cfg, &st, &act, "cmd-ev3-rev3-inj", 72000, "2026-11-21T10:02:02Z",
-               &res, receipt, sizeof(receipt)) == CLAWX_LIGHT_ERR_CONFIG);
+    /* 3. Keep-alive server with Content-Length completes immediately without waiting for timeout_ms */
+    {
+        struct timespec t0, t1;
+        uint64_t elapsed_ms;
+        start_mock(&srv, &tid, MOCK_KEEPALIVE_CL, 1);
+        cfg = base_cfg(CLAWX_LIGHT_BACKEND_HA_LOCAL, srv.port);
+        cfg.timeout_ms = 500;
+        cfg.max_retries = 0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        assert(clawx_light_apply_action(
+                   &cfg, &st, &act, "cmd-ev3-rev2b-ka", 71500, "2026-11-21T10:02:01Z",
+                   &res, receipt, sizeof(receipt)) == CLAWX_LIGHT_OK);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        elapsed_ms = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000ULL +
+                     (uint64_t)((t1.tv_nsec - t0.tv_nsec) / 1000000L);
+        assert(elapsed_ms < 250ULL);
+        stop_mock(&srv, tid);
+    }
+
+    /* 4. CR/LF header injection, invalid IP, and oversized target rejected upfront with res populated */
+    {
+        uint32_t rej_before = st.total_rejected;
+        char huge_target[300];
+        memset(huge_target, 'a', sizeof(huge_target) - 1);
+        huge_target[sizeof(huge_target) - 1] = '\0';
+
+        cfg = base_cfg(CLAWX_LIGHT_BACKEND_HA_LOCAL, 8123);
+        cfg.auth_token = "bad\r\nX-Injected: 1";
+        assert(clawx_light_apply_action(
+                   &cfg, &st, &act, "cmd-ev3-rev3-inj", 72000, "2026-11-21T10:02:02Z",
+                   &res, receipt, sizeof(receipt)) == CLAWX_LIGHT_ERR_CONFIG);
+        assert(strcmp(res.stage, "rejected") == 0 && strcmp(res.reason, "invalid_config") == 0);
+
+        cfg = base_cfg(CLAWX_LIGHT_BACKEND_HA_LOCAL, 8123);
+        cfg.host_ip = "not.an.ip.addr";
+        assert(clawx_light_apply_action(
+                   &cfg, &st, &act, "cmd-ev3-rev4-ip", 72100, "2026-11-21T10:02:02Z",
+                   &res, receipt, sizeof(receipt)) == CLAWX_LIGHT_ERR_CONFIG);
+        assert(res.attempts == 0 && strcmp(res.reason, "invalid_config") == 0);
+
+        cfg = base_cfg(CLAWX_LIGHT_BACKEND_HA_LOCAL, 8123);
+        cfg.target_id = huge_target;
+        assert(clawx_light_apply_action(
+                   &cfg, &st, &act, "cmd-ev3-rev5-big", 72200, "2026-11-21T10:02:02Z",
+                   &res, receipt, sizeof(receipt)) == CLAWX_LIGHT_ERR_CONFIG);
+        assert(strcmp(res.stage, "rejected") == 0 && strcmp(res.reason, "invalid_config") == 0);
+        assert(st.total_rejected == rej_before + 3U);
+    }
 }
 
 int main(void) {

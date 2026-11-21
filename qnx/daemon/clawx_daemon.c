@@ -30,6 +30,7 @@
 #include "sensor_ingress.h"
 
 #define CLAWX_DEV_PATH         "/dev/clawx"
+#define CLAWX_DEFAULT_STATEDIR "/tmp/clawx-state"
 #define CLAWX_INBOX_CAP        32
 #define CLAWX_OUTQ_CAP         32
 #define CLAWX_TIMER_SLOTS      8
@@ -63,6 +64,13 @@ typedef struct {
 } outbound_job_t;
 
 typedef struct {
+    char     peer_id[64];
+    char     entity_id[64];
+    char     ip[64];
+    uint16_t port;
+} buoy_spec_storage_t;
+
+typedef struct {
     dispatch_t            *dpp;
     int                    coid;
     int                    attach_id;
@@ -80,6 +88,8 @@ typedef struct {
     clawx_peer_auth_t      indoor_auth;
     clawx_peer_auth_t      outdoor_auth;
     clawx_buoy_hub_t       buoy_hub;
+    buoy_spec_storage_t    buoy_specs[CLAWX_MAX_BUOYS];
+    size_t                 buoy_spec_count;
     clawx_light_config_t   light_cfg;
     clawx_light_state_t    light_st;
     bool                   light_enabled;
@@ -91,13 +101,13 @@ typedef struct {
     int                    sensor_fd;
     int                    buoy_fd;
 
-    /* Bounded worker -> rule inbox (non-blocking drop-oldest non-urgent on overload). */
+    /* Bounded worker -> rule inbox (PTHREAD_PRIO_INHERIT, drop-oldest non-urgent on overload). */
     pthread_mutex_t        inbox_mu;
     inbound_item_t         inbox[CLAWX_INBOX_CAP];
     size_t                 inbox_count;
     uint32_t               dropped_inbound;
 
-    /* Bounded rule -> I/O outbound queue (rule thread never blocks on network/disk). */
+    /* Bounded rule -> I/O outbound queue (PTHREAD_PRIO_INHERIT + CLOCK_MONOTONIC condvar). */
     pthread_mutex_t        outq_mu;
     pthread_cond_t         outq_cv;
     outbound_job_t         outq[CLAWX_OUTQ_CAP];
@@ -105,6 +115,7 @@ typedef struct {
     uint32_t               dropped_outbound;
     bool                   need_disk_sync;
     clawx_engine_t         eng_snapshot;
+    uint32_t               snap_timer_fires;
 
     /* Metrics for timing/continuity evidence (pxl.13 / pxl.18 / pxl.22 / pxl.23). */
     uint64_t               eval_count;
@@ -116,7 +127,17 @@ typedef struct {
     volatile sig_atomic_t  stop;
 } daemon_ctx_t;
 
+/* Static allocation avoids placing ~140 KB outbox state on main()'s QNX thread stack. */
+static daemon_ctx_t g_daemon_ctx;
 static daemon_ctx_t *g_ctx = NULL;
+
+static bool is_stopped(const daemon_ctx_t *ctx) {
+    return __atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void request_stop(daemon_ctx_t *ctx) {
+    __atomic_store_n(&ctx->stop, 1, __ATOMIC_RELEASE);
+}
 
 static uint64_t mono_now_ns(void) {
     struct timespec ts;
@@ -130,13 +151,71 @@ static uint64_t mono_now_ms(void) {
     return mono_now_ns() / 1000000ULL;
 }
 
-static void utc_now_iso(char *buf, size_t cap) {
-    time_t now = time(NULL);
+static void utc_offset_iso(char *buf, size_t cap, int offset_sec) {
+    time_t now = time(NULL) + (time_t)offset_sec;
     struct tm tm_utc;
     if (gmtime_r(&now, &tm_utc) != NULL && strftime(buf, cap, "%Y-%m-%dT%H:%M:%SZ", &tm_utc) > 0) {
         return;
     }
     snprintf(buf, cap, "1970-01-01T00:00:00Z");
+}
+
+static void utc_now_iso(char *buf, size_t cap) {
+    utc_offset_iso(buf, cap, 0);
+}
+
+static bool parse_long_strict(const char *s, long min_val, long max_val, long *out) {
+    char *end = NULL;
+    long v;
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < min_val || v > max_val) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+/* Parses "<peer_id>@<ip>:<port>" into persistent storage. */
+static bool parse_buoy_spec(const char *spec, buoy_spec_storage_t *out) {
+    const char *at;
+    const char *colon;
+    size_t peer_len;
+    size_t ip_len;
+    long port_val = 0;
+
+    if (!spec || !out) {
+        return false;
+    }
+    at = strchr(spec, '@');
+    if (!at || at == spec) {
+        return false;
+    }
+    colon = strrchr(at + 1, ':');
+    if (!colon || colon == at + 1) {
+        return false;
+    }
+    peer_len = (size_t)(at - spec);
+    ip_len = (size_t)(colon - (at + 1));
+    if (peer_len >= sizeof(out->peer_id) || ip_len >= sizeof(out->ip)) {
+        return false;
+    }
+    if (!parse_long_strict(colon + 1, 1, 65535, &port_val)) {
+        return false;
+    }
+
+    memset(out, 0, sizeof(*out));
+    memcpy(out->peer_id, spec, peer_len);
+    out->peer_id[peer_len] = '\0';
+    memcpy(out->entity_id, spec, peer_len);
+    out->entity_id[peer_len] = '\0';
+    memcpy(out->ip, at + 1, ip_len);
+    out->ip[ip_len] = '\0';
+    out->port = (uint16_t)port_val;
+    return true;
 }
 
 static const char *state_label(clawx_state_t st) {
@@ -166,6 +245,30 @@ static void log_slog(daemon_ctx_t *ctx, uint16_t code, uint8_t sev, uint32_t eve
     }
 }
 
+static int init_pi_mutex(pthread_mutex_t *mu) {
+    pthread_mutexattr_t attr;
+    int rc;
+    if (pthread_mutexattr_init(&attr) != 0) {
+        return pthread_mutex_init(mu, NULL);
+    }
+    (void)pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+    rc = pthread_mutex_init(mu, &attr);
+    (void)pthread_mutexattr_destroy(&attr);
+    return rc;
+}
+
+static int init_mono_cond(pthread_cond_t *cv) {
+    pthread_condattr_t attr;
+    int rc;
+    if (pthread_condattr_init(&attr) != 0) {
+        return pthread_cond_init(cv, NULL);
+    }
+    (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    rc = pthread_cond_init(cv, &attr);
+    (void)pthread_condattr_destroy(&attr);
+    return rc;
+}
+
 static void try_set_thread_prio(daemon_ctx_t *ctx, int prio, const char *role) {
     struct sched_param sp;
     int policy = SCHED_RR;
@@ -182,7 +285,7 @@ static void try_set_thread_prio(daemon_ctx_t *ctx, int prio, const char *role) {
 static void on_term_signal(int sig) {
     (void)sig;
     if (g_ctx) {
-        g_ctx->stop = 1;
+        request_stop(g_ctx);
         if (g_ctx->coid >= 0) {
             (void)MsgSendPulse(g_ctx->coid, SIGEV_PULSE_PRIO_INHERIT, g_ctx->quit_pulse_code, 0);
         }
@@ -232,6 +335,17 @@ static void arm_engine_timer(daemon_ctx_t *ctx, clawx_timer_kind_t kind, uint32_
     (void)timer_settime(ctx->timers[idx], 0, &its, NULL);
 }
 
+static void publish_engine_snapshot(daemon_ctx_t *ctx, bool request_sync) {
+    pthread_mutex_lock(&ctx->outq_mu);
+    ctx->eng_snapshot = ctx->eng;
+    ctx->snap_timer_fires = ctx->timer_fires;
+    if (request_sync) {
+        ctx->need_disk_sync = true;
+        pthread_cond_signal(&ctx->outq_cv);
+    }
+    pthread_mutex_unlock(&ctx->outq_mu);
+}
+
 static void enqueue_outbound_job(daemon_ctx_t *ctx, const clawx_action_t *act, uint64_t now_ms, const char *utc) {
     pthread_mutex_lock(&ctx->outq_mu);
     if (ctx->outq_count >= CLAWX_OUTQ_CAP) {
@@ -254,6 +368,7 @@ static void enqueue_outbound_job(daemon_ctx_t *ctx, const clawx_action_t *act, u
     snprintf(ctx->outq[ctx->outq_count].utc_iso, sizeof(ctx->outq[0].utc_iso), "%s", utc);
     ctx->outq_count++;
     ctx->eng_snapshot = ctx->eng;
+    ctx->snap_timer_fires = ctx->timer_fires;
     ctx->need_disk_sync = true;
     pthread_cond_signal(&ctx->outq_cv);
     pthread_mutex_unlock(&ctx->outq_mu);
@@ -263,6 +378,7 @@ static void enqueue_outbound_job(daemon_ctx_t *ctx, const clawx_action_t *act, u
 static void handle_engine_output(daemon_ctx_t *ctx, const clawx_output_t *out, uint64_t now_ms) {
     char utc[32];
     size_t i;
+    bool enqueued_any = false;
 
     utc_now_iso(utc, sizeof(utc));
     for (i = 0; i < out->count; ++i) {
@@ -287,16 +403,19 @@ static void handle_engine_output(daemon_ctx_t *ctx, const clawx_output_t *out, u
         case CLAWX_ACT_LOCAL_ACTUATOR:
         case CLAWX_ACT_ESCALATE_UPSTREAM:
             enqueue_outbound_job(ctx, a, now_ms, utc);
+            enqueued_any = true;
             break;
         case CLAWX_ACT_NONE:
         default:
             break;
         }
     }
+    if (!enqueued_any) {
+        publish_engine_snapshot(ctx, false);
+    }
 }
 
-static bool push_inbox_item(daemon_ctx_t *ctx, const inbound_item_t *item) {
-    pthread_mutex_lock(&ctx->inbox_mu);
+static void push_inbox_locked(daemon_ctx_t *ctx, const inbound_item_t *item) {
     if (ctx->inbox_count >= CLAWX_INBOX_CAP) {
         size_t victim = 0;
         size_t i;
@@ -313,6 +432,11 @@ static bool push_inbox_item(daemon_ctx_t *ctx, const inbound_item_t *item) {
         ctx->dropped_inbound++;
     }
     ctx->inbox[ctx->inbox_count++] = *item;
+}
+
+static bool push_inbox_item(daemon_ctx_t *ctx, const inbound_item_t *item) {
+    pthread_mutex_lock(&ctx->inbox_mu);
+    push_inbox_locked(ctx, item);
     pthread_mutex_unlock(&ctx->inbox_mu);
 
     return (MsgSendPulse(ctx->coid, SIGEV_PULSE_PRIO_INHERIT, ctx->inbox_pulse_code, 0) == 0);
@@ -396,7 +520,7 @@ static int on_quit_pulse(message_context_t *ctp, int code, unsigned flags, void 
     (void)ctp;
     (void)code;
     (void)flags;
-    ctx->stop = 1;
+    request_stop(ctx);
     return 0;
 }
 
@@ -406,6 +530,8 @@ static int dev_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
     int len;
     int nonblock = 0;
     int status_rc;
+    uint32_t dropped_in;
+    uint32_t dropped_out;
 
     if ((status_rc = iofunc_read_verify(ctp, msg, ocb, &nonblock)) != EOK) {
         return status_rc;
@@ -416,6 +542,13 @@ static int dev_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
     if (!g_ctx) {
         return ENODEV;
     }
+
+    pthread_mutex_lock(&g_ctx->inbox_mu);
+    dropped_in = g_ctx->dropped_inbound;
+    pthread_mutex_unlock(&g_ctx->inbox_mu);
+    pthread_mutex_lock(&g_ctx->outq_mu);
+    dropped_out = g_ctx->dropped_outbound;
+    pthread_mutex_unlock(&g_ctx->outq_mu);
 
     len = snprintf(
         status,
@@ -431,11 +564,11 @@ static int dev_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
         g_ctx->eng.acked ? "true" : "false",
         g_ctx->eval_count,
         g_ctx->eval_max_us,
-        g_ctx->dropped_inbound,
-        g_ctx->dropped_outbound,
+        dropped_in,
+        dropped_out,
         g_ctx->stale_pulse_drops
     );
-    if (len < 0) {
+    if (len < 0 || (size_t)len >= sizeof(status)) {
         return EIO;
     }
     if (ocb->offset >= len) {
@@ -459,7 +592,9 @@ static int dev_io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *oc
     size_t nbytes;
     clawx_parsed_obs_t parsed;
     clawx_output_t out;
+    uint64_t t0_ns;
     uint64_t now_ms;
+    uint64_t eval_us;
 
     if ((status_rc = iofunc_write_verify(ctp, msg, ocb, &nonblock)) != EOK) {
         return status_rc;
@@ -484,9 +619,15 @@ static int dev_io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *oc
         return EACCES;
     }
 
-    now_ms = mono_now_ms();
+    t0_ns = mono_now_ns();
+    now_ms = t0_ns / 1000000ULL;
     clawx_ingress_apply_obs(&g_ctx->eng, &parsed, now_ms, &out);
     handle_engine_output(g_ctx, &out, now_ms);
+    eval_us = (mono_now_ns() - t0_ns) / 1000ULL;
+    g_ctx->eval_count++;
+    if (eval_us > g_ctx->eval_max_us) {
+        g_ctx->eval_max_us = eval_us;
+    }
     _IO_SET_WRITE_NBYTES(ctp, (int)nbytes);
     return EOK;
 }
@@ -506,7 +647,7 @@ static void *net_ingress_thread(void *arg) {
 
     try_set_thread_prio(ctx, CLAWX_PRIO_NET, "net_ingress");
 
-    while (!ctx->stop) {
+    while (!is_stopped(ctx)) {
         struct pollfd pfds[2];
         nfds_t nfds = 0;
         int rc;
@@ -578,7 +719,7 @@ static void *io_worker_thread(void *arg) {
 
     try_set_thread_prio(ctx, CLAWX_PRIO_IO, "io_worker");
 
-    while (!ctx->stop) {
+    while (!is_stopped(ctx)) {
         outbound_job_t batch[CLAWX_OUTQ_CAP];
         clawx_engine_t eng_snap;
         size_t n = 0;
@@ -586,9 +727,9 @@ static void *io_worker_thread(void *arg) {
         size_t i;
 
         pthread_mutex_lock(&ctx->outq_mu);
-        if (ctx->outq_count == 0 && !ctx->need_disk_sync && !ctx->stop) {
+        if (ctx->outq_count == 0 && !ctx->need_disk_sync && !is_stopped(ctx)) {
             struct timespec ts;
-            if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+            if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
                 ts.tv_sec += 1;
                 (void)pthread_cond_timedwait(&ctx->outq_cv, &ctx->outq_mu, &ts);
             }
@@ -605,6 +746,7 @@ static void *io_worker_thread(void *arg) {
 
         for (i = 0; i < n; ++i) {
             clawx_output_t single;
+            uint32_t wire_rev = (batch[i].action.revision > 0) ? batch[i].action.revision : 1U;
             memset(&single, 0, sizeof(single));
             single.items[0] = batch[i].action;
             single.count = 1;
@@ -616,30 +758,42 @@ static void *io_worker_thread(void *arg) {
                 char cmd_id[64];
                 char rcpt[CLAWX_LIGHT_MAX_MSG_BYTES + 1];
                 clawx_light_result_t lres;
-                snprintf(cmd_id, sizeof(cmd_id), "cmd-light-ev%" PRIu32 "-rev%" PRIu32,
-                         batch[i].action.event_id, batch[i].action.revision > 0 ? batch[i].action.revision : 1U);
+                memset(&lres, 0, sizeof(lres));
+                rcpt[0] = '\0';
+                snprintf(cmd_id, sizeof(cmd_id), "cmd-light-ev%" PRIu32 "-rev%" PRIu32 "-%" PRIu64,
+                         batch[i].action.event_id, wire_rev, batch[i].now_ms);
                 (void)clawx_light_apply_action(
                     &ctx->light_cfg, &ctx->light_st, &batch[i].action, cmd_id,
                     batch[i].now_ms, batch[i].utc_iso, &lres, rcpt, sizeof(rcpt)
                 );
+                if (rcpt[0] != '\0') {
+                    (void)clawx_outbox_enqueue(
+                        &ctx->outbox, batch[i].action.event_id, wire_rev,
+                        false, rcpt, strlen(rcpt), NULL
+                    );
+                    sync_now = true;
+                }
             }
             if (batch[i].action.kind == CLAWX_ACT_ESCALATE_UPSTREAM) {
-                char ev_json[256];
-                int elen = snprintf(
-                    ev_json,
-                    sizeof(ev_json),
-                    "{\"kind\":\"escalation\",\"event_id\":%" PRIu32 ",\"revision\":%" PRIu32
-                    ",\"state\":\"%s\",\"classification\":\"%s\"}",
-                    batch[i].action.event_id,
-                    batch[i].action.revision,
-                    state_label(batch[i].action.state),
-                    class_label(batch[i].action.classification)
+                char esc_json[CLAWX_OUTBOX_MAX_MSG_BYTES + 1];
+                char exp_utc[32];
+                int elen;
+                utc_offset_iso(exp_utc, sizeof(exp_utc), 300);
+                elen = clawx_outbox_format_escalation_cmd(
+                    esc_json,
+                    sizeof(esc_json),
+                    &ctx->outbox_signer,
+                    &batch[i].action,
+                    batch[i].now_ms,
+                    batch[i].utc_iso,
+                    exp_utc
                 );
-                if (elen > 0 && (size_t)elen < sizeof(ev_json)) {
+                if (elen > 0) {
                     (void)clawx_outbox_enqueue(
-                        &ctx->outbox, batch[i].action.event_id, batch[i].action.revision,
-                        true, ev_json, (size_t)elen, NULL
+                        &ctx->outbox, batch[i].action.event_id, wire_rev,
+                        true, esc_json, (size_t)elen, NULL
                     );
+                    sync_now = true;
                 }
             }
         }
@@ -647,15 +801,29 @@ static void *io_worker_thread(void *arg) {
         if (sync_now && ctx->outbox.storage_dir[0] != '\0') {
             (void)clawx_outbox_sync_disk(&ctx->outbox, &eng_snap);
         }
-        if (ctx->adapter_ip && ctx->adapter_port > 0 && ctx->outbox_signer.secret) {
+        if (ctx->adapter_ip && ctx->adapter_port > 0 &&
+            ctx->outbox_signer.secret && ctx->outbox_signer.secret[0] != '\0') {
             char utc[32];
+            size_t delivered_now = 0;
+            uint32_t prev_4xx = ctx->outbox.dropped_permanent_4xx;
+            uint32_t prev_sup = ctx->outbox.suppressed_obsolete_count;
+            const char *in_ent = ctx->indoor_auth.entity_id ? ctx->indoor_auth.entity_id : "room.office.dht11";
+            const char *out_ent = ctx->outdoor_auth.entity_id ? ctx->outdoor_auth.entity_id : "outdoor.halifax.robieandnorth";
+
             utc_now_iso(utc, sizeof(utc));
             (void)clawx_outbox_flush_http(
                 &ctx->outbox, &ctx->outbox_signer, &eng_snap,
                 ctx->adapter_ip, ctx->adapter_port,
-                "room.office.dht11", "outdoor.halifax.robieandnorth",
-                mono_now_ms(), utc, 500, NULL
+                in_ent, out_ent,
+                mono_now_ms(), utc, 500, &delivered_now
             );
+            /* Persist drained/suppressed/dead-lettered outbox progress so entries do not replay on reboot. */
+            if (ctx->outbox.storage_dir[0] != '\0' &&
+                (delivered_now > 0 ||
+                 ctx->outbox.dropped_permanent_4xx != prev_4xx ||
+                 ctx->outbox.suppressed_obsolete_count != prev_sup)) {
+                (void)clawx_outbox_sync_disk(&ctx->outbox, &eng_snap);
+            }
         }
     }
     return NULL;
@@ -668,7 +836,9 @@ static void *selftest_driver_thread(void *arg) {
     inbound_item_t item;
     int k;
 
-    /* 1. Flood >CLAWX_INBOX_CAP non-urgent outdoor samples to verify bounded queue overload policy. */
+    /* 1. Burst >CLAWX_INBOX_CAP non-urgent outdoor samples + 1 urgent hot indoor sample atomically
+     *    before signaling so overload drop-oldest-non-urgent policy is verified deterministically. */
+    pthread_mutex_lock(&ctx->inbox_mu);
     for (k = 0; k < CLAWX_INBOX_CAP + 4; ++k) {
         memset(&item, 0, sizeof(item));
         item.kind = IN_KIND_OBS;
@@ -681,10 +851,10 @@ static void *selftest_driver_thread(void *arg) {
         item.obs.obs.freshness_ttl_ms = 600000;
         item.obs.obs.temp_mc = 10500;
         item.obs.obs.quality = CLAWX_QUALITY_OK;
-        (void)push_inbox_item(ctx, &item);
+        push_inbox_locked(ctx, &item);
     }
 
-    /* 2. Inject hot indoor observation -> triggers WARNING_1 immediately even while outdoor weather lags. */
+    /* 2. Inject hot indoor observation -> must survive burst and trigger WARNING_1 immediately. */
     memset(&item, 0, sizeof(item));
     item.kind = IN_KIND_OBS;
     item.urgent = true;
@@ -696,12 +866,21 @@ static void *selftest_driver_thread(void *arg) {
     item.obs.obs.freshness_ttl_ms = 30000;
     item.obs.obs.temp_mc = 28000;
     item.obs.obs.quality = CLAWX_QUALITY_OK;
-    (void)push_inbox_item(ctx, &item);
+    push_inbox_locked(ctx, &item);
+    pthread_mutex_unlock(&ctx->inbox_mu);
+
+    (void)MsgSendPulse(ctx->coid, SIGEV_PULSE_PRIO_INHERIT, ctx->inbox_pulse_code, 0);
 
     /* Wait up to 500ms (QEMU-jitter-safe) for the real QNX CLOCK_MONOTONIC 50ms timer to fire. */
     for (k = 0; k < 25; ++k) {
+        clawx_state_t st;
+        uint32_t tf;
         (void)nanosleep(&short_ts, NULL);
-        if (ctx->eng.state == CLAWX_STATE_WARNING_1_ESCALATED && ctx->timer_fires >= 1) {
+        pthread_mutex_lock(&ctx->outq_mu);
+        st = ctx->eng_snapshot.state;
+        tf = ctx->snap_timer_fires;
+        pthread_mutex_unlock(&ctx->outq_mu);
+        if (st == CLAWX_STATE_WARNING_1_ESCALATED && tf >= 1) {
             break;
         }
     }
@@ -710,8 +889,36 @@ static void *selftest_driver_thread(void *arg) {
     return NULL;
 }
 
+static void rearm_restored_timers(daemon_ctx_t *ctx) {
+    uint64_t now_ms = mono_now_ms();
+    if (ctx->eng.state == CLAWX_STATE_WARNING_1 ||
+        ctx->eng.state == CLAWX_STATE_WARNING_1_ESCALATED) {
+        ctx->eng.warn1_raised_ms = now_ms;
+        arm_engine_timer(ctx, CLAWX_TIMER_WARN2_PERSIST, ctx->eng.event_id,
+                         now_ms + ctx->eng.cfg.warn2_persist_ms, now_ms);
+    }
+    if (ctx->eng.state == CLAWX_STATE_WARNING_1 && !ctx->eng.acked) {
+        ctx->eng.ack_deadline_ms = now_ms + ctx->eng.cfg.ack_window_ms;
+        arm_engine_timer(ctx, CLAWX_TIMER_ACK_DEADLINE, ctx->eng.event_id,
+                         ctx->eng.ack_deadline_ms, now_ms);
+    }
+}
+
+static void usage(const char *prog) {
+    fprintf(
+        stderr,
+        "Usage: %s [--selftest] [--state-dir DIR] [--boot-id ID] [--bind-ip IP]\n"
+        "          [--sensor-port PORT] [--buoy-port PORT] [--buoy PEER@IP:PORT]\n"
+        "          [--adapter-ip IP --adapter-port PORT]\n"
+        "          [--light-backend hue|ha_local --light-ip IP --light-port PORT --light-target ID]\n"
+        "Env secrets: CLAWX_INDOOR_SECRET, CLAWX_OUTDOOR_SECRET, CLAWX_BUOY_SECRET,\n"
+        "             CLAWX_QNX_SECRET, CLAWX_LIGHT_TOKEN, CLAWX_LIGHT_HMAC_SECRET\n",
+        prog
+    );
+}
+
 int main(int argc, char **argv) {
-    daemon_ctx_t ctx;
+    daemon_ctx_t *ctx = &g_daemon_ctx;
     resmgr_attr_t rattr;
     resmgr_connect_funcs_t connect_funcs;
     resmgr_io_funcs_t io_funcs;
@@ -719,26 +926,173 @@ int main(int argc, char **argv) {
     struct sigaction sa;
     struct utsname uts;
     pthread_t net_tid, io_tid, self_tid;
+    const char *state_dir = CLAWX_DEFAULT_STATEDIR;
+    const char *boot_id_arg = getenv("CLAWX_BOOT_ID");
+    const char *bind_ip = "0.0.0.0";
+    const char *light_backend_str = NULL;
+    char default_boot_id[64];
+    uint16_t sensor_port = 0;
+    uint16_t buoy_port = 0;
     bool selftest = false;
+    bool loaded_durable = false;
     int chid;
     int i;
     size_t idx;
 
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.coid = -1;
-    ctx.attach_id = -1;
-    ctx.sensor_fd = -1;
-    ctx.buoy_fd = -1;
-    pthread_mutex_init(&ctx.inbox_mu, NULL);
-    pthread_mutex_init(&ctx.outq_mu, NULL);
-    pthread_cond_init(&ctx.outq_cv, NULL);
-    clawx_light_state_init(&ctx.light_st);
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->coid = -1;
+    ctx->attach_id = -1;
+    ctx->sensor_fd = -1;
+    ctx->buoy_fd = -1;
+    (void)init_pi_mutex(&ctx->inbox_mu);
+    (void)init_pi_mutex(&ctx->outq_mu);
+    (void)init_mono_cond(&ctx->outq_cv);
+    clawx_light_state_init(&ctx->light_st);
+
+    /* Default peer/key identities (secrets loaded exclusively from environment variables). */
+    ctx->indoor_auth.peer_id = getenv("CLAWX_INDOOR_PEER") ? getenv("CLAWX_INDOOR_PEER") : "sensor.office.dht11";
+    ctx->indoor_auth.entity_id = getenv("CLAWX_INDOOR_ENTITY") ? getenv("CLAWX_INDOOR_ENTITY") : "room.office.dht11";
+    ctx->indoor_auth.key_id = getenv("CLAWX_INDOOR_KEY_ID") ? getenv("CLAWX_INDOOR_KEY_ID") : "indoor-office";
+    ctx->indoor_auth.secret = getenv("CLAWX_INDOOR_SECRET");
+
+    ctx->outdoor_auth.peer_id = getenv("CLAWX_OUTDOOR_PEER") ? getenv("CLAWX_OUTDOOR_PEER") : "adapter.weather.halifax";
+    ctx->outdoor_auth.entity_id = getenv("CLAWX_OUTDOOR_ENTITY") ? getenv("CLAWX_OUTDOOR_ENTITY") : "outdoor.halifax.robieandnorth";
+    ctx->outdoor_auth.key_id = getenv("CLAWX_OUTDOOR_KEY_ID") ? getenv("CLAWX_OUTDOOR_KEY_ID") : "outdoor-halifax";
+    ctx->outdoor_auth.secret = getenv("CLAWX_OUTDOOR_SECRET");
+
+    ctx->outbox_signer.peer_id = getenv("CLAWX_QNX_PEER") ? getenv("CLAWX_QNX_PEER") : "qnx.orchestrator";
+    ctx->outbox_signer.key_id = getenv("CLAWX_QNX_KEY_ID") ? getenv("CLAWX_QNX_KEY_ID") : "qnx-orchestrator";
+    ctx->outbox_signer.secret = getenv("CLAWX_QNX_SECRET");
+
+    ctx->light_cfg.peer_id = getenv("CLAWX_LIGHT_PEER") ? getenv("CLAWX_LIGHT_PEER") : "light.office.1";
+    ctx->light_cfg.key_id = getenv("CLAWX_LIGHT_KEY_ID") ? getenv("CLAWX_LIGHT_KEY_ID") : "light-office";
+    ctx->light_cfg.auth_token = getenv("CLAWX_LIGHT_TOKEN");
+    ctx->light_cfg.hmac_secret = getenv("CLAWX_LIGHT_HMAC_SECRET");
+    ctx->light_cfg.timeout_ms = 1500;
+    ctx->light_cfg.max_retries = 1;
+    ctx->light_cfg.backoff_ms = 100;
 
     for (i = 1; i < argc; ++i) {
+        long val = 0;
         if (strcmp(argv[i], "--selftest") == 0) {
             selftest = true;
         } else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
-            clawx_outbox_init(&ctx.outbox, argv[++i], "qnx-boot-001", 0);
+            state_dir = argv[++i];
+        } else if (strcmp(argv[i], "--boot-id") == 0 && i + 1 < argc) {
+            boot_id_arg = argv[++i];
+        } else if (strcmp(argv[i], "--bind-ip") == 0 && i + 1 < argc) {
+            bind_ip = argv[++i];
+        } else if (strcmp(argv[i], "--sensor-port") == 0 && i + 1 < argc) {
+            if (!parse_long_strict(argv[++i], 1, 65535, &val)) {
+                fprintf(stderr, "invalid --sensor-port\n");
+                return 2;
+            }
+            sensor_port = (uint16_t)val;
+        } else if (strcmp(argv[i], "--buoy-port") == 0 && i + 1 < argc) {
+            if (!parse_long_strict(argv[++i], 1, 65535, &val)) {
+                fprintf(stderr, "invalid --buoy-port\n");
+                return 2;
+            }
+            buoy_port = (uint16_t)val;
+        } else if (strcmp(argv[i], "--buoy") == 0 && i + 1 < argc) {
+            if (ctx->buoy_spec_count >= CLAWX_MAX_BUOYS ||
+                !parse_buoy_spec(argv[++i], &ctx->buoy_specs[ctx->buoy_spec_count])) {
+                fprintf(stderr, "invalid --buoy (expected PEER@IP:PORT, max %d)\n", CLAWX_MAX_BUOYS);
+                return 2;
+            }
+            ctx->buoy_spec_count++;
+        } else if (strcmp(argv[i], "--adapter-ip") == 0 && i + 1 < argc) {
+            ctx->adapter_ip = argv[++i];
+        } else if (strcmp(argv[i], "--adapter-port") == 0 && i + 1 < argc) {
+            if (!parse_long_strict(argv[++i], 1, 65535, &val)) {
+                fprintf(stderr, "invalid --adapter-port\n");
+                return 2;
+            }
+            ctx->adapter_port = (uint16_t)val;
+        } else if (strcmp(argv[i], "--light-backend") == 0 && i + 1 < argc) {
+            light_backend_str = argv[++i];
+        } else if (strcmp(argv[i], "--light-ip") == 0 && i + 1 < argc) {
+            ctx->light_cfg.host_ip = argv[++i];
+        } else if (strcmp(argv[i], "--light-port") == 0 && i + 1 < argc) {
+            if (!parse_long_strict(argv[++i], 1, 65535, &val)) {
+                fprintf(stderr, "invalid --light-port\n");
+                return 2;
+            }
+            ctx->light_cfg.port = (uint16_t)val;
+        } else if (strcmp(argv[i], "--light-target") == 0 && i + 1 < argc) {
+            ctx->light_cfg.target_id = argv[++i];
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            usage(argv[0]);
+            return 0;
+        } else {
+            usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (light_backend_str != NULL) {
+        if (strcmp(light_backend_str, "hue") == 0) {
+            ctx->light_cfg.backend = CLAWX_LIGHT_BACKEND_HUE;
+        } else if (strcmp(light_backend_str, "ha_local") == 0) {
+            ctx->light_cfg.backend = CLAWX_LIGHT_BACKEND_HA_LOCAL;
+        } else {
+            fprintf(stderr, "invalid --light-backend (expected hue or ha_local)\n");
+            return 2;
+        }
+        if (ctx->light_cfg.host_ip && ctx->light_cfg.port > 0 &&
+            ctx->light_cfg.target_id && ctx->light_cfg.auth_token && ctx->light_cfg.auth_token[0] != '\0') {
+            ctx->light_enabled = true;
+        } else {
+            fprintf(stderr, "light backend configured without host/port/target/CLAWX_LIGHT_TOKEN\n");
+            return 2;
+        }
+    }
+
+    /* Always initialize durable outbox with safe defaults even when --state-dir is omitted. */
+    if (!boot_id_arg || boot_id_arg[0] == '\0') {
+        snprintf(default_boot_id, sizeof(default_boot_id), "qnx-boot-%ld-%ld", (long)getpid(), (long)time(NULL));
+        boot_id_arg = default_boot_id;
+    }
+    clawx_outbox_init(&ctx->outbox, state_dir, boot_id_arg, 0);
+
+    /* Configure Buoy hub peers if requested. */
+    if (ctx->buoy_spec_count > 0) {
+        clawx_qnx_signer_t qsig;
+        const char *buoy_key = getenv("CLAWX_BUOY_KEY_ID") ? getenv("CLAWX_BUOY_KEY_ID") : "buoy-office";
+        const char *buoy_secret = getenv("CLAWX_BUOY_SECRET");
+        qsig.peer_id = ctx->outbox_signer.peer_id;
+        qsig.key_id = ctx->outbox_signer.key_id;
+        qsig.secret = ctx->outbox_signer.secret;
+        clawx_buoy_hub_init(&ctx->buoy_hub, &qsig);
+        for (idx = 0; idx < ctx->buoy_spec_count; ++idx) {
+            (void)clawx_buoy_hub_add(
+                &ctx->buoy_hub,
+                ctx->buoy_specs[idx].peer_id,
+                ctx->buoy_specs[idx].entity_id,
+                buoy_key,
+                buoy_secret,
+                ctx->buoy_specs[idx].ip,
+                ctx->buoy_specs[idx].port
+            );
+        }
+    }
+
+    /* Bind optional live UDP sockets off the rule path. */
+    if (!selftest && sensor_port > 0) {
+        ctx->sensor_fd = clawx_udp_bind(bind_ip, sensor_port, NULL);
+        if (ctx->sensor_fd < 0) {
+            perror("clawx_udp_bind(sensor)");
+            return 1;
+        }
+    }
+    if (!selftest && buoy_port > 0) {
+        ctx->buoy_fd = clawx_udp_bind(bind_ip, buoy_port, NULL);
+        if (ctx->buoy_fd < 0) {
+            perror("clawx_udp_bind(buoy)");
+            if (ctx->sensor_fd >= 0) {
+                close(ctx->sensor_fd);
+            }
+            return 1;
         }
     }
 
@@ -750,7 +1104,7 @@ int main(int argc, char **argv) {
         scfg.verbosity_level = SLOG2_INFO;
         scfg.buffer_config[0].buffer_name = "rule";
         scfg.buffer_config[0].num_pages = 2;
-        (void)slog2_register(&scfg, &ctx.slog_buf, 0);
+        (void)slog2_register(&scfg, &ctx->slog_buf, 0);
     }
 
     {
@@ -760,20 +1114,23 @@ int main(int argc, char **argv) {
             cfg.ack_window_ms = 50;
             cfg.warn2_persist_ms = 5000;
         }
-        clawx_engine_init(&ctx.eng, &cfg);
+        clawx_engine_init(&ctx->eng, &cfg);
     }
 
-    if (ctx.outbox.storage_dir[0] != '\0') {
-        (void)clawx_outbox_load(&ctx.outbox, &ctx.eng, NULL);
+    if (!selftest && ctx->outbox.storage_dir[0] != '\0') {
+        if (clawx_outbox_load(&ctx->outbox, &ctx->eng, NULL) == CLAWX_OUTBOX_OK) {
+            loaded_durable = true;
+        }
     }
+    ctx->eng_snapshot = ctx->eng;
 
-    chid = ChannelCreate(_NTO_CHF_UNBLOCK);
+    chid = ChannelCreate(_NTO_CHF_UNBLOCK | _NTO_CHF_DISCONNECT);
     if (chid == -1) {
         perror("ChannelCreate");
         return 1;
     }
-    ctx.dpp = dispatch_create_channel(chid, DISPATCH_FLAG_NOLOCK);
-    if (!ctx.dpp) {
+    ctx->dpp = dispatch_create_channel(chid, DISPATCH_FLAG_NOLOCK);
+    if (!ctx->dpp) {
         perror("dispatch_create_channel");
         return 1;
     }
@@ -782,66 +1139,74 @@ int main(int argc, char **argv) {
     io_funcs.read = dev_io_read;
     io_funcs.write = dev_io_write;
     io_funcs.unblock = dev_io_unblock;
-    iofunc_attr_init(&ctx.dev_attr, S_IFCHR | 0660, NULL, NULL);
+    iofunc_attr_init(&ctx->dev_attr, S_IFCHR | 0660, NULL, NULL);
 
     memset(&rattr, 0, sizeof(rattr));
     rattr.nparts_max = 1;
     rattr.msg_max_size = CLAWX_MAX_MSG_BYTES;
 
-    ctx.attach_id = resmgr_attach(ctx.dpp, &rattr, CLAWX_DEV_PATH, _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &ctx.dev_attr);
-    if (ctx.attach_id != -1) {
-        ctx.attached_global = true;
+    ctx->attach_id = resmgr_attach(ctx->dpp, &rattr, CLAWX_DEV_PATH, _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &ctx->dev_attr);
+    if (ctx->attach_id != -1) {
+        ctx->attached_global = true;
     } else {
-        ctx.attach_id = resmgr_attach(ctx.dpp, &rattr, NULL, _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &ctx.dev_attr);
-        if (ctx.attach_id == -1) {
+        rattr.flags |= RESMGR_FLAG_ATTACH_LOCAL;
+        ctx->attach_id = resmgr_attach(ctx->dpp, &rattr, NULL, _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &ctx->dev_attr);
+        if (ctx->attach_id == -1) {
             perror("resmgr_attach");
             return 1;
         }
     }
 
-    ctx.inbox_pulse_code = pulse_attach(ctx.dpp, MSG_FLAG_ALLOC_PULSE, 0, on_inbox_pulse, &ctx);
-    ctx.quit_pulse_code = pulse_attach(ctx.dpp, MSG_FLAG_ALLOC_PULSE, 0, on_quit_pulse, &ctx);
+    ctx->inbox_pulse_code = pulse_attach(ctx->dpp, MSG_FLAG_ALLOC_PULSE, 0, on_inbox_pulse, ctx);
+    ctx->quit_pulse_code = pulse_attach(ctx->dpp, MSG_FLAG_ALLOC_PULSE, 0, on_quit_pulse, ctx);
     for (idx = 1; idx < CLAWX_TIMER_SLOTS; ++idx) {
-        ctx.timer_pulse_codes[idx] = pulse_attach(ctx.dpp, MSG_FLAG_ALLOC_PULSE, 0, on_timer_pulse, &ctx);
+        ctx->timer_pulse_codes[idx] = pulse_attach(ctx->dpp, MSG_FLAG_ALLOC_PULSE, 0, on_timer_pulse, ctx);
     }
-    ctx.coid = message_connect(ctx.dpp, MSG_FLAG_SIDE_CHANNEL);
-    if (ctx.coid == -1) {
+    ctx->coid = message_connect(ctx->dpp, MSG_FLAG_SIDE_CHANNEL);
+    if (ctx->coid == -1) {
         perror("message_connect");
         return 1;
     }
 
-    g_ctx = &ctx;
+    if (loaded_durable) {
+        rearm_restored_timers(ctx);
+        publish_engine_snapshot(ctx, true);
+    }
+
+    g_ctx = ctx;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_term_signal;
+    sa.sa_handler = SIG_IGN;
     sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGPIPE, &sa, NULL);
+    sa.sa_handler = on_term_signal;
     (void)sigaction(SIGINT, &sa, NULL);
     (void)sigaction(SIGTERM, &sa, NULL);
 
-    try_set_thread_prio(&ctx, CLAWX_PRIO_RULE, "rule_dispatch");
+    try_set_thread_prio(ctx, CLAWX_PRIO_RULE, "rule_dispatch");
 
-    if (pthread_create(&io_tid, NULL, io_worker_thread, &ctx) != 0) {
+    if (pthread_create(&io_tid, NULL, io_worker_thread, ctx) != 0) {
         perror("pthread_create(io_worker)");
         return 1;
     }
     if (selftest) {
-        if (pthread_create(&self_tid, NULL, selftest_driver_thread, &ctx) != 0) {
+        if (pthread_create(&self_tid, NULL, selftest_driver_thread, ctx) != 0) {
             perror("pthread_create(selftest)");
             return 1;
         }
     } else {
-        if (pthread_create(&net_tid, NULL, net_ingress_thread, &ctx) != 0) {
+        if (pthread_create(&net_tid, NULL, net_ingress_thread, ctx) != 0) {
             perror("pthread_create(net_ingress)");
             return 1;
         }
     }
 
-    ctp = dispatch_context_alloc(ctx.dpp);
+    ctp = dispatch_context_alloc(ctx->dpp);
     if (!ctp) {
         perror("dispatch_context_alloc");
         return 1;
     }
 
-    while (!ctx.stop) {
+    while (!is_stopped(ctx)) {
         if (dispatch_block(ctp) == NULL) {
             if (errno == EINTR) {
                 continue;
@@ -852,10 +1217,10 @@ int main(int argc, char **argv) {
         (void)dispatch_handler(ctp);
     }
 
-    ctx.stop = 1;
-    pthread_mutex_lock(&ctx.outq_mu);
-    pthread_cond_signal(&ctx.outq_cv);
-    pthread_mutex_unlock(&ctx.outq_mu);
+    request_stop(ctx);
+    pthread_mutex_lock(&ctx->outq_mu);
+    pthread_cond_signal(&ctx->outq_cv);
+    pthread_mutex_unlock(&ctx->outq_mu);
 
     if (selftest) {
         (void)pthread_join(self_tid, NULL);
@@ -864,32 +1229,40 @@ int main(int argc, char **argv) {
     }
     (void)pthread_join(io_tid, NULL);
 
+    if (ctx->sensor_fd >= 0) {
+        close(ctx->sensor_fd);
+    }
+    if (ctx->buoy_fd >= 0) {
+        close(ctx->buoy_fd);
+    }
     for (idx = 1; idx < CLAWX_TIMER_SLOTS; ++idx) {
-        disarm_engine_timer(&ctx, (clawx_timer_kind_t)idx);
-        if (ctx.timer_created[idx]) {
-            (void)timer_delete(ctx.timers[idx]);
+        disarm_engine_timer(ctx, (clawx_timer_kind_t)idx);
+        if (ctx->timer_created[idx]) {
+            (void)timer_delete(ctx->timers[idx]);
         }
     }
     dispatch_context_free(ctp);
-    ConnectDetach(ctx.coid);
-    resmgr_detach(ctx.dpp, ctx.attach_id, 0);
-    dispatch_destroy(ctx.dpp);
+    ConnectDetach(ctx->coid);
+    resmgr_detach(ctx->dpp, ctx->attach_id, 0);
+    dispatch_destroy(ctx->dpp);
 
     if (selftest) {
         memset(&uts, 0, sizeof(uts));
         (void)uname(&uts);
         printf("os=%s %s %s %s\n", uts.sysname, uts.release, uts.version, uts.machine);
-        printf("resmgr_path=%s\n", ctx.attached_global ? CLAWX_DEV_PATH : "local_private");
-        printf("final_state=%s\n", state_label(ctx.eng.state));
-        printf("final_classification=%s\n", class_label(ctx.eng.classification));
-        printf("eval_count=%" PRIu64 "\n", ctx.eval_count);
-        printf("eval_max_us=%" PRIu64 "\n", ctx.eval_max_us);
-        printf("timer_fires=%" PRIu32 "\n", ctx.timer_fires);
-        printf("dropped_inbound=%" PRIu32 "\n", ctx.dropped_inbound);
+        printf("resmgr_path=%s\n", ctx->attached_global ? CLAWX_DEV_PATH : "local_private");
+        printf("final_state=%s\n", state_label(ctx->eng.state));
+        printf("final_classification=%s\n", class_label(ctx->eng.classification));
+        printf("eval_count=%" PRIu64 "\n", ctx->eval_count);
+        printf("eval_max_us=%" PRIu64 "\n", ctx->eval_max_us);
+        printf("timer_fires=%" PRIu32 "\n", ctx->timer_fires);
+        printf("dropped_inbound=%" PRIu32 "\n", ctx->dropped_inbound);
         printf("target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT\n");
 
-        if (ctx.eng.state != CLAWX_STATE_WARNING_1_ESCALATED || ctx.timer_fires < 1) {
-            fprintf(stderr, "FAIL: clawx_daemon selftest expected WARNING_1_ESCALATED via CLOCK_MONOTONIC pulse\n");
+        if (ctx->eng.state != CLAWX_STATE_WARNING_1_ESCALATED ||
+            ctx->timer_fires < 1 ||
+            ctx->dropped_inbound < 4) {
+            fprintf(stderr, "FAIL: clawx_daemon selftest expected WARNING_1_ESCALATED, timer_fires>=1, dropped_inbound>=4\n");
             return 1;
         }
         printf("OK: QNX 8.0 /dev/clawx IPC rule daemon selftest passed\n");

@@ -78,9 +78,24 @@ export function localDexFallback(level, classification) {
   return byLevel[classification] || byLevel.unknown;
 }
 
+const MAX_DISPATCHED_KEYS = 512;
+const MAX_LOG_ENTRIES = 200;
+
+function sanitizeNetworkError(err) {
+  if (err?.name === "AbortError") {
+    return "timeout";
+  }
+  const code = err?.cause?.code || err?.code;
+  if (typeof code === "string" && /^[A-Z0-9_]{2,32}$/.test(code)) {
+    return code;
+  }
+  return "network_error";
+}
+
 async function postJsonBounded(url, headers, bodyObj, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
   try {
     const resp = await fetch(url, {
       method: "POST",
@@ -88,12 +103,35 @@ async function postJsonBounded(url, headers, bodyObj, timeoutMs) {
       body: JSON.stringify(bodyObj),
       signal: controller.signal,
     });
-    return { ok: resp.ok, status: resp.status, error: resp.ok ? null : `http_${resp.status}` };
+    const ok = resp.ok;
+    const status = resp.status;
+    await resp.body?.cancel?.().catch(() => {});
+    return { ok, status, error: ok ? null : `http_${status}` };
   } catch (err) {
-    return { ok: false, status: 0, error: err?.name === "AbortError" ? "timeout" : err?.message || "network_error" };
+    return { ok: false, status: 0, error: sanitizeNetworkError(err) };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export function createEscalationFromEnv(store, env = process.env) {
+  const discordWebhookUrl = env.CLAWX_DISCORD_WEBHOOK_URL || null;
+  const haBaseUrl = env.CLAWX_HA_URL || null;
+  const haToken = env.CLAWX_HA_TOKEN || null;
+  const haEntityId = env.CLAWX_HA_LIGHT_ENTITY || "light.penny_lamp";
+  const liveDelivery =
+    env.CLAWX_ESCALATION_LIVE === "1" ||
+    env.CLAWX_ESCALATION_LIVE === "true" ||
+    Boolean(discordWebhookUrl || (haBaseUrl && haToken));
+  return new EscalationCoordinator({
+    store,
+    liveDelivery,
+    discordWebhookUrl,
+    haBaseUrl,
+    haToken,
+    haEntityId,
+    enableGeneration: env.CLAWX_DEX_ENABLED === "1" || env.CLAWX_DEX_ENABLED === "true",
+  });
 }
 
 export class EscalationCoordinator {
@@ -129,6 +167,21 @@ export class EscalationCoordinator {
     this.personalityLog = [];
   }
 
+  _rememberKey(key) {
+    this.dispatchedKeys.add(key);
+    while (this.dispatchedKeys.size > MAX_DISPATCHED_KEYS) {
+      const oldest = this.dispatchedKeys.values().next().value;
+      this.dispatchedKeys.delete(oldest);
+    }
+  }
+
+  _pushBounded(arr, entry) {
+    arr.push(entry);
+    if (arr.length > MAX_LOG_ENTRIES) {
+      arr.splice(0, arr.length - MAX_LOG_ENTRIES);
+    }
+  }
+
   _isEscalationCommand(msg) {
     if (!msg || msg.kind !== "actuator_command") return false;
     const action = String(msg.action || "");
@@ -156,20 +209,38 @@ export class EscalationCoordinator {
       return { dispatched: false, reason: "non_escalation_message" };
     }
 
-    const dedupeKey = `${msg.event_id}:${msg.revision}:${msg.idempotency_key || msg.command_id}`;
-    if (this.dispatchedKeys.has(dedupeKey)) {
-      return { dispatched: false, reason: "already_dispatched" };
-    }
-
     const state = this.store.getRoomState(nowMonoMs);
     const active = state.active_incident;
     if (!active || active.state === "normal" || active.event_id !== msg.event_id) {
       return { dispatched: false, reason: "incident_inactive_or_superseded" };
     }
-
-    this.dispatchedKeys.add(dedupeKey);
+    if (typeof active.revision === "number" && msg.revision < active.revision) {
+      return { dispatched: false, reason: "stale_revision" };
+    }
 
     const level = msg.params?.level || active.state;
+    const bootId = typeof this.store.getCurrentBootId === "function" ? this.store.getCurrentBootId() : "default";
+    /* Dedupe by (boot, event_id, revision, level) — independent of per-device idempotency_key —
+     * so multi-Buoy display_alert + escalate_upstream for one WARNING_2 fires strictly once. */
+    const dedupeKey = `${bootId}:${msg.event_id}:${msg.revision}:${level}`;
+    if (
+      this.dispatchedKeys.has(dedupeKey) ||
+      (typeof this.store.hasEscalationDispatched === "function" && this.store.hasEscalationDispatched(dedupeKey))
+    ) {
+      this._rememberKey(dedupeKey);
+      return { dispatched: false, reason: "already_dispatched" };
+    }
+
+    this._rememberKey(dedupeKey);
+    if (typeof this.store.recordEscalationDispatched === "function") {
+      this.store.recordEscalationDispatched({
+        dedupeKey,
+        eventId: msg.event_id,
+        revision: msg.revision,
+        level,
+      });
+    }
+
     const classification = msg.params?.classification || active.classification || "unknown";
     const indoorTempC = state.indoor_sensors?.[0]?.readings?.temp_c ?? null;
     const outdoorTempC =
@@ -226,7 +297,7 @@ export class EscalationCoordinator {
       recorded_at_ms: this.wallNowMs(),
       outcomes,
     };
-    this.deliveries.push(record);
+    this._pushBounded(this.deliveries, record);
     return { dispatched: true, record };
   }
 
@@ -247,36 +318,40 @@ export class EscalationCoordinator {
         accepted: true,
         text: fallback,
       };
-      this.personalityLog.push(entry);
+      this._pushBounded(this.personalityLog, entry);
       return entry;
     }
 
     const startedMs = this.wallNowMs();
     const expiresMs = startedMs + this.personalityDeadlineMs;
+    const abortController = new AbortController();
     let candidate = null;
     let timedOut = false;
 
     let timerId = null;
     try {
-      const genPromise = Promise.resolve(
-        this.generatePersonality({
-          eventId,
-          revision,
-          level,
-          classification,
-          deadlineMs: this.personalityDeadlineMs,
-        }),
-      );
+      /* Attach .catch(() => null) before racing so post-timeout rejections never crash Node.js. */
+      const genPromise = Promise.resolve()
+        .then(() =>
+          this.generatePersonality({
+            eventId,
+            revision,
+            level,
+            classification,
+            deadlineMs: this.personalityDeadlineMs,
+            signal: abortController.signal,
+          }),
+        )
+        .catch(() => null);
       const timeoutPromise = new Promise((resolve) => {
         timerId = setTimeout(() => {
           timedOut = true;
+          abortController.abort();
           resolve(null);
         }, this.personalityDeadlineMs);
         timerId.unref?.();
       });
       candidate = await Promise.race([genPromise, timeoutPromise]);
-    } catch {
-      candidate = null;
     } finally {
       if (timerId !== null) {
         clearTimeout(timerId);
@@ -284,20 +359,9 @@ export class EscalationCoordinator {
     }
 
     const finishedMs = this.wallNowMs();
-    if (timedOut || finishedMs > expiresMs) {
-      const entry = {
-        event_id: eventId,
-        revision,
-        source: "local_default",
-        accepted: false,
-        reason: "personality_deadline_expired",
-        text: fallback,
-      };
-      this.personalityLog.push(entry);
-      return entry;
-    }
 
-    /* Re-verify authoritative incident state before accepting generated text. */
+    /* Always re-verify authoritative incident state first — even on timeout — so cleared or
+     * superseded incidents return text: null instead of stale fallback copy. */
     const latest = this.store.getRoomState(nowMonoMs).active_incident;
     if (!latest || latest.state === "normal") {
       const entry = {
@@ -308,7 +372,7 @@ export class EscalationCoordinator {
         reason: "incident_cleared",
         text: null,
       };
-      this.personalityLog.push(entry);
+      this._pushBounded(this.personalityLog, entry);
       return entry;
     }
     if (latest.event_id !== eventId || latest.revision !== revision) {
@@ -320,7 +384,20 @@ export class EscalationCoordinator {
         reason: "stale_revision",
         text: null,
       };
-      this.personalityLog.push(entry);
+      this._pushBounded(this.personalityLog, entry);
+      return entry;
+    }
+
+    if (timedOut || finishedMs > expiresMs) {
+      const entry = {
+        event_id: eventId,
+        revision,
+        source: "local_default",
+        accepted: false,
+        reason: "personality_deadline_expired",
+        text: fallback,
+      };
+      this._pushBounded(this.personalityLog, entry);
       return entry;
     }
 
@@ -334,7 +411,7 @@ export class EscalationCoordinator {
         reason: "empty_generation_fallback",
         text: fallback,
       };
-      this.personalityLog.push(entry);
+      this._pushBounded(this.personalityLog, entry);
       return entry;
     }
 
@@ -346,7 +423,7 @@ export class EscalationCoordinator {
       elapsed_ms: finishedMs - startedMs,
       text: cleaned,
     };
-    this.personalityLog.push(entry);
+    this._pushBounded(this.personalityLog, entry);
     return entry;
   }
 

@@ -25,7 +25,12 @@ static const clawx_outbox_signer_t TEST_QNX = {
 };
 
 static void make_temp_dir(char *buf, size_t cap) {
-    snprintf(buf, cap, "/tmp/clawx-outbox-test-%ld-%d", (long)getpid(), rand() % 100000);
+    static int counter = 0;
+    const char *base = getenv("TMPDIR");
+    if (!base || base[0] == '\0') {
+        base = "/tmp";
+    }
+    snprintf(buf, cap, "%s/clawx-outbox-test-%ld-%d-%d", base, (long)getpid(), ++counter, rand() % 100000);
     assert(mkdir(buf, 0700) == 0);
 }
 
@@ -80,6 +85,30 @@ static void test_restart_during_warning_and_crc_corruption(void) {
     assert(eng2.acked);
     assert(ob2.count == 1 && ob2.entries[0].seq == 1 && ob2.entries[0].durable);
     assert(ob2.next_seq == 2);
+
+    /* Corrupt 1 byte in outbox.bin -> transactional load MUST fail AND leave eng2 untouched! */
+    {
+        char op[256];
+        int fd;
+        uint8_t byte = 0xff;
+        clawx_engine_t eng3;
+        clawx_outbox_t ob3;
+
+        clawx_engine_init(&eng3, NULL);
+        eng3.event_id = 99;
+        eng3.state = CLAWX_STATE_NORMAL;
+        clawx_outbox_init(&ob3, dir, "qnx-boot-003", 0);
+
+        snprintf(op, sizeof(op), "%s/outbox.bin", dir);
+        fd = open(op, O_RDWR);
+        assert(fd >= 0);
+        assert(lseek(fd, 50, SEEK_SET) == 50);
+        assert(write(fd, &byte, 1) == 1);
+        close(fd);
+        assert(clawx_outbox_load(&ob3, &eng3, &cp) == CLAWX_OUTBOX_ERR_CORRUPT);
+        assert(eng3.event_id == 99 && eng3.state == CLAWX_STATE_NORMAL);
+        assert(ob3.count == 0);
+    }
 
     /* Corrupt 1 byte in state.bin -> CRC check detects corruption cleanly. */
     {
@@ -147,6 +176,7 @@ typedef struct {
     uint16_t port;
     int      expected_reqs;
     int      received_reqs;
+    int      fail_400_req_index; /* 1-based index to respond HTTP 400, 0 = none */
     char     reqs[8][CLAWX_OUTBOX_MAX_MSG_BYTES + 1];
 } mock_adapter_t;
 
@@ -158,6 +188,7 @@ static void *mock_adapter_thread(void *arg) {
         ssize_t n;
         const char *body;
         const char *ok_resp = "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+        const char *bad_resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"error\":\"bad_shape\"}";
 
         if (cfd < 0) {
             break;
@@ -171,7 +202,11 @@ static void *mock_adapter_thread(void *arg) {
             }
         }
         srv->received_reqs += 1;
-        (void)send(cfd, ok_resp, strlen(ok_resp), 0);
+        if (srv->fail_400_req_index > 0 && srv->received_reqs == srv->fail_400_req_index) {
+            (void)send(cfd, bad_resp, strlen(bad_resp), 0);
+        } else {
+            (void)send(cfd, ok_resp, strlen(ok_resp), 0);
+        }
         close(cfd);
     }
     return NULL;
@@ -249,10 +284,107 @@ static void test_reconnect_snapshot_and_obsolete_urgent_suppression(void) {
     remove_temp_dir(dir);
 }
 
+static void test_escalation_cmd_and_4xx_dead_letter_and_indoor_staleness(void) {
+    mock_adapter_t srv;
+    pthread_t tid;
+    struct sockaddr_in addr;
+    socklen_t len = sizeof(addr);
+    int one = 1;
+    char dir[128];
+    char esc_buf[CLAWX_OUTBOX_MAX_MSG_BYTES + 1];
+    char snap_buf[CLAWX_OUTBOX_MAX_MSG_BYTES + 1];
+    clawx_outbox_t ob;
+    clawx_engine_t eng;
+    clawx_action_t act;
+    size_t delivered = 0;
+    int elen;
+    int slen;
+
+    make_temp_dir(dir, sizeof(dir));
+    clawx_engine_init(&eng, NULL);
+    eng.indoor.seen = true;
+    eng.indoor.fresh = true; /* Stale by monotonic age even though cached bool is true */
+    eng.indoor.temp_mc = 28500;
+    eng.indoor.observed_ms = 10000;
+    eng.indoor.freshness_ttl_ms = 30000;
+    eng.event_id = 4;
+    eng.revision = 3;
+    eng.state = CLAWX_STATE_WARNING_2;
+    eng.classification = CLAWX_CLASS_ROOM_INCIDENT;
+
+    clawx_outbox_init(&ob, dir, "qnx-boot-004", 0);
+
+    /* 1. Snapshot dynamically detects expired indoor TTL (now=50000 - obs=10000 > 30000). */
+    slen = clawx_outbox_format_snapshot(
+        snap_buf, sizeof(snap_buf), &ob, &TEST_QNX, &eng,
+        "room.office.dht11", "outdoor.halifax.robieandnorth",
+        50000, "2026-11-21T10:35:00Z"
+    );
+    assert(slen > 0);
+    assert(strstr(snap_buf, "\"freshness\":\"unavailable\"") != NULL);
+
+    /* 2. Signed protocol/v1 actuator_command (escalate_upstream) formats cleanly. */
+    memset(&act, 0, sizeof(act));
+    act.kind = CLAWX_ACT_ESCALATE_UPSTREAM;
+    act.event_id = 4;
+    act.revision = 3;
+    act.state = CLAWX_STATE_WARNING_2;
+    act.classification = CLAWX_CLASS_ROOM_INCIDENT;
+    act.room_fault = true;
+    act.urgent = true;
+    elen = clawx_outbox_format_escalation_cmd(
+        esc_buf, sizeof(esc_buf), &TEST_QNX, &act,
+        50000, "2026-11-21T10:35:00Z", "2026-11-21T10:40:00Z"
+    );
+    assert(elen > 0);
+    assert(strstr(esc_buf, "\"action\":\"escalate_upstream\"") != NULL);
+    assert(strstr(esc_buf, "\"kind\":\"actuator_command\"") != NULL);
+    assert(strstr(esc_buf, "\"mac\":\"") != NULL);
+
+    /* 3. Suppressed older revision (rev 2 < 3) skipped, permanent HTTP 400 dead-lettered without
+     *    wedging subsequent valid escalation command! */
+    assert(clawx_outbox_enqueue(&ob, 4, 2, true, "{\"stale_rev\":true}", 18, NULL) == CLAWX_OUTBOX_OK);
+    assert(clawx_outbox_enqueue(&ob, 4, 3, false, "{\"malformed\":1}", 15, NULL) == CLAWX_OUTBOX_OK);
+    assert(clawx_outbox_enqueue(&ob, 4, 3, true, esc_buf, (size_t)elen, NULL) == CLAWX_OUTBOX_OK);
+
+    memset(&srv, 0, sizeof(srv));
+    srv.expected_reqs = 3; /* snapshot (200), malformed (400 -> dead-letter), valid esc_buf (200) */
+    srv.fail_400_req_index = 2;
+    srv.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv.listen_fd >= 0);
+    (void)setsockopt(srv.listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(0);
+    assert(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    assert(bind(srv.listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(listen(srv.listen_fd, 4) == 0);
+    assert(getsockname(srv.listen_fd, (struct sockaddr *)&addr, &len) == 0);
+    srv.port = ntohs(addr.sin_port);
+    assert(pthread_create(&tid, NULL, mock_adapter_thread, &srv) == 0);
+
+    assert(clawx_outbox_flush_http(
+               &ob, &TEST_QNX, &eng, "127.0.0.1", srv.port,
+               "room.office.dht11", "outdoor.halifax.robieandnorth",
+               50100, "2026-11-21T10:35:00Z", 500, &delivered) == CLAWX_OUTBOX_OK);
+
+    (void)pthread_join(tid, NULL);
+    close(srv.listen_fd);
+
+    assert(delivered == 2); /* snapshot + escalation */
+    assert(ob.dropped_permanent_4xx == 1);
+    assert(ob.suppressed_obsolete_count == 1);
+    assert(ob.count == 0);
+    assert(strstr(srv.reqs[2], "\"action\":\"escalate_upstream\"") != NULL);
+
+    remove_temp_dir(dir);
+}
+
 int main(void) {
     test_restart_during_warning_and_crc_corruption();
     test_overload_and_storage_full_preserves_urgent_alerts();
     test_reconnect_snapshot_and_obsolete_urgent_suppression();
-    printf("qnx/outbox: all 3 durable outbox & reconciliation test suites passed\n");
+    test_escalation_cmd_and_4xx_dead_letter_and_indoor_staleness();
+    printf("qnx/outbox: all 4 durable outbox & reconciliation test suites passed\n");
     return 0;
 }

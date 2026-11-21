@@ -58,6 +58,7 @@ typedef struct {
 
     uint32_t               dropped_non_urgent;
     uint32_t               dropped_urgent;
+    uint32_t               dropped_permanent_4xx;
     uint32_t               storage_full_errors;
     uint32_t               suppressed_obsolete_count;
     bool                   need_reconnect_snapshot;
@@ -88,7 +89,8 @@ clawx_outbox_status_t clawx_outbox_load(
 );
 
 /* Non-blocking O(1) memory-only enqueue called from the rule path (never blocks on disk/network).
- * Under full ring, drops oldest non-urgent telemetry first, preserving active alerts. */
+ * Under a full ring, evicts oldest obsolete/non-urgent entry first (incrementing dropped_* counters),
+ * preserves active urgent alerts, and returns CLAWX_OUTBOX_OK once enqueued. */
 clawx_outbox_status_t clawx_outbox_enqueue(
     clawx_outbox_t *ob,
     uint32_t event_id,
@@ -99,18 +101,31 @@ clawx_outbox_status_t clawx_outbox_enqueue(
     uint64_t *assigned_seq_out
 );
 
-/* Background low-priority durability flush: writes checkpoint + outbox atomically (tmp -> fsync -> rename).
- * Advances durable_seq ONLY after fsync + rename succeed; enforces max_disk_bytes. */
+/* Background low-priority durability flush: writes outbox.bin BEFORE state.bin atomically
+ * (tmp -> fsync -> rename) so state.bin never advances past unpersisted outbox entries.
+ * Advances durable_seq ONLY after both fsync + rename succeed; enforces max_disk_bytes. */
 clawx_outbox_status_t clawx_outbox_sync_disk(
     clawx_outbox_t *ob,
     const clawx_engine_t *eng
 );
 
-/* Suppresses queued urgent entries for superseded or recovered incidents before reconnect delivery. */
+/* Suppresses queued urgent entries for recovered, superseded, or older-revision incidents. */
 size_t clawx_outbox_suppress_obsolete(
     clawx_outbox_t *ob,
     uint32_t current_event_id,
+    uint32_t current_revision,
     clawx_state_t current_state
+);
+
+/* Formats a canonical protocol/v1 actuator_command (action: "escalate_upstream") signed with HMAC-SHA256. */
+int clawx_outbox_format_escalation_cmd(
+    char *buf,
+    size_t buf_cap,
+    const clawx_outbox_signer_t *signer,
+    const clawx_action_t *action,
+    uint64_t now_mono_ms,
+    const char *utc_iso,
+    const char *expires_utc_iso
 );
 
 /* Formats a canonical protocol/v1 state_snapshot JSON frame signed with HMAC-SHA256. */

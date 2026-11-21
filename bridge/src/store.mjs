@@ -88,6 +88,14 @@ export class AdapterStore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS escalation_dispatches (
+        dedupe_key TEXT PRIMARY KEY,
+        event_id INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        level TEXT NOT NULL,
+        recorded_epoch_ms INTEGER NOT NULL
+      );
     `);
   }
 
@@ -120,6 +128,40 @@ export class AdapterStore {
     this.db
       .prepare("INSERT INTO reconcile_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
       .run(key, String(value));
+  }
+
+  getCurrentBootId() {
+    return this._getMeta("qnx_boot_id") || "default";
+  }
+
+  hasEscalationDispatched(dedupeKey) {
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM escalation_dispatches WHERE dedupe_key = ?")
+      .get(String(dedupeKey));
+    return Boolean(row);
+  }
+
+  recordEscalationDispatched({ dedupeKey, eventId, revision, level }) {
+    const res = this.db
+      .prepare(`
+        INSERT OR IGNORE INTO escalation_dispatches
+          (dedupe_key, event_id, revision, level, recorded_epoch_ms)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(String(dedupeKey), Number(eventId) || 0, Number(revision) || 0, String(level || ""), this.wallNowMs());
+    if (res.changes > 0) {
+      this.db
+        .prepare(`
+          DELETE FROM escalation_dispatches
+          WHERE dedupe_key IN (
+            SELECT dedupe_key FROM escalation_dispatches
+            ORDER BY recorded_epoch_ms DESC
+            LIMIT -1 OFFSET 1000
+          )
+        `)
+        .run();
+    }
+    return res.changes > 0;
   }
 
   _insertEvent({ dedupeKey, kind, entityId = null, eventId = null, revision = null, monoMs, utc, summary, payload }) {
@@ -297,8 +339,9 @@ export class AdapterStore {
         : Number.isFinite(parsedExpUtc) && receivedEpochMs > parsedExpUtc;
 
     return this._tx(() => {
+      const bootGen = this._getMeta("qnx_boot_gen") || "0";
       const inserted = this._insertEvent({
-        dedupeKey: `cmd:${msg.idempotency_key}`,
+        dedupeKey: `cmd:${bootGen}:${msg.idempotency_key}`,
         kind: msg.kind,
         entityId: msg.target_entity_id,
         eventId: msg.event_id,
@@ -320,6 +363,9 @@ export class AdapterStore {
       const isEscalationAction = typeof msg.action === "string" && msg.action.startsWith("escalate");
       if (msg.action === "display_alert" || isEscalationAction || msg.action === "clear_alert") {
         const existing = this.db.prepare("SELECT revision, acked FROM incidents WHERE event_id = ?").get(msg.event_id);
+        if (existing && msg.revision < existing.revision) {
+          return { status: "ignored", reason: "stale_revision" };
+        }
         const pendingAck = this.db.prepare("SELECT event_id FROM pending_acks WHERE event_id = ?").get(msg.event_id);
         if (!existing || msg.revision > existing.revision) {
           const nextState =
@@ -422,6 +468,7 @@ export class AdapterStore {
       if (prevBoot === msg.qnx_boot_id && msg.snapshot_seq <= prevSeq) {
         return { status: "ignored", reason: "duplicate_or_older_snapshot" };
       }
+      const bootChanged = Boolean(prevBoot && prevBoot !== msg.qnx_boot_id);
 
       this._setMeta("qnx_boot_id", msg.qnx_boot_id);
       this._setMeta("snapshot_seq", msg.snapshot_seq);
@@ -439,6 +486,17 @@ export class AdapterStore {
         })
       );
 
+      if (bootChanged) {
+        /* A new QNX boot resets event_id/revision numbering; advance boot generation and supersede
+         * prior-boot open incidents so an old event_id or idempotency_key cannot shadow a fresh boot. */
+        const nextGen = Number(this._getMeta("qnx_boot_gen") || "0") + 1;
+        this._setMeta("qnx_boot_gen", nextGen);
+        this.db
+          .prepare("UPDATE incidents SET state = 'normal', classification = 'none', ack_deadline_mono_ms = NULL, ack_deadline_epoch_ms = NULL, updated_mono_ms = ?, updated_utc = ? WHERE state != 'normal'")
+          .run(msg.captured_mono_ms, msg.captured_utc);
+        this.db.prepare("DELETE FROM pending_acks").run();
+      }
+
       const inc = msg.active_incident;
       if (!inc || inc.state === "normal" || !(typeof inc.event_id === "number" && inc.event_id > 0)) {
         /* Recovery snapshot clears any previously active incident projection. */
@@ -452,32 +510,61 @@ export class AdapterStore {
           deadlineMono !== null
             ? receivedEpochMs + Math.max(0, deadlineMono - msg.captured_mono_ms)
             : null;
-        this.db
-          .prepare(`
-            INSERT INTO incidents
-              (event_id, revision, state, classification, acked, ack_deadline_mono_ms, ack_deadline_epoch_ms, updated_mono_ms, updated_utc)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(event_id) DO UPDATE SET
-              revision = CASE WHEN excluded.revision >= incidents.revision THEN excluded.revision ELSE incidents.revision END,
-              state = CASE WHEN excluded.revision >= incidents.revision THEN excluded.state ELSE incidents.state END,
-              classification = CASE WHEN excluded.revision >= incidents.revision THEN excluded.classification ELSE incidents.classification END,
-              acked = CASE WHEN excluded.acked = 1 THEN 1 ELSE incidents.acked END,
-              ack_deadline_mono_ms = excluded.ack_deadline_mono_ms,
-              ack_deadline_epoch_ms = excluded.ack_deadline_epoch_ms,
-              updated_mono_ms = excluded.updated_mono_ms,
-              updated_utc = excluded.updated_utc
-          `)
-          .run(
-            inc.event_id,
-            inc.revision,
-            inc.state,
-            inc.classification,
-            inc.acked || pendingAck ? 1 : 0,
-            deadlineMono,
-            deadlineEpoch,
-            msg.captured_mono_ms,
-            msg.captured_utc
-          );
+        if (bootChanged) {
+          this.db
+            .prepare(`
+              INSERT INTO incidents
+                (event_id, revision, state, classification, acked, ack_deadline_mono_ms, ack_deadline_epoch_ms, updated_mono_ms, updated_utc)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(event_id) DO UPDATE SET
+                revision = excluded.revision,
+                state = excluded.state,
+                classification = excluded.classification,
+                acked = excluded.acked,
+                ack_deadline_mono_ms = excluded.ack_deadline_mono_ms,
+                ack_deadline_epoch_ms = excluded.ack_deadline_epoch_ms,
+                updated_mono_ms = excluded.updated_mono_ms,
+                updated_utc = excluded.updated_utc
+            `)
+            .run(
+              inc.event_id,
+              inc.revision,
+              inc.state,
+              inc.classification,
+              inc.acked ? 1 : 0,
+              deadlineMono,
+              deadlineEpoch,
+              msg.captured_mono_ms,
+              msg.captured_utc
+            );
+        } else {
+          this.db
+            .prepare(`
+              INSERT INTO incidents
+                (event_id, revision, state, classification, acked, ack_deadline_mono_ms, ack_deadline_epoch_ms, updated_mono_ms, updated_utc)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(event_id) DO UPDATE SET
+                revision = CASE WHEN excluded.revision >= incidents.revision THEN excluded.revision ELSE incidents.revision END,
+                state = CASE WHEN excluded.revision >= incidents.revision THEN excluded.state ELSE incidents.state END,
+                classification = CASE WHEN excluded.revision >= incidents.revision THEN excluded.classification ELSE incidents.classification END,
+                acked = CASE WHEN excluded.acked = 1 THEN 1 ELSE incidents.acked END,
+                ack_deadline_mono_ms = excluded.ack_deadline_mono_ms,
+                ack_deadline_epoch_ms = excluded.ack_deadline_epoch_ms,
+                updated_mono_ms = excluded.updated_mono_ms,
+                updated_utc = excluded.updated_utc
+            `)
+            .run(
+              inc.event_id,
+              inc.revision,
+              inc.state,
+              inc.classification,
+              inc.acked || pendingAck ? 1 : 0,
+              deadlineMono,
+              deadlineEpoch,
+              msg.captured_mono_ms,
+              msg.captured_utc
+            );
+        }
         if (pendingAck) {
           this.db.prepare("DELETE FROM pending_acks WHERE event_id = ?").run(inc.event_id);
         }

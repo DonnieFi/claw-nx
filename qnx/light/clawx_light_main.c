@@ -89,7 +89,9 @@ int main(int argc, char **argv) {
     int i;
 
     memset(&cfg, 0, sizeof(cfg));
+    memset(&res, 0, sizeof(res));
     memset(&act, 0, sizeof(act));
+    receipt[0] = '\0';
     cfg.peer_id = DEFAULT_PEER_ID;
     cfg.key_id = DEFAULT_KEY_ID;
     cfg.timeout_ms = 1500;
@@ -227,19 +229,23 @@ int main(int argc, char **argv) {
 
     clawx_light_state_init(&st);
     utc_now_iso(utc, sizeof(utc));
-    snprintf(cmd_id, sizeof(cmd_id), "cmd-light-ev%" PRIu32 "-rev%" PRIu32, act.event_id, act.revision);
+    {
+        uint64_t now_ms = mono_now_ms();
+        snprintf(cmd_id, sizeof(cmd_id), "cmd-light-ev%" PRIu32 "-rev%" PRIu32 "-%" PRIu64,
+                 act.event_id, act.revision, now_ms);
 
-    (void)clawx_light_apply_action(
-        &cfg,
-        &st,
-        &act,
-        cmd_id,
-        mono_now_ms(),
-        utc,
-        &res,
-        receipt,
-        sizeof(receipt)
-    );
+        (void)clawx_light_apply_action(
+            &cfg,
+            &st,
+            &act,
+            cmd_id,
+            now_ms,
+            utc,
+            &res,
+            receipt,
+            sizeof(receipt)
+        );
+    }
 
 #if defined(__QNX__)
     if (g_slog_buf != NULL) {

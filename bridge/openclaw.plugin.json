@@ -23,6 +23,21 @@
       "listenPort": {
         "type": "integer",
         "default": 8787
+      },
+      "escalation": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Optional upstream Discord/Home Assistant escalation and bounded Lobster Dex personality settings.",
+        "properties": {
+          "liveDelivery": { "type": "boolean", "default": false },
+          "discordWebhookUrl": { "type": "string" },
+          "haBaseUrl": { "type": "string" },
+          "haToken": { "type": "string" },
+          "haEntityId": { "type": "string", "default": "light.penny_lamp" },
+          "httpTimeoutMs": { "type": "integer", "default": 2000 },
+          "enableGeneration": { "type": "boolean", "default": false },
+          "personalityDeadlineMs": { "type": "integer", "default": 15000 }
+        }
       }
     }
   }

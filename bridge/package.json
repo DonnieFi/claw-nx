@@ -17,10 +17,11 @@
     ".": "./src/tools.mjs",
     "./store": "./src/store.mjs",
     "./server": "./src/server.mjs",
-    "./auth": "./src/auth.mjs"
+    "./auth": "./src/auth.mjs",
+    "./escalation": "./src/escalation.mjs"
   },
   "scripts": {
-    "test": "node --test test/adapter.test.mjs test/console.test.mjs test/packaging.test.mjs",
+    "test": "node --test test/adapter.test.mjs test/console.test.mjs test/packaging.test.mjs test/escalation.test.mjs",
     "smoke": "node --test test/packaging.test.mjs"
   }
 }

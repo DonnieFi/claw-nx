@@ -72,6 +72,78 @@ static int remaining_budget_ms(uint64_t deadline_ms) {
     return (diff > 60000ULL) ? 60000 : (int)diff;
 }
 
+static bool parse_content_length(const char *headers, size_t hdr_len, size_t *out_len) {
+    size_t i = 0;
+    const char *key = "content-length:";
+    const size_t key_len = 15;
+
+    while (i < hdr_len) {
+        size_t line_start = i;
+        size_t line_end = i;
+        while (line_end < hdr_len && headers[line_end] != '\r' && headers[line_end] != '\n') {
+            line_end++;
+        }
+        if (line_end - line_start > key_len) {
+            bool match = true;
+            size_t k;
+            for (k = 0; k < key_len; ++k) {
+                char c = headers[line_start + k];
+                if (c >= 'A' && c <= 'Z') {
+                    c = (char)(c - 'A' + 'a');
+                }
+                if (c != key[k]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                size_t p = line_start + key_len;
+                unsigned long long val = 0;
+                bool has_digit = false;
+                while (p < line_end && (headers[p] == ' ' || headers[p] == '\t')) {
+                    p++;
+                }
+                while (p < line_end && headers[p] >= '0' && headers[p] <= '9') {
+                    has_digit = true;
+                    if (val > 1048576ULL) {
+                        return false;
+                    }
+                    val = val * 10ULL + (unsigned long long)(headers[p] - '0');
+                    p++;
+                }
+                while (p < line_end && (headers[p] == ' ' || headers[p] == '\t')) {
+                    p++;
+                }
+                if (has_digit && p == line_end) {
+                    *out_len = (size_t)val;
+                    return true;
+                }
+                return false;
+            }
+        }
+        i = line_end;
+        while (i < hdr_len && (headers[i] == '\r' || headers[i] == '\n')) {
+            i++;
+        }
+    }
+    return false;
+}
+
+static bool hue_body_has_error(const char *resp) {
+    const char *body = strstr(resp, "\r\n\r\n");
+    const char *p = body ? (body + 4) : resp;
+    while ((p = strstr(p, "\"error\"")) != NULL) {
+        p += 7;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+        }
+        if (*p == ':') {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Executes one non-blocking bounded HTTP/1.1 request over IPv4 TCP with total deadline_ms. */
 static clawx_light_status_t http_request_bounded(
     const char *host_ip,
@@ -93,6 +165,10 @@ static clawx_light_status_t http_request_bounded(
     socklen_t so_len = sizeof(so_err);
     size_t sent = 0;
     size_t recvd = 0;
+    bool headers_done = false;
+    bool has_content_len = false;
+    size_t content_len = 0;
+    size_t body_offset = 0;
 
     if (http_status_out) {
         *http_status_out = 0;
@@ -126,22 +202,32 @@ static clawx_light_status_t http_request_bounded(
     }
 
     if (rc < 0) {
-        int wait_ms = remaining_budget_ms(deadline_ms);
-        if (wait_ms <= 0) {
-            close(fd);
-            return CLAWX_LIGHT_ERR_TIMEOUT;
-        }
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        rc = poll(&pfd, 1, wait_ms);
-        if (rc == 0) {
-            close(fd);
-            return CLAWX_LIGHT_ERR_TIMEOUT;
-        }
-        if (rc < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-            close(fd);
-            return CLAWX_LIGHT_ERR_CONNECT;
+        for (;;) {
+            int wait_ms = remaining_budget_ms(deadline_ms);
+            if (wait_ms <= 0) {
+                close(fd);
+                return CLAWX_LIGHT_ERR_TIMEOUT;
+            }
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            rc = poll(&pfd, 1, wait_ms);
+            if (rc == 0) {
+                close(fd);
+                return CLAWX_LIGHT_ERR_TIMEOUT;
+            }
+            if (rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                close(fd);
+                return CLAWX_LIGHT_ERR_CONNECT;
+            }
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+                close(fd);
+                return CLAWX_LIGHT_ERR_CONNECT;
+            }
+            break;
         }
     }
 
@@ -198,8 +284,7 @@ static clawx_light_status_t http_request_bounded(
         pfd.revents = 0;
         rc = poll(&pfd, 1, wait_ms);
         if (rc == 0) {
-            /* If we already received a complete HTTP status + headers, stop waiting on keep-alive. */
-            if (recvd > 0 && strstr(resp_buf, "\r\n\r\n") != NULL) {
+            if (headers_done && has_content_len && (recvd - body_offset) >= content_len) {
                 break;
             }
             close(fd);
@@ -221,14 +306,34 @@ static clawx_light_status_t http_request_bounded(
             return CLAWX_LIGHT_ERR_CONNECT;
         }
         if (n == 0) {
+            if (headers_done && has_content_len && (recvd - body_offset) < content_len) {
+                close(fd);
+                return CLAWX_LIGHT_ERR_HTTP;
+            }
             break;
         }
         recvd += (size_t)n;
         resp_buf[recvd] = '\0';
+
+        if (!headers_done) {
+            char *hdr_end = strstr(resp_buf, "\r\n\r\n");
+            if (hdr_end != NULL) {
+                size_t hdr_len = (size_t)(hdr_end - resp_buf);
+                headers_done = true;
+                body_offset = hdr_len + 4;
+                has_content_len = parse_content_length(resp_buf, hdr_len, &content_len);
+            }
+        }
+        if (headers_done && has_content_len && (recvd - body_offset) >= content_len) {
+            break;
+        }
+        if (headers_done && !has_content_len && strstr(resp_buf + body_offset, "0\r\n\r\n") != NULL) {
+            break;
+        }
     }
 
     close(fd);
-    if (recvd == 0) {
+    if (recvd == 0 || !headers_done) {
         return CLAWX_LIGHT_ERR_HTTP;
     }
 
@@ -266,7 +371,7 @@ static int format_signed_receipt(
     int n_out;
 
     if (!buf || buf_cap == 0 || !cfg || !is_safe_token(cfg->peer_id) || !is_safe_token(cfg->key_id) ||
-        !cfg->hmac_secret || !is_safe_token(receipt_id) || !is_safe_token(command_id) ||
+        !cfg->hmac_secret || cfg->hmac_secret[0] == '\0' || !is_safe_token(receipt_id) || !is_safe_token(command_id) ||
         !is_safe_token(stage) || !is_safe_token(utc_iso) || !is_safe_token(reason)) {
         return -1;
     }
@@ -351,9 +456,10 @@ clawx_light_status_t clawx_light_apply_action(
     size_t receipt_cap
 ) {
     char body[256];
-    char req[1024];
+    char req[2048];
     char resp[2048];
     char rcpt_id[64];
+    struct in_addr ip_check;
     const char *reason = "applied";
     uint32_t timeout_ms;
     uint32_t max_attempts;
@@ -372,15 +478,9 @@ clawx_light_status_t clawx_light_apply_action(
     }
 
     if (!cfg || !st || !action || !command_id || !utc_iso ||
-        !is_safe_token(cfg->host_ip) || cfg->port == 0 ||
-        !is_safe_path_token(cfg->target_id) || !is_safe_path_token(cfg->auth_token)) {
-        res.status = CLAWX_LIGHT_ERR_CONFIG;
-        snprintf(res.stage, sizeof(res.stage), "rejected");
-        snprintf(res.reason, sizeof(res.reason), "invalid_config");
-        if (res_out) {
-            *res_out = res;
-        }
-        return CLAWX_LIGHT_ERR_CONFIG;
+        !is_safe_token(cfg->host_ip) || inet_pton(AF_INET, cfg->host_ip, &ip_check) != 1 ||
+        cfg->port == 0 || !is_safe_path_token(cfg->target_id) || !is_safe_path_token(cfg->auth_token)) {
+        goto reject_config;
     }
 
     timeout_ms = cfg->timeout_ms;
@@ -407,7 +507,7 @@ clawx_light_status_t clawx_light_apply_action(
             reason = "light_room_incident";
         }
         if (body_len <= 0 || (size_t)body_len >= sizeof(body)) {
-            return CLAWX_LIGHT_ERR_CONFIG;
+            goto reject_config;
         }
         req_len = snprintf(
             req,
@@ -459,7 +559,7 @@ clawx_light_status_t clawx_light_apply_action(
             reason = "light_room_incident";
         }
         if (body_len <= 0 || (size_t)body_len >= sizeof(body)) {
-            return CLAWX_LIGHT_ERR_CONFIG;
+            goto reject_config;
         }
         req_len = snprintf(
             req,
@@ -480,7 +580,7 @@ clawx_light_status_t clawx_light_apply_action(
     }
 
     if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
-        return CLAWX_LIGHT_ERR_CONFIG;
+        goto reject_config;
     }
 
     for (attempt = 1; attempt <= max_attempts; ++attempt) {
@@ -496,14 +596,15 @@ clawx_light_status_t clawx_light_apply_action(
         );
         if (status == CLAWX_LIGHT_OK &&
             cfg->backend == CLAWX_LIGHT_BACKEND_HUE &&
-            strstr(resp, "\"error\":") != NULL) {
+            hue_body_has_error(resp)) {
             status = CLAWX_LIGHT_ERR_API;
         }
         if (status == CLAWX_LIGHT_OK) {
             break;
         }
-        /* Do not retry permanent 4xx client/auth errors or Hue API rejections. */
-        if (status == CLAWX_LIGHT_ERR_API || (http_code >= 400 && http_code < 500)) {
+        /* Do not retry permanent 4xx client/auth errors, config errors, or Hue API rejections. */
+        if (status == CLAWX_LIGHT_ERR_CONFIG || status == CLAWX_LIGHT_ERR_API ||
+            (http_code >= 400 && http_code < 500)) {
             break;
         }
         if (attempt < max_attempts) {
@@ -532,6 +633,8 @@ clawx_light_status_t clawx_light_apply_action(
             snprintf(res.reason, sizeof(res.reason), "bridge_unreachable");
         } else if (status == CLAWX_LIGHT_ERR_API) {
             snprintf(res.reason, sizeof(res.reason), "hue_api_error");
+        } else if (status == CLAWX_LIGHT_ERR_CONFIG) {
+            snprintf(res.reason, sizeof(res.reason), "invalid_config");
         } else if (http_code > 0) {
             snprintf(res.reason, sizeof(res.reason), "http_%d", http_code);
         } else {
@@ -541,10 +644,11 @@ clawx_light_status_t clawx_light_apply_action(
 
     wire_rev = (action->revision > 0) ? action->revision : 1U;
     st->receipt_seq += 1;
-    snprintf(rcpt_id, sizeof(rcpt_id), "rcpt-light-ev%" PRIu32 "-rev%" PRIu32 "-%" PRIu32,
-             action->event_id, wire_rev, st->receipt_seq);
+    snprintf(rcpt_id, sizeof(rcpt_id), "rcpt-light-ev%" PRIu32 "-rev%" PRIu32 "-%" PRIu32 "-%" PRIu64,
+             action->event_id, wire_rev, st->receipt_seq, now_mono_ms);
 
-    if (receipt_buf && receipt_cap > 0 && cfg->peer_id && cfg->key_id && cfg->hmac_secret) {
+    if (receipt_buf && receipt_cap > 0 && cfg->peer_id && cfg->key_id &&
+        cfg->hmac_secret && cfg->hmac_secret[0] != '\0') {
         (void)format_signed_receipt(
             receipt_buf,
             receipt_cap,
@@ -564,4 +668,16 @@ clawx_light_status_t clawx_light_apply_action(
         *res_out = res;
     }
     return status;
+
+reject_config:
+    if (st) {
+        st->total_rejected += 1;
+    }
+    res.status = CLAWX_LIGHT_ERR_CONFIG;
+    snprintf(res.stage, sizeof(res.stage), "rejected");
+    snprintf(res.reason, sizeof(res.reason), "invalid_config");
+    if (res_out) {
+        *res_out = res;
+    }
+    return CLAWX_LIGHT_ERR_CONFIG;
 }

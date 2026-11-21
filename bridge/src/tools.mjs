@@ -1,4 +1,5 @@
 import { loadKeyring } from "./auth.mjs";
+import { EscalationCoordinator, createEscalationFromEnv } from "./escalation.mjs";
 import { createAdapterServer } from "./server.mjs";
 import { AdapterStore } from "./store.mjs";
 
@@ -85,6 +86,12 @@ export function register(api, options = {}) {
   const cfg = { ...(api?.config ?? {}), ...options };
   const keyring = cfg.keyring ?? (cfg.keyringPath ? loadKeyring(cfg.keyringPath) : null);
   const store = cfg.store ?? new AdapterStore({ dbPath: cfg.dbPath ?? ":memory:", keyring });
+  const escalation =
+    cfg.escalation instanceof EscalationCoordinator
+      ? cfg.escalation
+      : cfg.escalation && typeof cfg.escalation === "object"
+        ? new EscalationCoordinator({ store, ...cfg.escalation })
+        : createEscalationFromEnv(store);
   const tools = createTools(store);
 
   if (api && typeof api.registerTool === "function") {
@@ -96,7 +103,7 @@ export function register(api, options = {}) {
   let server = null;
   if (cfg.startServer !== false && Number.isInteger(cfg.listenPort) && cfg.listenPort >= 0) {
     const host = cfg.listenHost || "127.0.0.1";
-    server = createAdapterServer({ store });
+    server = createAdapterServer({ store, escalation });
     server.listen(cfg.listenPort, host);
   }
 
@@ -108,5 +115,5 @@ export function register(api, options = {}) {
     store.close();
   };
 
-  return { store, tools, server, stop };
+  return { store, tools, escalation, server, stop };
 }

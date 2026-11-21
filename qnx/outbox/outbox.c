@@ -22,35 +22,53 @@
 
 #define CLAWX_STATE_MAGIC   0x434C5853U /* "CLXS" */
 #define CLAWX_OUTBOX_MAGIC  0x434C584FU /* "CLXO" */
-#define CLAWX_FORMAT_VER    1U
+#define CLAWX_FORMAT_VER    2U
 
-typedef struct {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t crc32;
-    uint32_t reserved;
-    clawx_lifecycle_checkpoint_t cp;
-} disk_checkpoint_t;
+#define CLAWX_STATE_HDR_BYTES       16U
+#define CLAWX_STATE_BODY_BYTES      ((size_t)CLAWX_BOOT_ID_MAX + 36U)
+#define CLAWX_STATE_FILE_BYTES      (CLAWX_STATE_HDR_BYTES + CLAWX_STATE_BODY_BYTES)
+#define CLAWX_OUTBOX_HDR_BYTES      48U
+#define CLAWX_OUTBOX_ITEM_HDR_BYTES 20U
 
-typedef struct {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t crc32;
-    uint32_t entry_count;
-    uint64_t next_seq;
-    uint64_t durable_seq;
-    uint64_t delivered_seq;
-    uint64_t snapshot_seq;
-} disk_outbox_hdr_t;
+static void put_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
 
-typedef struct {
-    uint64_t seq;
-    uint32_t event_id;
-    uint32_t revision;
-    uint8_t  urgent;
-    uint8_t  obsolete_suppressed;
-    uint16_t payload_len;
-} disk_outbox_item_hdr_t;
+static void put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void put_u64_le(uint8_t *p, uint64_t v) {
+    put_u32_le(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    put_u32_le(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFULL));
+}
+
+static uint16_t get_u16_le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t get_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t get_u64_le(const uint8_t *p) {
+    return (uint64_t)get_u32_le(p) | ((uint64_t)get_u32_le(p + 4) << 32);
+}
+
+static bool is_valid_state_u32(uint32_t v) {
+    return v <= (uint32_t)CLAWX_STATE_WARNING_2;
+}
+
+static bool is_valid_class_u32(uint32_t v) {
+    return v <= (uint32_t)CLAWX_CLASS_UNKNOWN;
+}
 
 static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     size_t i;
@@ -157,7 +175,11 @@ static bool read_all(int fd, void *buf, size_t len) {
 }
 
 static void sync_dir_best_effort(const char *dir_path) {
+#if defined(O_DIRECTORY)
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY);
+#else
     int dfd = open(dir_path, O_RDONLY);
+#endif
     if (dfd >= 0) {
         (void)fsync(dfd);
         close(dfd);
@@ -206,7 +228,7 @@ void clawx_outbox_init(
     if (storage_dir) {
         snprintf(ob->storage_dir, sizeof(ob->storage_dir), "%s", storage_dir);
     }
-    if (qnx_boot_id && qnx_boot_id[0] != '\0') {
+    if (qnx_boot_id && is_safe_json_token(qnx_boot_id)) {
         snprintf(ob->qnx_boot_id, sizeof(ob->qnx_boot_id), "%s", qnx_boot_id);
     } else {
         snprintf(ob->qnx_boot_id, sizeof(ob->qnx_boot_id), "qnx-boot-001");
@@ -223,107 +245,198 @@ clawx_outbox_status_t clawx_outbox_load(
 ) {
     char state_path[300];
     char outbox_path[300];
+    clawx_lifecycle_checkpoint_t loaded_cp;
+    clawx_outbox_entry_t *tmp_entries = NULL;
+    size_t tmp_count = 0;
+    uint64_t tmp_next_seq;
+    uint64_t tmp_durable_seq;
+    uint64_t tmp_enqueued_seq;
+    uint64_t tmp_delivered_seq;
+    uint64_t tmp_snapshot_seq;
+    bool have_state = false;
+    bool have_outbox = false;
     int fd;
 
     if (!ob || ob->storage_dir[0] == '\0') {
         return CLAWX_OUTBOX_ERR_ARG;
     }
 
+    memset(&loaded_cp, 0, sizeof(loaded_cp));
+    tmp_next_seq = ob->next_seq;
+    tmp_durable_seq = ob->durable_seq;
+    tmp_enqueued_seq = ob->enqueued_seq;
+    tmp_delivered_seq = ob->delivered_seq;
+    tmp_snapshot_seq = ob->snapshot_seq;
+
     snprintf(state_path, sizeof(state_path), "%s/state.bin", ob->storage_dir);
     snprintf(outbox_path, sizeof(outbox_path), "%s/outbox.bin", ob->storage_dir);
 
+    /* Phase 1: Read and validate state.bin into locals without mutating caller state. */
     fd = open(state_path, O_RDONLY);
     if (fd >= 0) {
-        disk_checkpoint_t disk_cp;
-        uint32_t expected_crc;
-        bool ok = read_all(fd, &disk_cp, sizeof(disk_cp));
+        uint8_t raw[CLAWX_STATE_FILE_BYTES];
+        uint32_t magic, ver, crc_stored, crc_calc;
+        uint32_t st_u32, cls_u32;
+        const uint8_t *body = raw + CLAWX_STATE_HDR_BYTES;
+        bool ok = read_all(fd, raw, sizeof(raw));
         close(fd);
-        if (!ok || disk_cp.magic != CLAWX_STATE_MAGIC || disk_cp.version != CLAWX_FORMAT_VER) {
+        if (!ok) {
             return CLAWX_OUTBOX_ERR_CORRUPT;
         }
-        expected_crc = crc32_update(0U, (const uint8_t *)&disk_cp.cp, sizeof(disk_cp.cp));
-        if (expected_crc != disk_cp.crc32) {
+        magic = get_u32_le(raw + 0);
+        ver = get_u32_le(raw + 4);
+        crc_stored = get_u32_le(raw + 8);
+        if (magic != CLAWX_STATE_MAGIC || ver != CLAWX_FORMAT_VER) {
             return CLAWX_OUTBOX_ERR_CORRUPT;
         }
-        if (disk_cp.cp.snapshot_seq > ob->snapshot_seq) {
-            ob->snapshot_seq = disk_cp.cp.snapshot_seq;
+        crc_calc = crc32_update(0U, body, CLAWX_STATE_BODY_BYTES);
+        if (crc_calc != crc_stored) {
+            return CLAWX_OUTBOX_ERR_CORRUPT;
         }
-        if (disk_cp.cp.outbox_watermark >= ob->next_seq) {
-            ob->next_seq = disk_cp.cp.outbox_watermark + 1;
+        st_u32 = get_u32_le(body + CLAWX_BOOT_ID_MAX + 8);
+        cls_u32 = get_u32_le(body + CLAWX_BOOT_ID_MAX + 12);
+        if (!is_valid_state_u32(st_u32) || !is_valid_class_u32(cls_u32)) {
+            return CLAWX_OUTBOX_ERR_CORRUPT;
         }
-        if (eng) {
-            eng->event_id = disk_cp.cp.event_id;
-            eng->revision = disk_cp.cp.revision;
-            eng->state = disk_cp.cp.state;
-            eng->classification = disk_cp.cp.classification;
-            eng->acked = disk_cp.cp.acked;
-            eng->escalated = disk_cp.cp.escalated;
-        }
-        if (cp_out) {
-            *cp_out = disk_cp.cp;
-        }
+        memcpy(loaded_cp.qnx_boot_id, body, CLAWX_BOOT_ID_MAX);
+        loaded_cp.qnx_boot_id[CLAWX_BOOT_ID_MAX - 1] = '\0';
+        loaded_cp.event_id = get_u32_le(body + CLAWX_BOOT_ID_MAX + 0);
+        loaded_cp.revision = get_u32_le(body + CLAWX_BOOT_ID_MAX + 4);
+        loaded_cp.state = (clawx_state_t)st_u32;
+        loaded_cp.classification = (clawx_classification_t)cls_u32;
+        loaded_cp.acked = (body[CLAWX_BOOT_ID_MAX + 16] != 0);
+        loaded_cp.escalated = (body[CLAWX_BOOT_ID_MAX + 17] != 0);
+        loaded_cp.outbox_watermark = get_u64_le(body + CLAWX_BOOT_ID_MAX + 20);
+        loaded_cp.snapshot_seq = get_u64_le(body + CLAWX_BOOT_ID_MAX + 28);
+        have_state = true;
     }
 
+    /* Phase 2: Read and validate outbox.bin into temporary storage before committing. */
     fd = open(outbox_path, O_RDONLY);
     if (fd >= 0) {
-        disk_outbox_hdr_t hdr;
+        uint8_t hdr_raw[CLAWX_OUTBOX_HDR_BYTES];
+        uint32_t magic, ver, crc_stored, entry_count;
+        uint64_t hdr_next_seq, hdr_durable_seq, hdr_delivered_seq, hdr_snapshot_seq;
         uint32_t running_crc = 0U;
+        uint64_t max_item_seq = 0;
         size_t i;
 
-        if (!read_all(fd, &hdr, sizeof(hdr)) ||
-            hdr.magic != CLAWX_OUTBOX_MAGIC ||
-            hdr.version != CLAWX_FORMAT_VER ||
-            hdr.entry_count > CLAWX_OUTBOX_MAX_ENTRIES) {
+        if (!read_all(fd, hdr_raw, sizeof(hdr_raw))) {
+            close(fd);
+            return CLAWX_OUTBOX_ERR_CORRUPT;
+        }
+        magic = get_u32_le(hdr_raw + 0);
+        ver = get_u32_le(hdr_raw + 4);
+        crc_stored = get_u32_le(hdr_raw + 8);
+        entry_count = get_u32_le(hdr_raw + 12);
+        hdr_next_seq = get_u64_le(hdr_raw + 16);
+        hdr_durable_seq = get_u64_le(hdr_raw + 24);
+        hdr_delivered_seq = get_u64_le(hdr_raw + 32);
+        hdr_snapshot_seq = get_u64_le(hdr_raw + 40);
+
+        if (magic != CLAWX_OUTBOX_MAGIC || ver != CLAWX_FORMAT_VER || entry_count > CLAWX_OUTBOX_MAX_ENTRIES) {
             close(fd);
             return CLAWX_OUTBOX_ERR_CORRUPT;
         }
 
-        ob->count = 0;
-        for (i = 0; i < hdr.entry_count; ++i) {
-            disk_outbox_item_hdr_t ih;
-            clawx_outbox_entry_t *e = &ob->entries[i];
-
-            if (!read_all(fd, &ih, sizeof(ih)) || ih.payload_len > CLAWX_OUTBOX_MAX_MSG_BYTES) {
+        if (entry_count > 0) {
+            tmp_entries = (clawx_outbox_entry_t *)calloc(entry_count, sizeof(*tmp_entries));
+            if (!tmp_entries) {
                 close(fd);
-                ob->count = 0;
+                return CLAWX_OUTBOX_ERR_IO;
+            }
+        }
+
+        for (i = 0; i < entry_count; ++i) {
+            uint8_t ih_raw[CLAWX_OUTBOX_ITEM_HDR_BYTES];
+            clawx_outbox_entry_t *e = &tmp_entries[i];
+            uint16_t plen;
+
+            if (!read_all(fd, ih_raw, sizeof(ih_raw))) {
+                close(fd);
+                free(tmp_entries);
                 return CLAWX_OUTBOX_ERR_CORRUPT;
             }
-            memset(e, 0, sizeof(*e));
-            if (ih.payload_len > 0 && !read_all(fd, e->payload, ih.payload_len)) {
+            plen = get_u16_le(ih_raw + 18);
+            if (plen > CLAWX_OUTBOX_MAX_MSG_BYTES) {
                 close(fd);
-                ob->count = 0;
+                free(tmp_entries);
                 return CLAWX_OUTBOX_ERR_CORRUPT;
             }
-            e->payload[ih.payload_len] = '\0';
-            running_crc = crc32_update(running_crc, (const uint8_t *)&ih, sizeof(ih));
-            running_crc = crc32_update(running_crc, (const uint8_t *)e->payload, ih.payload_len);
+            if (plen > 0 && !read_all(fd, e->payload, plen)) {
+                close(fd);
+                free(tmp_entries);
+                return CLAWX_OUTBOX_ERR_CORRUPT;
+            }
+            e->payload[plen] = '\0';
+            running_crc = crc32_update(running_crc, ih_raw, sizeof(ih_raw));
+            running_crc = crc32_update(running_crc, (const uint8_t *)e->payload, plen);
 
-            e->seq = ih.seq;
-            e->event_id = ih.event_id;
-            e->revision = ih.revision;
-            e->urgent = (ih.urgent != 0);
-            e->obsolete_suppressed = (ih.obsolete_suppressed != 0);
+            e->seq = get_u64_le(ih_raw + 0);
+            e->event_id = get_u32_le(ih_raw + 8);
+            e->revision = get_u32_le(ih_raw + 12);
+            e->urgent = (ih_raw[16] != 0);
+            e->obsolete_suppressed = (ih_raw[17] != 0);
             e->durable = true;
             e->delivered = false;
-            e->payload_len = ih.payload_len;
-            ob->count++;
+            e->payload_len = plen;
+            if (e->seq > max_item_seq) {
+                max_item_seq = e->seq;
+            }
         }
         close(fd);
-        if (running_crc != hdr.crc32) {
-            ob->count = 0;
+        if (running_crc != crc_stored) {
+            free(tmp_entries);
             return CLAWX_OUTBOX_ERR_CORRUPT;
         }
-        if (hdr.next_seq > ob->next_seq) {
-            ob->next_seq = hdr.next_seq;
+        tmp_count = entry_count;
+        if (hdr_next_seq > tmp_next_seq) {
+            tmp_next_seq = hdr_next_seq;
         }
-        ob->durable_seq = hdr.durable_seq;
-        ob->enqueued_seq = hdr.durable_seq;
-        ob->delivered_seq = hdr.delivered_seq;
-        if (hdr.snapshot_seq > ob->snapshot_seq) {
-            ob->snapshot_seq = hdr.snapshot_seq;
+        if (max_item_seq >= tmp_next_seq) {
+            tmp_next_seq = max_item_seq + 1;
         }
+        tmp_durable_seq = (hdr_durable_seq > max_item_seq) ? hdr_durable_seq : max_item_seq;
+        tmp_enqueued_seq = tmp_durable_seq;
+        tmp_delivered_seq = hdr_delivered_seq;
+        if (hdr_snapshot_seq > tmp_snapshot_seq) {
+            tmp_snapshot_seq = hdr_snapshot_seq;
+        }
+        have_outbox = true;
     }
 
+    /* Phase 3: Both files validated cleanly — commit transactionally to caller state. */
+    if (have_state) {
+        if (loaded_cp.snapshot_seq > tmp_snapshot_seq) {
+            tmp_snapshot_seq = loaded_cp.snapshot_seq;
+        }
+        if (loaded_cp.outbox_watermark >= tmp_next_seq) {
+            tmp_next_seq = loaded_cp.outbox_watermark + 1;
+        }
+        if (eng) {
+            eng->event_id = loaded_cp.event_id;
+            eng->revision = loaded_cp.revision;
+            eng->state = loaded_cp.state;
+            eng->classification = loaded_cp.classification;
+            eng->acked = loaded_cp.acked;
+            eng->escalated = loaded_cp.escalated;
+        }
+        if (cp_out) {
+            *cp_out = loaded_cp;
+        }
+    }
+    if (have_outbox) {
+        ob->count = tmp_count;
+        if (tmp_count > 0) {
+            memcpy(ob->entries, tmp_entries, tmp_count * sizeof(ob->entries[0]));
+        }
+        ob->durable_seq = tmp_durable_seq;
+        ob->enqueued_seq = tmp_enqueued_seq;
+        ob->delivered_seq = tmp_delivered_seq;
+    }
+    free(tmp_entries);
+    ob->next_seq = tmp_next_seq;
+    ob->snapshot_seq = tmp_snapshot_seq;
     ob->need_reconnect_snapshot = true;
     return CLAWX_OUTBOX_OK;
 }
@@ -349,7 +462,13 @@ static void drop_entry_at(clawx_outbox_t *ob, size_t idx) {
 
 static size_t pick_eviction_victim(const clawx_outbox_t *ob) {
     size_t i;
-    /* Overload policy: drop oldest non-urgent telemetry first, preserving active alerts. */
+    /* Overload policy: drop obsolete-suppressed entries first, then oldest non-urgent telemetry,
+     * preserving active urgent alerts whenever possible. */
+    for (i = 0; i < ob->count; ++i) {
+        if (ob->entries[i].obsolete_suppressed) {
+            return i;
+        }
+    }
     for (i = 0; i < ob->count; ++i) {
         if (!ob->entries[i].urgent) {
             return i;
@@ -368,7 +487,6 @@ clawx_outbox_status_t clawx_outbox_enqueue(
     uint64_t *assigned_seq_out
 ) {
     clawx_outbox_entry_t *slot;
-    clawx_outbox_status_t ret = CLAWX_OUTBOX_OK;
 
     if (!ob || !payload || payload_len == 0 || payload_len > CLAWX_OUTBOX_MAX_MSG_BYTES) {
         return CLAWX_OUTBOX_ERR_ARG;
@@ -376,7 +494,6 @@ clawx_outbox_status_t clawx_outbox_enqueue(
 
     if (ob->count >= CLAWX_OUTBOX_MAX_ENTRIES) {
         drop_entry_at(ob, pick_eviction_victim(ob));
-        ret = CLAWX_OUTBOX_ERR_FULL;
     }
 
     slot = &ob->entries[ob->count++];
@@ -396,14 +513,14 @@ clawx_outbox_status_t clawx_outbox_enqueue(
     if (assigned_seq_out) {
         *assigned_seq_out = slot->seq;
     }
-    return ret;
+    return CLAWX_OUTBOX_OK;
 }
 
 static size_t serialized_outbox_size(const clawx_outbox_t *ob) {
-    size_t total = sizeof(disk_outbox_hdr_t);
+    size_t total = CLAWX_OUTBOX_HDR_BYTES;
     size_t i;
     for (i = 0; i < ob->count; ++i) {
-        total += sizeof(disk_outbox_item_hdr_t) + ob->entries[i].payload_len;
+        total += CLAWX_OUTBOX_ITEM_HDR_BYTES + ob->entries[i].payload_len;
     }
     return total;
 }
@@ -416,27 +533,27 @@ clawx_outbox_status_t clawx_outbox_sync_disk(
     char state_tmp[308];
     char outbox_path[300];
     char outbox_tmp[308];
-    disk_checkpoint_t disk_cp;
-    disk_outbox_hdr_t hdr;
+    uint8_t state_raw[CLAWX_STATE_FILE_BYTES];
     uint8_t *buf;
     size_t total_outbox_bytes;
     size_t off;
     size_t i;
     uint32_t running_crc = 0U;
+    uint32_t state_crc;
     clawx_outbox_status_t st;
 
     if (!ob || !eng || ob->storage_dir[0] == '\0') {
         return CLAWX_OUTBOX_ERR_ARG;
     }
 
-    /* Enforce bounded storage budget by shedding oldest non-urgent entries first. */
+    /* Enforce bounded storage budget by shedding oldest obsolete/non-urgent entries first. */
     while (ob->count > 0 &&
-           (sizeof(disk_checkpoint_t) + serialized_outbox_size(ob)) > ob->max_disk_bytes) {
+           (CLAWX_STATE_FILE_BYTES + serialized_outbox_size(ob)) > ob->max_disk_bytes) {
         drop_entry_at(ob, pick_eviction_victim(ob));
         ob->storage_full_errors += 1;
     }
     total_outbox_bytes = serialized_outbox_size(ob);
-    if ((sizeof(disk_checkpoint_t) + total_outbox_bytes) > ob->max_disk_bytes) {
+    if ((CLAWX_STATE_FILE_BYTES + total_outbox_bytes) > ob->max_disk_bytes) {
         ob->storage_full_errors += 1;
         return CLAWX_OUTBOX_ERR_FULL;
     }
@@ -446,64 +563,39 @@ clawx_outbox_status_t clawx_outbox_sync_disk(
     snprintf(outbox_path, sizeof(outbox_path), "%s/outbox.bin", ob->storage_dir);
     snprintf(outbox_tmp, sizeof(outbox_tmp), "%s/outbox.bin.tmp", ob->storage_dir);
 
-    memset(&disk_cp, 0, sizeof(disk_cp));
-    disk_cp.magic = CLAWX_STATE_MAGIC;
-    disk_cp.version = CLAWX_FORMAT_VER;
-    snprintf(disk_cp.cp.qnx_boot_id, sizeof(disk_cp.cp.qnx_boot_id), "%s", ob->qnx_boot_id);
-    disk_cp.cp.event_id = eng->event_id;
-    disk_cp.cp.revision = eng->revision;
-    disk_cp.cp.state = eng->state;
-    disk_cp.cp.classification = eng->classification;
-    disk_cp.cp.acked = eng->acked;
-    disk_cp.cp.escalated = eng->escalated;
-    disk_cp.cp.outbox_watermark = ob->enqueued_seq;
-    disk_cp.cp.snapshot_seq = ob->snapshot_seq;
-    disk_cp.crc32 = crc32_update(0U, (const uint8_t *)&disk_cp.cp, sizeof(disk_cp.cp));
-
-    st = atomic_write_file(ob->storage_dir, state_path, state_tmp, (const uint8_t *)&disk_cp, sizeof(disk_cp));
-    if (st != CLAWX_OUTBOX_OK) {
-        if (st == CLAWX_OUTBOX_ERR_FULL) {
-            ob->storage_full_errors += 1;
-        }
-        return st;
-    }
-
+    /* Step 1 (WAL order): serialize and atomically persist outbox.bin BEFORE state.bin so
+     * state.bin never advances next_seq/watermark past entries not yet committed to outbox.bin. */
     buf = (uint8_t *)malloc(total_outbox_bytes);
     if (!buf) {
         return CLAWX_OUTBOX_ERR_IO;
     }
 
-    memset(&hdr, 0, sizeof(hdr));
-    hdr.magic = CLAWX_OUTBOX_MAGIC;
-    hdr.version = CLAWX_FORMAT_VER;
-    hdr.entry_count = (uint32_t)ob->count;
-    hdr.next_seq = ob->next_seq;
-    hdr.durable_seq = ob->enqueued_seq;
-    hdr.delivered_seq = ob->delivered_seq;
-    hdr.snapshot_seq = ob->snapshot_seq;
-
-    off = sizeof(hdr);
+    off = CLAWX_OUTBOX_HDR_BYTES;
     for (i = 0; i < ob->count; ++i) {
-        disk_outbox_item_hdr_t ih;
+        uint8_t *ih = buf + off;
         const clawx_outbox_entry_t *e = &ob->entries[i];
-        memset(&ih, 0, sizeof(ih));
-        ih.seq = e->seq;
-        ih.event_id = e->event_id;
-        ih.revision = e->revision;
-        ih.urgent = e->urgent ? 1U : 0U;
-        ih.obsolete_suppressed = e->obsolete_suppressed ? 1U : 0U;
-        ih.payload_len = e->payload_len;
+        put_u64_le(ih + 0, e->seq);
+        put_u32_le(ih + 8, e->event_id);
+        put_u32_le(ih + 12, e->revision);
+        ih[16] = e->urgent ? 1U : 0U;
+        ih[17] = e->obsolete_suppressed ? 1U : 0U;
+        put_u16_le(ih + 18, e->payload_len);
+        off += CLAWX_OUTBOX_ITEM_HDR_BYTES;
 
-        memcpy(buf + off, &ih, sizeof(ih));
-        off += sizeof(ih);
         memcpy(buf + off, e->payload, e->payload_len);
         off += e->payload_len;
 
-        running_crc = crc32_update(running_crc, (const uint8_t *)&ih, sizeof(ih));
+        running_crc = crc32_update(running_crc, ih, CLAWX_OUTBOX_ITEM_HDR_BYTES);
         running_crc = crc32_update(running_crc, (const uint8_t *)e->payload, e->payload_len);
     }
-    hdr.crc32 = running_crc;
-    memcpy(buf, &hdr, sizeof(hdr));
+    put_u32_le(buf + 0, CLAWX_OUTBOX_MAGIC);
+    put_u32_le(buf + 4, CLAWX_FORMAT_VER);
+    put_u32_le(buf + 8, running_crc);
+    put_u32_le(buf + 12, (uint32_t)ob->count);
+    put_u64_le(buf + 16, ob->next_seq);
+    put_u64_le(buf + 24, ob->enqueued_seq);
+    put_u64_le(buf + 32, ob->delivered_seq);
+    put_u64_le(buf + 40, ob->snapshot_seq);
 
     st = atomic_write_file(ob->storage_dir, outbox_path, outbox_tmp, buf, total_outbox_bytes);
     free(buf);
@@ -514,7 +606,40 @@ clawx_outbox_status_t clawx_outbox_sync_disk(
         return st;
     }
 
-    /* Durability acknowledged ONLY after both checkpoint & outbox journal fsync+rename succeed. */
+    /* Step 2: serialize packed little-endian state.bin (zero compiler padding) and rename. */
+    memset(state_raw, 0, sizeof(state_raw));
+    {
+        uint8_t *body = state_raw + CLAWX_STATE_HDR_BYTES;
+        size_t boot_len = strlen(ob->qnx_boot_id);
+        if (boot_len >= CLAWX_BOOT_ID_MAX) {
+            boot_len = CLAWX_BOOT_ID_MAX - 1;
+        }
+        memcpy(body, ob->qnx_boot_id, boot_len);
+        put_u32_le(body + CLAWX_BOOT_ID_MAX + 0, eng->event_id);
+        put_u32_le(body + CLAWX_BOOT_ID_MAX + 4, eng->revision);
+        put_u32_le(body + CLAWX_BOOT_ID_MAX + 8, (uint32_t)eng->state);
+        put_u32_le(body + CLAWX_BOOT_ID_MAX + 12, (uint32_t)eng->classification);
+        body[CLAWX_BOOT_ID_MAX + 16] = eng->acked ? 1U : 0U;
+        body[CLAWX_BOOT_ID_MAX + 17] = eng->escalated ? 1U : 0U;
+        put_u16_le(body + CLAWX_BOOT_ID_MAX + 18, 0U);
+        put_u64_le(body + CLAWX_BOOT_ID_MAX + 20, ob->enqueued_seq);
+        put_u64_le(body + CLAWX_BOOT_ID_MAX + 28, ob->snapshot_seq);
+        state_crc = crc32_update(0U, body, CLAWX_STATE_BODY_BYTES);
+    }
+    put_u32_le(state_raw + 0, CLAWX_STATE_MAGIC);
+    put_u32_le(state_raw + 4, CLAWX_FORMAT_VER);
+    put_u32_le(state_raw + 8, state_crc);
+    put_u32_le(state_raw + 12, 0U);
+
+    st = atomic_write_file(ob->storage_dir, state_path, state_tmp, state_raw, sizeof(state_raw));
+    if (st != CLAWX_OUTBOX_OK) {
+        if (st == CLAWX_OUTBOX_ERR_FULL) {
+            ob->storage_full_errors += 1;
+        }
+        return st;
+    }
+
+    /* Durability acknowledged ONLY after both outbox journal & checkpoint fsync+rename succeed. */
     ob->durable_seq = ob->enqueued_seq;
     for (i = 0; i < ob->count; ++i) {
         ob->entries[i].durable = true;
@@ -525,6 +650,7 @@ clawx_outbox_status_t clawx_outbox_sync_disk(
 size_t clawx_outbox_suppress_obsolete(
     clawx_outbox_t *ob,
     uint32_t current_event_id,
+    uint32_t current_revision,
     clawx_state_t current_state
 ) {
     size_t i;
@@ -541,13 +667,132 @@ size_t clawx_outbox_suppress_obsolete(
         if (!e->urgent || e->obsolete_suppressed) {
             continue;
         }
-        if (!alert_active || e->event_id < current_event_id) {
+        if (!alert_active ||
+            e->event_id < current_event_id ||
+            (e->event_id == current_event_id && current_revision > 0 && e->revision < current_revision)) {
             e->obsolete_suppressed = true;
             ob->suppressed_obsolete_count += 1;
             newly_suppressed += 1;
         }
     }
     return newly_suppressed;
+}
+
+int clawx_outbox_format_escalation_cmd(
+    char *buf,
+    size_t buf_cap,
+    const clawx_outbox_signer_t *signer,
+    const clawx_action_t *action,
+    uint64_t now_mono_ms,
+    const char *utc_iso,
+    const char *expires_utc_iso
+) {
+    char unsigned_msg[CLAWX_OUTBOX_MAX_MSG_BYTES + 1];
+    char mac_hex[CLAWX_SHA256_HEX_LEN + 1];
+    char cmd_id[64];
+    char idem_key[64];
+    uint32_t wire_rev;
+    uint64_t exp_mono;
+    int n_id;
+    int n_ik;
+    int n_uns;
+    int n_out;
+
+    if (!buf || buf_cap == 0 || !signer || !action ||
+        !is_safe_json_token(signer->peer_id) || !is_safe_json_token(signer->key_id) ||
+        !signer->secret || signer->secret[0] == '\0' ||
+        !is_safe_json_token(utc_iso) || !is_safe_json_token(expires_utc_iso)) {
+        return -1;
+    }
+
+    wire_rev = (action->revision > 0) ? action->revision : 1U;
+    exp_mono = now_mono_ms + 300000ULL;
+    n_id = snprintf(cmd_id, sizeof(cmd_id), "cmd-esc-ev%" PRIu32 "-rev%" PRIu32 "-%" PRIu64,
+                    action->event_id, wire_rev, now_mono_ms);
+    n_ik = snprintf(idem_key, sizeof(idem_key), "esc-ev%" PRIu32 "-rev%" PRIu32,
+                    action->event_id, wire_rev);
+    if (n_id <= 0 || (size_t)n_id >= sizeof(cmd_id) || n_ik <= 0 || (size_t)n_ik >= sizeof(idem_key)) {
+        return -1;
+    }
+
+    /* Strict ASCII key order matching protocol/v1 actuator_command canonical JSON. */
+    n_uns = snprintf(
+        unsigned_msg,
+        sizeof(unsigned_msg),
+        "{\"action\":\"escalate_upstream\","
+        "\"auth\":{\"key_id\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"command_id\":\"%s\",\"event_id\":%" PRIu32 ","
+        "\"expires_mono_ms\":%" PRIu64 ",\"expires_utc\":\"%s\","
+        "\"idempotency_key\":\"%s\",\"issued_mono_ms\":%" PRIu64 ","
+        "\"issued_utc\":\"%s\",\"kind\":\"actuator_command\",\"locality\":\"wan\","
+        "\"params\":{\"classification\":\"%s\",\"level\":\"%s\",\"room_fault\":%s,\"urgent\":%s},"
+        "\"peer_id\":\"%s\",\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\","
+        "\"target_device_id\":\"openclaw.bridge\",\"target_entity_id\":\"escalation.upstream\"}",
+        signer->key_id,
+        cmd_id,
+        action->event_id,
+        exp_mono,
+        expires_utc_iso,
+        idem_key,
+        now_mono_ms,
+        utc_iso,
+        class_str(action->classification),
+        state_str(action->state),
+        action->room_fault ? "true" : "false",
+        action->urgent ? "true" : "false",
+        signer->peer_id,
+        wire_rev,
+        now_mono_ms,
+        utc_iso
+    );
+    if (n_uns <= 0 || (size_t)n_uns >= sizeof(unsigned_msg)) {
+        return -1;
+    }
+
+    clawx_hmac_sha256_hex(
+        (const uint8_t *)signer->secret,
+        strlen(signer->secret),
+        (const uint8_t *)unsigned_msg,
+        (size_t)n_uns,
+        mac_hex
+    );
+
+    n_out = snprintf(
+        buf,
+        buf_cap,
+        "{\"action\":\"escalate_upstream\","
+        "\"auth\":{\"key_id\":\"%s\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+        "\"command_id\":\"%s\",\"event_id\":%" PRIu32 ","
+        "\"expires_mono_ms\":%" PRIu64 ",\"expires_utc\":\"%s\","
+        "\"idempotency_key\":\"%s\",\"issued_mono_ms\":%" PRIu64 ","
+        "\"issued_utc\":\"%s\",\"kind\":\"actuator_command\",\"locality\":\"wan\","
+        "\"params\":{\"classification\":\"%s\",\"level\":\"%s\",\"room_fault\":%s,\"urgent\":%s},"
+        "\"peer_id\":\"%s\",\"revision\":%" PRIu32 ",\"schema_version\":\"1.0.0\","
+        "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\","
+        "\"target_device_id\":\"openclaw.bridge\",\"target_entity_id\":\"escalation.upstream\"}",
+        signer->key_id,
+        mac_hex,
+        cmd_id,
+        action->event_id,
+        exp_mono,
+        expires_utc_iso,
+        idem_key,
+        now_mono_ms,
+        utc_iso,
+        class_str(action->classification),
+        state_str(action->state),
+        action->room_fault ? "true" : "false",
+        action->urgent ? "true" : "false",
+        signer->peer_id,
+        wire_rev,
+        now_mono_ms,
+        utc_iso
+    );
+    if (n_out <= 0 || (size_t)n_out >= buf_cap || (size_t)n_out > CLAWX_OUTBOX_MAX_MSG_BYTES) {
+        return -1;
+    }
+    return n_out;
 }
 
 int clawx_outbox_format_snapshot(
@@ -572,16 +817,22 @@ int clawx_outbox_format_snapshot(
     int n_out;
 
     if (!buf || !ob || !signer || !eng || !is_safe_json_token(signer->peer_id) ||
-        !is_safe_json_token(signer->key_id) || !signer->secret ||
+        !is_safe_json_token(signer->key_id) || !signer->secret || signer->secret[0] == '\0' ||
+        !is_safe_json_token(ob->qnx_boot_id) ||
         !is_safe_json_token(indoor_entity_id) || !is_safe_json_token(outdoor_entity_id) ||
         !is_safe_json_token(utc_iso)) {
         return -1;
     }
 
     if (eng->indoor.seen) {
-        const char *fresh_s = eng->indoor.fresh ? "fresh" : "unavailable";
+        bool indoor_fresh = eng->indoor.fresh &&
+                            now_mono_ms >= eng->indoor.observed_ms &&
+                            eng->indoor.freshness_ttl_ms > 0 &&
+                            (now_mono_ms - eng->indoor.observed_ms) <= eng->indoor.freshness_ttl_ms;
+        const char *fresh_s = indoor_fresh ? "fresh" : "unavailable";
+        int nd;
         format_temp_mc(temp_str, sizeof(temp_str), eng->indoor.temp_mc);
-        snprintf(
+        nd = snprintf(
             devices_json,
             sizeof(devices_json),
             "[{\"entity_id\":\"%s\",\"freshness\":\"%s\",\"last_observed_mono_ms\":%" PRIu64 ","
@@ -591,14 +842,18 @@ int clawx_outbox_format_snapshot(
             eng->indoor.observed_ms,
             temp_str
         );
+        if (nd <= 0 || (size_t)nd >= sizeof(devices_json)) {
+            return -1;
+        }
     } else {
         snprintf(devices_json, sizeof(devices_json), "[]");
     }
 
     {
         clawx_outdoor_status_t ost = clawx_outdoor_status(eng, now_mono_ms);
+        int no;
         if (ost == CLAWX_OUTDOOR_MISSING) {
-            snprintf(
+            no = snprintf(
                 outdoor_json,
                 sizeof(outdoor_json),
                 "{\"entity_id\":\"%s\",\"locality\":\"wan\",\"status\":\"missing\"}",
@@ -607,7 +862,7 @@ int clawx_outbox_format_snapshot(
         } else {
             const char *ost_s = (ost == CLAWX_OUTDOOR_FRESH) ? "fresh" : "stale";
             format_temp_mc(temp_str, sizeof(temp_str), eng->outdoor.temp_mc);
-            snprintf(
+            no = snprintf(
                 outdoor_json,
                 sizeof(outdoor_json),
                 "{\"entity_id\":\"%s\",\"last_observed_mono_ms\":%" PRIu64 ","
@@ -618,10 +873,18 @@ int clawx_outbox_format_snapshot(
                 temp_str
             );
         }
+        if (no <= 0 || (size_t)no >= sizeof(outdoor_json)) {
+            return -1;
+        }
     }
 
     next_snap = ob->snapshot_seq + 1;
-    snprintf(snap_id, sizeof(snap_id), "snap-%s-%" PRIu64, ob->qnx_boot_id, next_snap);
+    {
+        int ns = snprintf(snap_id, sizeof(snap_id), "snap-%s-%" PRIu64, ob->qnx_boot_id, next_snap);
+        if (ns <= 0 || (size_t)ns >= sizeof(snap_id)) {
+            return -1;
+        }
+    }
 
     /* Strict ASCII key order matching protocol/v1 state_snapshot canonical JSON. */
     n_uns = snprintf(
@@ -712,7 +975,8 @@ static int remaining_ms(uint64_t deadline) {
     return (int)((deadline - now > 60000ULL) ? 60000ULL : (deadline - now));
 }
 
-static bool http_post_json_bounded(
+/* Returns HTTP status code (>0) on response, or -1 on transport/timeout/framing failure. */
+static int http_post_json_bounded(
     const char *host_ip,
     uint16_t port,
     const char *path,
@@ -749,7 +1013,7 @@ static bool http_post_json_bounded(
         body_len
     );
     if (req_len <= 0 || (size_t)req_len + body_len >= sizeof(req)) {
-        return false;
+        return -1;
     }
     memcpy(req + req_len, json_body, body_len);
     req_len += (int)body_len;
@@ -758,32 +1022,43 @@ static bool http_post_json_bounded(
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     if (inet_pton(AF_INET, host_ip, &addr.sin_addr) != 1) {
-        return false;
+        return -1;
     }
 
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        return false;
+        return -1;
     }
     flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
         close(fd);
-        return false;
+        return -1;
     }
 
     rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
     if (rc < 0 && errno != EINPROGRESS) {
         close(fd);
-        return false;
+        return -1;
     }
     if (rc < 0) {
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        rc = poll(&pfd, 1, remaining_ms(deadline));
-        if (rc <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-            close(fd);
-            return false;
+        for (;;) {
+            int rem = remaining_ms(deadline);
+            if (rem <= 0) {
+                close(fd);
+                return -1;
+            }
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            rc = poll(&pfd, 1, rem);
+            if (rc < 0 && errno == EINTR) {
+                continue;
+            }
+            if (rc <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+                close(fd);
+                return -1;
+            }
+            break;
         }
     }
 
@@ -792,14 +1067,18 @@ static bool http_post_json_bounded(
         int rem = remaining_ms(deadline);
         if (rem <= 0) {
             close(fd);
-            return false;
+            return -1;
         }
         pfd.fd = fd;
         pfd.events = POLLOUT;
         pfd.revents = 0;
-        if (poll(&pfd, 1, rem) <= 0) {
+        rc = poll(&pfd, 1, rem);
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        if (rc <= 0) {
             close(fd);
-            return false;
+            return -1;
         }
 #if defined(MSG_NOSIGNAL)
         n = send(fd, req + sent, (size_t)req_len - sent, MSG_NOSIGNAL);
@@ -811,7 +1090,7 @@ static bool http_post_json_bounded(
                 continue;
             }
             close(fd);
-            return false;
+            return -1;
         }
         sent += (size_t)n;
     }
@@ -826,11 +1105,21 @@ static bool http_post_json_bounded(
         pfd.fd = fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
-        if (poll(&pfd, 1, rem) <= 0) {
+        rc = poll(&pfd, 1, rem);
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        if (rc <= 0) {
             break;
         }
         n = recv(fd, resp + recvd, sizeof(resp) - 1 - recvd, 0);
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
             break;
         }
         recvd += (size_t)n;
@@ -840,7 +1129,18 @@ static bool http_post_json_bounded(
         }
     }
     close(fd);
-    return (sscanf(resp, "HTTP/%*d.%*d %d", &code) == 1 && code >= 200 && code < 300);
+    if (sscanf(resp, "HTTP/%*d.%*d %d", &code) != 1 || code <= 0) {
+        return -1;
+    }
+    return code;
+}
+
+static bool is_permanent_client_reject(int http_code) {
+    /* Dead-letter permanently malformed payloads (400/404/405/413/422 etc.) so they cannot wedge
+     * the head of the outbox forever, while retrying auth (401/403) and transient (408/429/5xx). */
+    return (http_code >= 400 && http_code < 500 &&
+            http_code != 401 && http_code != 403 &&
+            http_code != 408 && http_code != 429);
 }
 
 clawx_outbox_status_t clawx_outbox_flush_http(
@@ -867,10 +1167,11 @@ clawx_outbox_status_t clawx_outbox_flush_http(
     }
 
     /* Always suppress obsolete urgent entries before pushing queued history on reconnect. */
-    (void)clawx_outbox_suppress_obsolete(ob, eng->event_id, eng->state);
+    (void)clawx_outbox_suppress_obsolete(ob, eng->event_id, eng->revision, eng->state);
 
     if (ob->need_reconnect_snapshot) {
         uint64_t prev_snap = ob->snapshot_seq;
+        int http_code;
         int snap_len = clawx_outbox_format_snapshot(
             snap_buf,
             sizeof(snap_buf),
@@ -885,7 +1186,8 @@ clawx_outbox_status_t clawx_outbox_flush_http(
         if (snap_len <= 0) {
             return CLAWX_OUTBOX_ERR_ARG;
         }
-        if (!http_post_json_bounded(adapter_ip, adapter_port, "/ingest", snap_buf, (size_t)snap_len, timeout_ms)) {
+        http_code = http_post_json_bounded(adapter_ip, adapter_port, "/ingest", snap_buf, (size_t)snap_len, timeout_ms);
+        if (http_code < 200 || http_code >= 300) {
             ob->snapshot_seq = prev_snap;
             return CLAWX_OUTBOX_ERR_HTTP;
         }
@@ -895,6 +1197,7 @@ clawx_outbox_status_t clawx_outbox_flush_http(
 
     while (ob->count > 0) {
         clawx_outbox_entry_t *e = &ob->entries[0];
+        int http_code;
         if (e->obsolete_suppressed) {
             /* Do not replay obsolete urgent commands; remove from head cleanly. */
             if (e->seq > ob->delivered_seq) {
@@ -906,22 +1209,35 @@ clawx_outbox_status_t clawx_outbox_flush_http(
             ob->count--;
             continue;
         }
-        if (!http_post_json_bounded(adapter_ip, adapter_port, "/ingest", e->payload, e->payload_len, timeout_ms)) {
-            ob->need_reconnect_snapshot = true;
-            if (delivered_count_out) {
-                *delivered_count_out = delivered;
+        http_code = http_post_json_bounded(adapter_ip, adapter_port, "/ingest", e->payload, e->payload_len, timeout_ms);
+        if (http_code >= 200 && http_code < 300) {
+            e->delivered = true;
+            if (e->seq > ob->delivered_seq) {
+                ob->delivered_seq = e->seq;
             }
-            return CLAWX_OUTBOX_ERR_HTTP;
+            delivered += 1;
+            if (ob->count > 1) {
+                memmove(&ob->entries[0], &ob->entries[1], (ob->count - 1) * sizeof(ob->entries[0]));
+            }
+            ob->count--;
+            continue;
         }
-        e->delivered = true;
-        if (e->seq > ob->delivered_seq) {
-            ob->delivered_seq = e->seq;
+        if (is_permanent_client_reject(http_code)) {
+            ob->dropped_permanent_4xx += 1;
+            if (e->seq > ob->delivered_seq) {
+                ob->delivered_seq = e->seq;
+            }
+            if (ob->count > 1) {
+                memmove(&ob->entries[0], &ob->entries[1], (ob->count - 1) * sizeof(ob->entries[0]));
+            }
+            ob->count--;
+            continue;
         }
-        delivered += 1;
-        if (ob->count > 1) {
-            memmove(&ob->entries[0], &ob->entries[1], (ob->count - 1) * sizeof(ob->entries[0]));
+        ob->need_reconnect_snapshot = true;
+        if (delivered_count_out) {
+            *delivered_count_out = delivered;
         }
-        ob->count--;
+        return CLAWX_OUTBOX_ERR_HTTP;
     }
 
     if (delivered_count_out) {

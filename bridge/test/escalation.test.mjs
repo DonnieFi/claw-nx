@@ -279,3 +279,164 @@ test("live HTTP escalation mode delivers to mock Discord + Home Assistant server
     store.close();
   }
 });
+
+test("multi-Buoy WARNING_2 dedupe, stale revision rejection, post-timeout rejection/clear safety, reboot snapshot reset, and secret-free error reporting", async () => {
+  const store = new AdapterStore({ keyring: KEYRING });
+  const mockCalls = [];
+  const coord = new EscalationCoordinator({
+    store,
+    liveDelivery: false,
+    deliverMock: (ev) => mockCalls.push(ev),
+  });
+
+  try {
+    /* 1. Multi-Buoy display_alert (warning_2) + escalate_upstream on SAME (event_id=1, rev=3)
+     *    must dispatch Discord + HA strictly ONCE (Finding #4). */
+    const buoy1W2 = loadFixture("cmd_buoy_warning1.json");
+    buoy1W2.command_id = "cmd-ev1-rev3-buoy1";
+    buoy1W2.event_id = 1;
+    buoy1W2.revision = 3;
+    buoy1W2.action = "display_alert";
+    buoy1W2.idempotency_key = "ev1-rev3-buoy1";
+    buoy1W2.issued_mono_ms = 50000;
+    buoy1W2.sent_mono_ms = 50000;
+    buoy1W2.expires_mono_ms = 70000;
+    buoy1W2.params = { level: "warning_2", classification: "room_incident" };
+    const signedB1 = signMessage(buoy1W2, KEYRING);
+
+    const buoy2W2 = structuredClone(buoy1W2);
+    buoy2W2.command_id = "cmd-ev1-rev3-buoy2";
+    buoy2W2.target_device_id = "buoy.hallway.2";
+    buoy2W2.target_entity_id = "buoy.hallway";
+    buoy2W2.idempotency_key = "ev1-rev3-buoy2";
+    const signedB2 = signMessage(buoy2W2, KEYRING);
+
+    const escW2 = makeEscalationCmd({ eventId: 1, revision: 3, level: "warning_2", classification: "room_incident", issued: 50010, expires: 70010 });
+
+    const r1 = await coord.handleIngest(signedB1, store.ingest(signedB1, 50020), 50020);
+    const r2 = await coord.handleIngest(signedB2, store.ingest(signedB2, 50025), 50025);
+    const r3 = await coord.handleIngest(escW2, store.ingest(escW2, 50030), 50030);
+    assert.equal(r1.dispatched, true);
+    assert.equal(r2.dispatched, false);
+    assert.equal(r2.reason, "already_dispatched");
+    assert.equal(r3.dispatched, false);
+    assert.equal(r3.reason, "already_dispatched");
+    assert.equal(mockCalls.length, 1);
+
+    /* 2. Restarting coordinator on same SQLite store keeps dedupe durable (Finding #16). */
+    const coord2 = new EscalationCoordinator({
+      store,
+      liveDelivery: false,
+      deliverMock: (ev) => mockCalls.push(ev),
+    });
+    const rRestart = await coord2.handleIngest(escW2, { status: "accepted" }, 50040);
+    assert.equal(rRestart.dispatched, false);
+    assert.equal(rRestart.reason, "already_dispatched");
+    assert.equal(mockCalls.length, 1);
+
+    /* 3. Out-of-order stale revision (rev=2 after rev=3 active) ignored by BOTH store & coordinator (Finding #5). */
+    const staleRev2 = makeEscalationCmd({ eventId: 1, revision: 2, level: "warning_1_escalated", issued: 50050, expires: 70050 });
+    const ingStale = store.ingest(staleRev2, 50060);
+    assert.equal(ingStale.status, "ignored");
+    assert.equal(ingStale.reason, "stale_revision");
+    const directStale = await coord.handleIngest(staleRev2, { status: "accepted" }, 50060);
+    assert.equal(directStale.dispatched, false);
+    assert.equal(directStale.reason, "stale_revision");
+
+    /* 4. Post-timeout rejection causes zero UnhandledPromiseRejection + cleared incident returns text: null (Findings #6, #24). */
+    let abortSeen = false;
+    const timeoutRejectCoord = new EscalationCoordinator({
+      store,
+      enableGeneration: true,
+      personalityDeadlineMs: 500,
+      generatePersonality: ({ signal }) =>
+        new Promise((_, reject) => {
+          signal?.addEventListener("abort", () => {
+            abortSeen = true;
+            setTimeout(() => reject(new Error("late_llm_failure")), 5);
+          });
+        }),
+    });
+    const rTimeout = await timeoutRejectCoord.resolvePersonality({
+      eventId: 1,
+      revision: 3,
+      level: "warning_2",
+      classification: "room_incident",
+      nowMonoMs: 50100,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(abortSeen, true);
+    assert.equal(rTimeout.accepted, false);
+    assert.equal(rTimeout.reason, "personality_deadline_expired");
+
+    /* Clear during timeout wait -> returns text: null instead of fallback copy (Finding #24). */
+    let fakeClock = 1000;
+    const clearDuringTimeout = new EscalationCoordinator({
+      store,
+      enableGeneration: true,
+      personalityDeadlineMs: 500,
+      wallNowMs: () => fakeClock,
+      generatePersonality: async () => {
+        fakeClock += 1500;
+        const clearCmd = loadFixture("cmd_buoy_warning1.json");
+        clearCmd.command_id = "cmd-ev1-rev4-clear";
+        clearCmd.event_id = 1;
+        clearCmd.revision = 4;
+        clearCmd.action = "clear_alert";
+        clearCmd.idempotency_key = "ev1-rev4-clear";
+        clearCmd.issued_mono_ms = 51000;
+        clearCmd.sent_mono_ms = 51000;
+        clearCmd.expires_mono_ms = 71000;
+        clearCmd.params = { level: "normal" };
+        store.ingest(signMessage(clearCmd, KEYRING), 51010);
+        return "Too late after clear";
+      },
+    });
+    const rClearedTimeout = await clearDuringTimeout.resolvePersonality({
+      eventId: 1,
+      revision: 3,
+      level: "warning_2",
+      classification: "room_incident",
+      nowMonoMs: 51020,
+    });
+    assert.equal(rClearedTimeout.accepted, false);
+    assert.equal(rClearedTimeout.reason, "incident_cleared");
+    assert.equal(rClearedTimeout.text, null);
+
+    /* 5. QNX reboot snapshot resets higher prior-boot event_id=9 so new boot event_id=1 wins (Finding #18). */
+    const oldBootSnap = loadFixture("snapshot_reconnect.json");
+    oldBootSnap.qnx_boot_id = "qnx-boot-old";
+    oldBootSnap.snapshot_seq = 1;
+    oldBootSnap.active_incident = { event_id: 9, revision: 4, state: "warning_2", classification: "room_incident", acked: false };
+    store.ingest(signMessage(oldBootSnap, KEYRING), 52000);
+    assert.equal(store.getRoomState(52000).active_incident.event_id, 9);
+
+    const newBootSnap = loadFixture("snapshot_reconnect.json");
+    newBootSnap.qnx_boot_id = "qnx-boot-new";
+    newBootSnap.snapshot_seq = 1;
+    newBootSnap.active_incident = { event_id: 1, revision: 1, state: "warning_1", classification: "weather", acked: false };
+    store.ingest(signMessage(newBootSnap, KEYRING), 53000);
+    const afterReboot = store.getRoomState(53000);
+    assert.equal(afterReboot.active_incident.event_id, 1);
+    assert.equal(afterReboot.active_incident.revision, 1);
+    assert.equal(afterReboot.active_incident.state, "warning_1");
+    assert.equal(afterReboot.active_incident.classification, "weather");
+
+    /* 6. Sanitized fetch error never leaks Discord webhook token (Finding #17). */
+    const secretToken = "SUPER_SECRET_DISCORD_WEBHOOK_TOKEN_999";
+    const errCoord = new EscalationCoordinator({
+      store,
+      liveDelivery: true,
+      discordWebhookUrl: `http://127.0.0.1:1/api/webhooks/12345/${secretToken}`,
+      httpTimeoutMs: 250,
+    });
+    const newBootEsc = makeEscalationCmd({ eventId: 1, revision: 2, level: "warning_1_escalated", issued: 54000, expires: 74000 });
+    const ingNew = store.ingest(newBootEsc, 54010);
+    const resErr = await errCoord.handleIngest(newBootEsc, ingNew, 54010);
+    assert.equal(resErr.dispatched, true);
+    assert.equal(resErr.record.outcomes.discord.ok, false);
+    assert.ok(!String(resErr.record.outcomes.discord.error).includes(secretToken));
+  } finally {
+    store.close();
+  }
+});
