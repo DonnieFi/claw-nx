@@ -23,7 +23,11 @@ Drop-in ESP-IDF 5.4.2 C module that adds authenticated QNX 8.0 local-LAN alerts,
    idf.py -B build-claw-box -p /dev/ttyUSB0 flash monitor
    ```
 
-## Verification Status
+## Verification Status (`claw-nx-pxl.5` — CLOSED)
 
 - QNX coordinator side (`qnx/buoy/`) is host-tested (including 2-Buoy offline alert + cross-Buoy ACK sync UDP loopback and byte-for-byte `protocol/v1` fixture parity) and cross-compiled for QNX 8.0 `x86_64` and `aarch64le`.
-- Bead `claw-nx-pxl.5` stays `in_progress` until this bridge is compiled/flashed onto the physical Claw Buoy via ESP-IDF 5.4.2 and verified with OpenClaw disconnected.
+- Integrated into `/mnt/adata/opt/trap` alongside `esp-openclaw-node`, compiled with ESP-IDF v5.4.2 (`esp_openclaw_node_esp32.bin`, ELF SHA256 `aee9d4e8e...`), and flashed to the physical Office Buoy (`ESP32-D0WD-V3` rev `v3.1`, MAC `d8:13:2a:2e:84:28`, IP `192.168.1.190`, OpenClaw node `5cce14997cf0ea779ddafb2f4a8887d26d02f248f9a665bbd5224b754650bbb9`) on `/dev/ttyUSB0`.
+- Proven live against the QNX 8.0 guest (`192.168.122.158`, `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT`):
+  1. **Physical screen & touch ACK (`event_id=106`):** QNX dispatched signed `display_alert` (`cmd-ev106-rev1-buoy.office.1-display_alert`), Buoy rendered the alert on its ILI9341 screen and returned signed `command_receipt` (`rcpt-ev106-rev1-1`, `stage: "applied"`), physical XPT2046 touchscreen tap returned signed `ack_event` (`ack-ev106-1`, `boot_id: "buoy-4da4e2be"`, `seq: 1`, `rtt_ms=4038`), and QNX transitioned to `acked=true` and fanned out `sync_ack` (`cmd-ev106-rev2-buoy.office.1-sync_ack` -> `rcpt-ev106-rev2-2`, `stage: "applied"`).
+  2. **Disconnected OpenClaw proof (`event_id=111`):** With OpenClaw disconnected on the Buoy (`gateway disconnect` -> `W (4875) app_main: OpenClaw disconnected: reason=0 local_err=ESP_OK`), QNX dispatched `cmd-ev111-rev1-buoy.office.1-display_alert` -> Buoy returned `rcpt-ev111-rev1-1` (`stage: "applied"`, `rtt_ms=1`) -> local ACK returned signed `ack-ev111-1` (`boot_id: "buoy-bc8f35fc"`, `seq: 1`, `rtt_ms=282`) -> QNX transitioned to `acked=true` and sent `cmd-ev111-rev2-buoy.office.1-sync_ack` -> Buoy returned `rcpt-ev111-rev2-2` (`stage: "applied"`).
+  3. **Second Buoy note:** Only one physical Office Buoy (`192.168.1.190`) is present in the hardware environment; there is no second physical Office Buoy.

@@ -27,7 +27,11 @@ source /root/qnx800/qnxsdp-env.sh
 make -C qnx/light x86_64 aarch64le
 ```
 
-## Verification status
+## Verification status (`claw-nx-pxl.15` — CLOSED)
 
 - Host C99 mock-HTTP tests (local HA Penny's lamp, Hue Bridge success & API error, bounded stall timeout, retry recovery, header-injection guard) and QNX SDP 8.0 `x86_64`/`aarch64le` cross-builds run during development.
-- Bead `claw-nx-pxl.15` stays `in_progress` until physical light actuation (Penny's lamp) is verified live from QNX with OpenClaw stopped and WAN unavailable.
+- Proven live from QNX 8.0 guest (`192.168.122.158`, `/data/home/qnxuser/clawx/light/build/clawx_light_adapter_x86_64`, `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT`) against LAN Home Assistant (`192.168.1.178:8123`, `--backend ha_local --target light.penny_s_lamp`, Hue bulb controlled by `ha_local`) with OpenClaw stopped and no WAN dependency:
+  - `alert_room`: `HTTP 200` in `151.86 ms` (`attempts=1`, `stage=applied`, `reason=light_room_incident`, signed receipt `rcpt-light-ev201-rev1-1-12175452`).
+  - `alert_weather`: `HTTP 200` in `138.57 ms` (`attempts=1`, `stage=applied`, `reason=light_weather_amber`, signed receipt `rcpt-light-ev201-rev2-1-12176009`).
+  - `clear`: `HTTP 200` in `129.83 ms` (`attempts=1`, `stage=applied`, `reason=light_cleared`, signed receipt `rcpt-light-ev201-rev3-1-12176545`).
+  - Bounded timeout/retry (`192.168.1.178:8124`, `--timeout-ms 300 --retries 2`): `attempts=3`, `http=0`, `stage=rejected`, `reason=bridge_unreachable` in `329.51 ms` (signed receipt `rcpt-light-ev202-rev1-1-12177087`), logged in QNX `slog2` buffer `clawx_light`.

@@ -118,7 +118,7 @@ export function createEscalationFromEnv(store, env = process.env) {
   const discordWebhookUrl = env.CLAWX_DISCORD_WEBHOOK_URL || null;
   const haBaseUrl = env.CLAWX_HA_URL || null;
   const haToken = env.CLAWX_HA_TOKEN || null;
-  const haEntityId = env.CLAWX_HA_LIGHT_ENTITY || "light.penny_lamp";
+  const haEntityId = env.CLAWX_HA_LIGHT_ENTITY || "light.penny_s_lamp";
   const liveDelivery =
     env.CLAWX_ESCALATION_LIVE === "1" ||
     env.CLAWX_ESCALATION_LIVE === "true" ||
