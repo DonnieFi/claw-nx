@@ -60,6 +60,13 @@
       "stale",
       "missing"
     ],
+    "incident_state": [
+      "normal",
+      "unavailable",
+      "warning_1",
+      "warning_1_escalated",
+      "warning_2"
+    ],
     "incident_classification": [
       "none",
       "room_incident",

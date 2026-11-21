@@ -9,7 +9,7 @@ import { createTools } from "./tools.mjs";
 
 const MAX_BODY_BYTES = 8192;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const CONSOLE_DIR = path.resolve(HERE, "../console");
+const CONSOLE_DIR = fs.realpathSync(path.resolve(HERE, "../console"));
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
@@ -23,6 +23,7 @@ function sendJson(res, statusCode, body) {
   res.writeHead(statusCode, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(payload),
+    "x-content-type-options": "nosniff",
   });
   res.end(payload);
 }
@@ -34,25 +35,48 @@ function serveConsoleAsset(res, relPath) {
   } catch {
     return sendJson(res, 400, { error: "bad_path" });
   }
-  if (decoded.includes("..") || decoded.startsWith("/") || decoded.includes("\\")) {
+  if (decoded.includes("\0") || decoded.includes("..") || decoded.startsWith("/") || decoded.includes("\\")) {
     return sendJson(res, 403, { error: "forbidden" });
   }
-  const full = path.resolve(CONSOLE_DIR, decoded);
-  if (full !== CONSOLE_DIR && !full.startsWith(CONSOLE_DIR + path.sep)) {
+  const candidate = path.resolve(CONSOLE_DIR, decoded);
+  if (candidate !== CONSOLE_DIR && !candidate.startsWith(CONSOLE_DIR + path.sep)) {
     return sendJson(res, 403, { error: "forbidden" });
   }
-  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+  if (!fs.existsSync(candidate)) {
     return sendJson(res, 404, { error: "not_found" });
   }
-  const ext = path.extname(full);
+  const real = fs.realpathSync(candidate);
+  if (real !== CONSOLE_DIR && !real.startsWith(CONSOLE_DIR + path.sep)) {
+    return sendJson(res, 403, { error: "forbidden" });
+  }
+  if (!fs.statSync(real).isFile()) {
+    return sendJson(res, 404, { error: "not_found" });
+  }
+  const ext = path.extname(real);
   const contentType = MIME_TYPES[ext] || "application/octet-stream";
-  const body = fs.readFileSync(full);
+  const body = fs.readFileSync(real);
   res.writeHead(200, {
     "content-type": contentType,
     "content-length": body.length,
     "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
   });
   res.end(body);
+}
+
+function parseNowMonoParam(url) {
+  if (!url.searchParams.has("now_mono_ms")) {
+    return { ok: true, value: null };
+  }
+  const raw = url.searchParams.get("now_mono_ms");
+  if (!/^\d+$/.test(raw)) {
+    return { ok: false, error: "invalid_now_mono_ms" };
+  }
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num < 0) {
+    return { ok: false, error: "invalid_now_mono_ms" };
+  }
+  return { ok: true, value: num };
 }
 
 function readJsonBody(req) {
@@ -84,12 +108,20 @@ export function createAdapterServer({ store }) {
   const tools = new Map(createTools(store).map((t) => [t.name, t]));
 
   return http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", "http://127.0.0.1");
-    const nowMonoMs = url.searchParams.has("now_mono_ms")
-      ? Number(url.searchParams.get("now_mono_ms"))
-      : Date.now();
-
     try {
+      let url;
+      try {
+        url = new URL(req.url || "/", "http://127.0.0.1");
+      } catch {
+        return sendJson(res, 400, { error: "invalid_url" });
+      }
+
+      const nowParam = parseNowMonoParam(url);
+      if (!nowParam.ok) {
+        return sendJson(res, 400, { error: nowParam.error });
+      }
+      const nowMonoMs = nowParam.value;
+
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/console" || url.pathname === "/console/")) {
         return serveConsoleAsset(res, "index.html");
       }
@@ -117,15 +149,15 @@ export function createAdapterServer({ store }) {
         const limit = url.searchParams.get("limit");
         return sendJson(res, 200, {
           events: store.getEventHistory({
-            eventId: eventId ? Number(eventId) : null,
+            eventId: eventId !== null && /^\d+$/.test(eventId) ? Number(eventId) : null,
             kind,
-            limit: limit ? Number(limit) : 50,
+            limit: limit !== null && /^\d+$/.test(limit) ? Number(limit) : 50,
           }),
         });
       }
       if (req.method === "GET" && url.pathname === "/api/explain") {
         const limit = url.searchParams.get("limit");
-        return sendJson(res, 200, store.explainRoom(nowMonoMs, limit ? Number(limit) : 25));
+        return sendJson(res, 200, store.explainRoom(nowMonoMs, limit !== null && /^\d+$/.test(limit) ? Number(limit) : 25));
       }
       if (req.method === "POST" && url.pathname.startsWith("/api/tools/")) {
         const name = url.pathname.slice("/api/tools/".length);
@@ -134,6 +166,9 @@ export function createAdapterServer({ store }) {
           return sendJson(res, 404, { error: `unknown_tool:${name}` });
         }
         const params = await readJsonBody(req);
+        if (!params || typeof params !== "object" || Array.isArray(params)) {
+          return sendJson(res, 400, { error: "invalid_params" });
+        }
         return sendJson(res, 200, tool.execute(params));
       }
       return sendJson(res, 404, { error: "not_found" });

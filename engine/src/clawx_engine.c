@@ -2,11 +2,24 @@
 
 #include <string.h>
 
+static uint64_t u64_add_sat(uint64_t a, uint64_t b) {
+    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+}
+
+static uint64_t u64_elapsed(uint64_t now_ms, uint64_t since_ms) {
+    return (now_ms >= since_ms) ? (now_ms - since_ms) : 0;
+}
+
 static void output_reset(clawx_output_t *out) {
-    memset(out, 0, sizeof(*out));
+    if (out) {
+        memset(out, 0, sizeof(*out));
+    }
 }
 
 static void emit(clawx_output_t *out, clawx_action_t act) {
+    if (!out) {
+        return;
+    }
     if (out->count < CLAWX_MAX_ACTIONS) {
         out->items[out->count++] = act;
     } else {
@@ -53,8 +66,9 @@ static bool sensor_is_fresh(const clawx_sensor_state_t *s, uint64_t now_ms) {
     if (!s->seen || !s->fresh || s->quality == CLAWX_QUALITY_UNAVAILABLE) {
         return false;
     }
+    /* Reject observations stamped further in the future than their own TTL. */
     if (now_ms < s->observed_ms) {
-        return true;
+        return (s->observed_ms - now_ms) <= s->freshness_ttl_ms;
     }
     return (now_ms - s->observed_ms) <= s->freshness_ttl_ms;
 }
@@ -76,6 +90,8 @@ static bool accept_sensor_obs(
     uint32_t active_revision,
     clawx_output_t *out
 ) {
+    uint64_t anchored_observed;
+
     if (obs->seq == 0 || obs->boot_id[0] == '\0' || obs->freshness_ttl_ms == 0) {
         emit_drop(out, CLAWX_DROP_INVALID_REBOOT_SEQ, active_event_id, active_revision);
         return false;
@@ -96,15 +112,18 @@ static bool accept_sensor_obs(
         }
     }
 
+    /* Anchor future-stamped observations to local monotonic now_ms so they cannot stay fresh forever. */
+    anchored_observed = (obs->observed_ms > now_ms) ? now_ms : obs->observed_ms;
+
     s->seen = true;
     copy_boot_id(s->boot_id, obs->boot_id);
     s->last_seq = obs->seq;
-    s->observed_ms = obs->observed_ms;
+    s->observed_ms = anchored_observed;
     s->freshness_ttl_ms = obs->freshness_ttl_ms;
     s->temp_mc = obs->temp_mc;
     s->quality = obs->quality;
     s->fresh = (obs->quality != CLAWX_QUALITY_UNAVAILABLE) &&
-               (now_ms <= obs->observed_ms || (now_ms - obs->observed_ms) <= obs->freshness_ttl_ms);
+               (u64_elapsed(now_ms, anchored_observed) <= obs->freshness_ttl_ms);
     return true;
 }
 
@@ -125,18 +144,35 @@ static void cancel_sustain_timers(clawx_engine_t *eng, clawx_output_t *out) {
 
 static void raise_warning_1(clawx_engine_t *eng, uint64_t now_ms, clawx_output_t *out) {
     clawx_action_t a;
+    uint32_t prev_event = eng->event_id;
 
     eng->warn1_pending = false;
-    eng->recovery_pending = false;
+    if (eng->recovery_pending) {
+        eng->recovery_pending = false;
+        emit_timer_cancel(out, CLAWX_TIMER_RECOVERY_SUSTAIN, prev_event);
+    }
+
     eng->event_id += 1;
     eng->revision = 1;
     eng->state = CLAWX_STATE_WARNING_1;
     eng->classification = clawx_classify_heat(eng, now_ms);
     eng->acked = false;
     eng->escalated = false;
+    eng->warn2_persist_overdue = false;
     eng->warn1_raised_ms = now_ms;
-    eng->ack_deadline_ms = now_ms + eng->cfg.ack_window_ms;
-    eng->personality_deadline_ms = now_ms + eng->cfg.personality_deadline_ms;
+    eng->ack_deadline_ms = u64_add_sat(now_ms, eng->cfg.ack_window_ms);
+    eng->personality_deadline_ms = u64_add_sat(now_ms, eng->cfg.personality_deadline_ms);
+
+    /* Re-key any in-flight WARN2_SUSTAIN timer onto the new event_id so it is not dropped as stale. */
+    if (eng->warn2_pending) {
+        emit_timer_cancel(out, CLAWX_TIMER_WARN2_SUSTAIN, prev_event);
+        emit_timer_arm(
+            out,
+            CLAWX_TIMER_WARN2_SUSTAIN,
+            eng->event_id,
+            u64_add_sat(eng->warn2_since_ms, eng->cfg.warn2_sustain_ms)
+        );
+    }
 
     memset(&a, 0, sizeof(a));
     a.kind = CLAWX_ACT_BUOY_ALERT;
@@ -150,7 +186,7 @@ static void raise_warning_1(clawx_engine_t *eng, uint64_t now_ms, clawx_output_t
 
     emit_timer_arm(out, CLAWX_TIMER_ACK_DEADLINE, eng->event_id, eng->ack_deadline_ms);
     if (eng->cfg.warn2_persist_ms > 0) {
-        emit_timer_arm(out, CLAWX_TIMER_WARN2_PERSIST, eng->event_id, now_ms + eng->cfg.warn2_persist_ms);
+        emit_timer_arm(out, CLAWX_TIMER_WARN2_PERSIST, eng->event_id, u64_add_sat(now_ms, eng->cfg.warn2_persist_ms));
     }
 }
 
@@ -162,9 +198,8 @@ static void raise_warning_2(clawx_engine_t *eng, uint64_t now_ms, clawx_output_t
         emit_timer_cancel(out, CLAWX_TIMER_ACK_DEADLINE, eng->event_id);
         emit_timer_cancel(out, CLAWX_TIMER_WARN2_PERSIST, eng->event_id);
     }
-    eng->warn1_pending = false;
-    eng->warn2_pending = false;
-    eng->recovery_pending = false;
+    cancel_sustain_timers(eng, out);
+    eng->warn2_persist_overdue = false;
 
     if (!was_active) {
         eng->event_id += 1;
@@ -178,7 +213,7 @@ static void raise_warning_2(clawx_engine_t *eng, uint64_t now_ms, clawx_output_t
     eng->classification = clawx_classify_heat(eng, now_ms);
     eng->escalated = true;
     eng->ack_deadline_ms = 0;
-    eng->personality_deadline_ms = now_ms + eng->cfg.personality_deadline_ms;
+    eng->personality_deadline_ms = u64_add_sat(now_ms, eng->cfg.personality_deadline_ms);
 
     memset(&a, 0, sizeof(a));
     a.kind = CLAWX_ACT_BUOY_ALERT;
@@ -204,6 +239,7 @@ static void complete_recovery(clawx_engine_t *eng, clawx_output_t *out) {
     emit_timer_cancel(out, CLAWX_TIMER_ACK_DEADLINE, old_event);
     emit_timer_cancel(out, CLAWX_TIMER_WARN2_PERSIST, old_event);
     cancel_sustain_timers(eng, out);
+    eng->warn2_persist_overdue = false;
 
     eng->revision += 1;
     eng->state = CLAWX_STATE_NORMAL;
@@ -244,11 +280,38 @@ static void handle_indoor_unavailable(clawx_engine_t *eng, clawx_output_t *out) 
     emit(out, a);
 }
 
-static void evaluate_indoor_temp(clawx_engine_t *eng, uint64_t now_ms, clawx_output_t *out) {
+static void evaluate_indoor_temp(clawx_engine_t *eng, uint64_t now_ms, bool was_unavail, clawx_output_t *out) {
     int32_t t = eng->indoor.temp_mc;
 
     if (eng->state == CLAWX_STATE_UNAVAILABLE) {
+        clawx_action_t clr;
         eng->state = CLAWX_STATE_NORMAL;
+        memset(&clr, 0, sizeof(clr));
+        clr.kind = CLAWX_ACT_BUOY_CLEAR;
+        clr.state = eng->state;
+        clr.event_id = eng->event_id;
+        clr.revision = eng->revision;
+        emit(out, clr);
+    } else if (was_unavail && is_alert_active(eng->state)) {
+        clawx_action_t ref;
+        memset(&ref, 0, sizeof(ref));
+        ref.kind = CLAWX_ACT_BUOY_ALERT;
+        ref.state = eng->state;
+        ref.classification = eng->classification;
+        ref.event_id = eng->event_id;
+        ref.revision = eng->revision;
+        ref.deadline_ms = eng->ack_deadline_ms;
+        ref.room_fault = (eng->classification != CLAWX_CLASS_WEATHER);
+        ref.urgent = (eng->state == CLAWX_STATE_WARNING_2);
+        emit(out, ref);
+    }
+
+    /* If persistence window elapsed during a brief dip, returning >= warn1 triggers Warning 2. */
+    if (eng->warn2_persist_overdue &&
+        (eng->state == CLAWX_STATE_WARNING_1 || eng->state == CLAWX_STATE_WARNING_1_ESCALATED) &&
+        t >= eng->cfg.warn1_temp_mc) {
+        raise_warning_2(eng, now_ms, out);
+        return;
     }
 
     /* High-temperature Warning 2 path runs even after Warning 1 acknowledgment. */
@@ -261,8 +324,13 @@ static void evaluate_indoor_temp(clawx_engine_t *eng, uint64_t now_ms, clawx_out
                     raise_warning_2(eng, now_ms, out);
                     return;
                 }
-                emit_timer_arm(out, CLAWX_TIMER_WARN2_SUSTAIN, eng->event_id, now_ms + eng->cfg.warn2_sustain_ms);
-            } else if ((now_ms - eng->warn2_since_ms) >= eng->cfg.warn2_sustain_ms) {
+                emit_timer_arm(
+                    out,
+                    CLAWX_TIMER_WARN2_SUSTAIN,
+                    eng->event_id,
+                    u64_add_sat(now_ms, eng->cfg.warn2_sustain_ms)
+                );
+            } else if (u64_elapsed(now_ms, eng->warn2_since_ms) >= eng->cfg.warn2_sustain_ms) {
                 raise_warning_2(eng, now_ms, out);
                 return;
             }
@@ -281,8 +349,13 @@ static void evaluate_indoor_temp(clawx_engine_t *eng, uint64_t now_ms, clawx_out
                     raise_warning_1(eng, now_ms, out);
                     return;
                 }
-                emit_timer_arm(out, CLAWX_TIMER_WARN1_SUSTAIN, eng->event_id, now_ms + eng->cfg.warn1_sustain_ms);
-            } else if ((now_ms - eng->warn1_since_ms) >= eng->cfg.warn1_sustain_ms) {
+                emit_timer_arm(
+                    out,
+                    CLAWX_TIMER_WARN1_SUSTAIN,
+                    eng->event_id,
+                    u64_add_sat(now_ms, eng->cfg.warn1_sustain_ms)
+                );
+            } else if (u64_elapsed(now_ms, eng->warn1_since_ms) >= eng->cfg.warn1_sustain_ms) {
                 raise_warning_1(eng, now_ms, out);
                 return;
             }
@@ -302,8 +375,13 @@ static void evaluate_indoor_temp(clawx_engine_t *eng, uint64_t now_ms, clawx_out
                 complete_recovery(eng, out);
                 return;
             }
-            emit_timer_arm(out, CLAWX_TIMER_RECOVERY_SUSTAIN, eng->event_id, now_ms + eng->cfg.recovery_sustain_ms);
-        } else if ((now_ms - eng->recovery_since_ms) >= eng->cfg.recovery_sustain_ms) {
+            emit_timer_arm(
+                out,
+                CLAWX_TIMER_RECOVERY_SUSTAIN,
+                eng->event_id,
+                u64_add_sat(now_ms, eng->cfg.recovery_sustain_ms)
+            );
+        } else if (u64_elapsed(now_ms, eng->recovery_since_ms) >= eng->cfg.recovery_sustain_ms) {
             complete_recovery(eng, out);
         }
     } else if (eng->recovery_pending) {
@@ -328,6 +406,9 @@ clawx_config_t clawx_default_config(void) {
 }
 
 void clawx_engine_init(clawx_engine_t *eng, const clawx_config_t *cfg) {
+    if (!eng) {
+        return;
+    }
     memset(eng, 0, sizeof(*eng));
     eng->cfg = cfg ? *cfg : clawx_default_config();
     eng->state = CLAWX_STATE_NORMAL;
@@ -335,24 +416,31 @@ void clawx_engine_init(clawx_engine_t *eng, const clawx_config_t *cfg) {
 }
 
 clawx_outdoor_status_t clawx_outdoor_status(const clawx_engine_t *eng, uint64_t now_ms) {
-    if (!eng->outdoor.seen) {
+    if (!eng || !eng->outdoor.seen) {
         return CLAWX_OUTDOOR_MISSING;
     }
     return sensor_is_fresh(&eng->outdoor, now_ms) ? CLAWX_OUTDOOR_FRESH : CLAWX_OUTDOOR_STALE;
 }
 
 clawx_classification_t clawx_classify_heat(const clawx_engine_t *eng, uint64_t now_ms) {
-    if (clawx_outdoor_status(eng, now_ms) != CLAWX_OUTDOOR_FRESH) {
+    int64_t diff_mc;
+    if (!eng || clawx_outdoor_status(eng, now_ms) != CLAWX_OUTDOOR_FRESH) {
         return CLAWX_CLASS_UNKNOWN;
     }
-    if ((eng->indoor.temp_mc - eng->outdoor.temp_mc) >= eng->cfg.outdoor_cool_margin_mc) {
+    diff_mc = (int64_t)eng->indoor.temp_mc - (int64_t)eng->outdoor.temp_mc;
+    if (diff_mc >= (int64_t)eng->cfg.outdoor_cool_margin_mc) {
         return CLAWX_CLASS_ROOM_INCIDENT;
     }
     return CLAWX_CLASS_WEATHER;
 }
 
 void clawx_on_indoor_obs(clawx_engine_t *eng, const clawx_obs_t *obs, uint64_t now_ms, clawx_output_t *out) {
+    bool was_unavail;
     output_reset(out);
+    if (!eng || !obs) {
+        return;
+    }
+    was_unavail = (eng->state == CLAWX_STATE_UNAVAILABLE) || (eng->indoor.seen && !eng->indoor.fresh);
     if (!accept_sensor_obs(&eng->indoor, obs, now_ms, eng->event_id, eng->revision, out)) {
         return;
     }
@@ -360,17 +448,30 @@ void clawx_on_indoor_obs(clawx_engine_t *eng, const clawx_obs_t *obs, uint64_t n
         handle_indoor_unavailable(eng, out);
         return;
     }
-    emit_timer_arm(out, CLAWX_TIMER_INDOOR_STALE, eng->event_id, obs->observed_ms + obs->freshness_ttl_ms + 1);
-    evaluate_indoor_temp(eng, now_ms, out);
+    emit_timer_arm(
+        out,
+        CLAWX_TIMER_INDOOR_STALE,
+        eng->event_id,
+        u64_add_sat(u64_add_sat(eng->indoor.observed_ms, eng->indoor.freshness_ttl_ms), 1)
+    );
+    evaluate_indoor_temp(eng, now_ms, was_unavail, out);
 }
 
 void clawx_on_outdoor_obs(clawx_engine_t *eng, const clawx_obs_t *obs, uint64_t now_ms, clawx_output_t *out) {
     output_reset(out);
+    if (!eng || !obs) {
+        return;
+    }
     if (!accept_sensor_obs(&eng->outdoor, obs, now_ms, eng->event_id, eng->revision, out)) {
         return;
     }
     if (eng->outdoor.fresh) {
-        emit_timer_arm(out, CLAWX_TIMER_OUTDOOR_STALE, eng->event_id, obs->observed_ms + obs->freshness_ttl_ms + 1);
+        emit_timer_arm(
+            out,
+            CLAWX_TIMER_OUTDOOR_STALE,
+            eng->event_id,
+            u64_add_sat(u64_add_sat(eng->outdoor.observed_ms, eng->outdoor.freshness_ttl_ms), 1)
+        );
     }
 }
 
@@ -378,6 +479,9 @@ void clawx_on_ack(clawx_engine_t *eng, uint32_t event_id, uint32_t revision, uin
     clawx_action_t a;
     (void)now_ms;
     output_reset(out);
+    if (!eng) {
+        return;
+    }
 
     if (!is_alert_active(eng->state) || event_id != eng->event_id || revision == 0 || revision > eng->revision) {
         emit_drop(out, CLAWX_DROP_STALE_ACK, event_id, revision);
@@ -407,6 +511,9 @@ void clawx_on_ack(clawx_engine_t *eng, uint32_t event_id, uint32_t revision, uin
 void clawx_on_timer(clawx_engine_t *eng, clawx_timer_kind_t kind, uint32_t event_id, uint64_t now_ms, clawx_output_t *out) {
     clawx_action_t a;
     output_reset(out);
+    if (!eng) {
+        return;
+    }
 
     switch (kind) {
     case CLAWX_TIMER_ACK_DEADLINE:
@@ -435,7 +542,7 @@ void clawx_on_timer(clawx_engine_t *eng, clawx_timer_kind_t kind, uint32_t event
     case CLAWX_TIMER_WARN1_SUSTAIN:
         if (event_id != eng->event_id || !eng->warn1_pending || eng->state != CLAWX_STATE_NORMAL ||
             !sensor_is_fresh(&eng->indoor, now_ms) ||
-            (now_ms - eng->warn1_since_ms) < eng->cfg.warn1_sustain_ms) {
+            u64_elapsed(now_ms, eng->warn1_since_ms) < eng->cfg.warn1_sustain_ms) {
             emit_drop(out, CLAWX_DROP_STALE_PULSE, event_id, eng->revision);
             return;
         }
@@ -445,7 +552,7 @@ void clawx_on_timer(clawx_engine_t *eng, clawx_timer_kind_t kind, uint32_t event
     case CLAWX_TIMER_WARN2_SUSTAIN:
         if (event_id != eng->event_id || !eng->warn2_pending || eng->state == CLAWX_STATE_WARNING_2 ||
             !sensor_is_fresh(&eng->indoor, now_ms) ||
-            (now_ms - eng->warn2_since_ms) < eng->cfg.warn2_sustain_ms) {
+            u64_elapsed(now_ms, eng->warn2_since_ms) < eng->cfg.warn2_sustain_ms) {
             emit_drop(out, CLAWX_DROP_STALE_PULSE, event_id, eng->revision);
             return;
         }
@@ -455,10 +562,12 @@ void clawx_on_timer(clawx_engine_t *eng, clawx_timer_kind_t kind, uint32_t event
     case CLAWX_TIMER_WARN2_PERSIST:
         if (event_id != eng->event_id ||
             (eng->state != CLAWX_STATE_WARNING_1 && eng->state != CLAWX_STATE_WARNING_1_ESCALATED) ||
-            !sensor_is_fresh(&eng->indoor, now_ms) ||
-            eng->indoor.temp_mc < eng->cfg.warn1_temp_mc ||
-            (now_ms - eng->warn1_raised_ms) < eng->cfg.warn2_persist_ms) {
+            u64_elapsed(now_ms, eng->warn1_raised_ms) < eng->cfg.warn2_persist_ms) {
             emit_drop(out, CLAWX_DROP_STALE_PULSE, event_id, eng->revision);
+            return;
+        }
+        if (!sensor_is_fresh(&eng->indoor, now_ms) || eng->indoor.temp_mc < eng->cfg.warn1_temp_mc) {
+            eng->warn2_persist_overdue = true;
             return;
         }
         raise_warning_2(eng, now_ms, out);
@@ -467,7 +576,7 @@ void clawx_on_timer(clawx_engine_t *eng, clawx_timer_kind_t kind, uint32_t event
     case CLAWX_TIMER_RECOVERY_SUSTAIN:
         if (event_id != eng->event_id || !eng->recovery_pending || !is_alert_active(eng->state) ||
             !sensor_is_fresh(&eng->indoor, now_ms) ||
-            (now_ms - eng->recovery_since_ms) < eng->cfg.recovery_sustain_ms) {
+            u64_elapsed(now_ms, eng->recovery_since_ms) < eng->cfg.recovery_sustain_ms) {
             emit_drop(out, CLAWX_DROP_STALE_PULSE, event_id, eng->revision);
             return;
         }
@@ -507,6 +616,9 @@ void clawx_on_personality(
 ) {
     clawx_action_t a;
     output_reset(out);
+    if (!eng) {
+        return;
+    }
 
     if (!is_alert_active(eng->state) ||
         event_id != eng->event_id ||

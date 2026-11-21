@@ -14,20 +14,21 @@ export function dexMoodForState(state, connected = true) {
     return "disconnected";
   }
   const inc = state?.active_incident;
+  /* Never mask an active alert behind NO SIGNAL if a sensor drops out mid-incident. */
+  if (inc && inc.state !== "normal") {
+    if (inc.acked && inc.state !== "warning_2") {
+      return "acked";
+    }
+    if (inc.classification === "weather") {
+      return "weather";
+    }
+    return "room_incident";
+  }
   const indoor = state?.indoor_sensors || [];
   if (indoor.length > 0 && indoor.every((s) => s.freshness !== "fresh")) {
     return "unavailable";
   }
-  if (!inc || inc.state === "normal") {
-    return "calm";
-  }
-  if (inc.acked && inc.state !== "warning_2") {
-    return "acked";
-  }
-  if (inc.classification === "weather") {
-    return "weather";
-  }
-  return "room_incident";
+  return "calm";
 }
 
 export function renderDexSvg(mood = "calm") {

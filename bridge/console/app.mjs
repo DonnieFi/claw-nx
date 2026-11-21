@@ -34,21 +34,34 @@ export function formatFreshness(freshness, isOutdoor = false) {
   return { text: "[UNKNOWN]", tone: "muted" };
 }
 
-export function formatCountdown(incident, refMonoMs) {
-  if (!incident || !incident.ack_deadline_mono_ms) {
+export function formatCountdown(incident, refMonoMs = null, connected = true) {
+  if (!connected) {
+    return "UNKNOWN (ADAPTER DISCONNECTED)";
+  }
+  if (!incident) {
     return "NONE";
   }
   if (incident.acked) {
     return "CANCELLED (ACKED)";
   }
-  const remainingMs = incident.ack_deadline_mono_ms - refMonoMs;
+  let remainingMs = null;
+  if (Number.isInteger(refMonoMs) && Number.isInteger(incident.ack_deadline_mono_ms)) {
+    remainingMs = incident.ack_deadline_mono_ms - refMonoMs;
+  } else if (typeof incident.ack_remaining_ms === "number" && Number.isFinite(incident.ack_remaining_ms)) {
+    remainingMs = incident.ack_remaining_ms;
+  } else {
+    return "NONE";
+  }
   if (remainingMs <= 0) {
     return "0.0s (EXPIRED)";
   }
-  return `${(remainingMs / 1000).toFixed(1)}s remaining (deadline ${incident.ack_deadline_mono_ms}ms)`;
+  const deadlineTag = Number.isInteger(incident.ack_deadline_mono_ms)
+    ? ` (deadline ${incident.ack_deadline_mono_ms}ms)`
+    : "";
+  return `${(remainingMs / 1000).toFixed(1)}s remaining${deadlineTag}`;
 }
 
-export function buildViewModel({ connected, state, inventory, history, refMonoMs, error = null }) {
+export function buildViewModel({ connected, state, inventory, history, refMonoMs = null, error = null }) {
   const inc = state?.active_incident || null;
   const mood = dexMoodForState(state, connected);
   const cls = formatClassification(inc ? inc.classification : state?.heat_classification);
@@ -59,6 +72,7 @@ export function buildViewModel({ connected, state, inventory, history, refMonoMs
     counts_as_cooling: false,
     readings: null,
   };
+  const resp = state?.response_status || { local_receipt: null, upstream_escalation: null };
 
   return {
     connected,
@@ -66,7 +80,9 @@ export function buildViewModel({ connected, state, inventory, history, refMonoMs
     mood,
     dexSvg: renderDexSvg(mood),
     statuses: {
-      adapter: connected ? { text: "ADAPTER: [CONNECTED]", tone: "ok" } : { text: "ADAPTER: [DISCONNECTED — RECONNECTING]", tone: "crit" },
+      adapter: connected
+        ? { text: "ADAPTER: [CONNECTED]", tone: "ok" }
+        : { text: "ADAPTER: [DISCONNECTED — RECONNECTING]", tone: "crit" },
       qnx: connected
         ? { text: "QNX LOCAL CONTROL: [AUTHORITATIVE]", tone: "ok" }
         : { text: "QNX LOCAL CONTROL: [UNKNOWN — ADAPTER UNREACHABLE]", tone: "warn" },
@@ -87,7 +103,9 @@ export function buildViewModel({ connected, state, inventory, history, refMonoMs
             : "warn",
       classification: cls,
       ackLabel: inc ? (inc.acked ? "[ACKED]" : "[UNACKNOWLEDGED]") : "[N/A]",
-      countdown: formatCountdown(inc, refMonoMs),
+      countdown: formatCountdown(inc, refMonoMs, connected),
+      localResponse: resp.local_receipt ? resp.local_receipt.summary : "NONE",
+      upstreamResponse: resp.upstream_escalation ? resp.upstream_escalation.summary : "NONE",
       raw: inc,
       reconcile: state?.reconcile || null,
     },
@@ -107,12 +125,13 @@ export function buildViewModel({ connected, state, inventory, history, refMonoMs
   };
 }
 
-function escapeHtml(value) {
+export function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function renderIntoDom(vm) {
@@ -140,6 +159,8 @@ function renderIntoDom(vm) {
   document.getElementById("incident-kpis").innerHTML = [
     `<div class="kv"><span class="kv-label">Authoritative Countdown</span><span class="kv-value">${escapeHtml(vm.incident.countdown)}</span></div>`,
     `<div class="kv"><span class="kv-label">Classification Basis</span><span class="kv-value">${escapeHtml(vm.incident.classification.detail)}</span></div>`,
+    `<div class="kv"><span class="kv-label">Local Response</span><span class="kv-value">${escapeHtml(vm.incident.localResponse)}</span></div>`,
+    `<div class="kv"><span class="kv-label">Upstream Response</span><span class="kv-value">${escapeHtml(vm.incident.upstreamResponse)}</span></div>`,
     `<div class="kv"><span class="kv-label">Reconcile Watermark</span><span class="kv-value">seq ${escapeHtml(vm.incident.reconcile?.snapshot_seq ?? 0)} / outbox ${escapeHtml(vm.incident.reconcile?.outbox_watermark ?? 0)}</span></div>`,
   ].join("");
 
@@ -160,7 +181,7 @@ function renderIntoDom(vm) {
               <span class="pill pill-${s.badge.tone}">${escapeHtml(s.badge.text)}</span>
             </div>
             <div class="row-meta">
-              device=${escapeHtml(s.device_id)} · locality=${escapeHtml(s.locality)} · humidity=${escapeHtml(s.readings?.humidity_pct ?? "--")}% · observed=${escapeHtml(s.observed_utc)}
+              device=${escapeHtml(s.device_id)} · locality=${escapeHtml(s.locality)} · humidity=${escapeHtml(s.readings?.humidity_pct ?? "--")}% · observed=${escapeHtml(s.observed_utc || "snapshot")}
             </div>
           </div>`
         )
@@ -218,11 +239,11 @@ function renderIntoDom(vm) {
 export function startConsoleApp({ pollMs = 2000 } = {}) {
   let lastData = { state: null, inventory: [], history: [] };
   const params = new URLSearchParams(window.location.search);
-  const queryNow = params.get("now_mono_ms");
+  const rawNow = params.get("now_mono_ms");
+  const refMonoMs = rawNow && /^\d+$/.test(rawNow) ? Number(rawNow) : null;
 
   async function refresh() {
-    const suffix = queryNow ? `?now_mono_ms=${encodeURIComponent(queryNow)}` : "";
-    const refMonoMs = queryNow ? Number(queryNow) : Date.now();
+    const suffix = refMonoMs !== null ? `?now_mono_ms=${refMonoMs}` : "";
     try {
       const [sRes, iRes, hRes] = await Promise.all([
         fetch(`/api/state${suffix}`, { signal: AbortSignal.timeout(2500) }),

@@ -94,6 +94,36 @@ class ProtocolV1Tests(unittest.TestCase):
         errs = validator.validate_message(tampered, self.keyring)
         self.assertIn("unauthorized_peer:bad_mac", errs)
 
+    def test_non_ascii_utf8_canonical_signing_and_non_finite_rejection(self) -> None:
+        cmd = validator.load_json(validator.VALID_DIR / "cmd_buoy_warning1.json")
+        non_ascii = copy.deepcopy(cmd)
+        non_ascii["params"]["caption"] = "27.4°C — Dex alert!"
+        raw = validator.canonical_signing_bytes(non_ascii)
+        self.assertIn("27.4°C — Dex alert!".encode("utf-8"), raw)
+        signed = validator.sign_message(non_ascii, self.keyring)
+        self.assertEqual(validator.validate_message(signed, self.keyring), [])
+
+        obs = validator.load_json(validator.VALID_DIR / "obs_esp8266_room.json")
+        bad_nan = copy.deepcopy(obs)
+        bad_nan["readings"]["temp_c"] = float("nan")
+        errs = validator.validate_message(bad_nan, self.keyring)
+        self.assertTrue(any("non_finite" in e for e in errs), errs)
+
+    def test_cross_entity_spoofing_and_malformed_manifest_rejected(self) -> None:
+        obs = validator.load_json(validator.VALID_DIR / "obs_esp8266_room.json")
+        spoof = copy.deepcopy(obs)
+        spoof["entity_id"] = "outdoor.halifax.robieandnorth"
+        spoof = validator.sign_message(spoof, self.keyring)
+        errs = validator.validate_message(spoof, self.keyring)
+        self.assertIn("unauthorized_peer:entity_not_permitted", errs)
+
+        manifest = validator.load_json(validator.VALID_DIR / "capability_manifest.json")
+        bad_manifest = copy.deepcopy(manifest)
+        bad_manifest["devices"].append("not-an-object")
+        bad_manifest = validator.sign_message(bad_manifest, self.keyring)
+        errs = validator.validate_message(bad_manifest, self.keyring)
+        self.assertIn("device_invalid:expected_object", errs)
+
 
 if __name__ == "__main__":
     unittest.main()

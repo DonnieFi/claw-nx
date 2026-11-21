@@ -138,9 +138,12 @@ typedef struct {
     uint64_t               warn1_since_ms;
     bool                   warn2_pending;
     uint64_t               warn2_since_ms;
+    bool                   warn2_persist_overdue;
     bool                   recovery_pending;
     uint64_t               recovery_since_ms;
 
+    /* One normalized indoor sensor stream per room engine instance; multi-sensor
+     * deduplication/aggregation across rooms lives in the ingress wrapper. */
     clawx_sensor_state_t   indoor;
     clawx_sensor_state_t   outdoor;
 } clawx_engine_t;

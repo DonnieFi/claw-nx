@@ -16,7 +16,7 @@ claw-nx is a home-device orchestrator pairing QNX 8.0 with [OpenClaw](https://gi
 
 [Claw Buoy](https://github.com/DonnieFi/claw-buoy), an ESP32 touchscreen companion, gives that partnership a face: lobster Dex mascots that react to the house and carry messages between rooms.
 
-**Status:** architecture, documentation and target bring-up. The existing Claw Buoy is a separate working prototype; QNX orchestration, direct Buoy control, and the OpenClaw adapter described below are planned, not implemented here yet. What exists today: a QNX 8.0 QEMU target setup in [`qnx/qemu`](qnx/qemu), an [operating guide](docs/qnx-guide.md) and a [code-pattern reference](docs/qnx-code.md) built from the QNX codelabs and upstream ports, and the implementation backlog in beads under `claw-nx-pxl`.
+**Status (2026-11-20):** Core software foundation landed (`protocol/v1/`, pure C99 rule engine in `engine/`, zero-dependency OpenClaw SQLite adapter + Control Tower Console + clean-host installer in `bridge/`, and [docs/storyboard.md](docs/storyboard.md)), and the QNX 8.0 QEMU guest boots headless on `virbr0` (`192.168.122.158`). The QNX IPC runtime (`claw-nx-pxl.13`), durable outbox (`.14`), direct Buoy listener (`.5`), ESP8266 ingress (`.4`), local light actuator (`.15`), and live QNX weather ingress (`.21`) are next under epic `claw-nx-pxl`.
 
 ![claw-nx banner](banner.png)
 
@@ -111,14 +111,15 @@ and the red lines. Tasks live in beads under the `claw-nx-pxl` epic; `bd ready` 
 | `bridge/` | Reserved for the OpenClaw-side adapter |
 | `weather.py` | Host probe for the neighbour weather station used as outdoor context |
 
-What is actually working, as of 2026-11-16:
+What is actually working, as of 2026-11-20:
 
 | Area | State |
 | --- | --- |
-| QNX host container, QEMU, bridge | Built; `./qnx doctor` passes (KVM, `virbr0`, setuid bridge helper, QEMU 8.2.2) |
-| QNX SDP 8.0 + license | Installed in the container at `/root/qnx800` |
-| Booting a QNX guest | Blocked on installing `com.qnx.qnx800.quickstart.qemu` in the Software Center |
-| Device orchestration, protocol fixtures, adapter | Not written |
+| QNX host container, QEMU, bridge, SDP 8.0, Quickstart image | Built & verified; `./qnx doctor` passes and QNX 8.0 x86_64 guest boots headless (`192.168.122.158` on `virbr0`, awaiting SSH key for native IPC probe) |
+| Protocol v1 contracts & fixtures ([`protocol/v1/`](protocol/v1)) | Implemented & verified (`25/25` fixtures/scenarios, Python/Node HMAC-SHA256 parity) |
+| Pure C99 alert state machine ([`engine/`](engine)) | Implemented & verified (`-std=c99 -Werror`, virtual-clock test suites passing) |
+| OpenClaw SQLite adapter, Control Tower Console & clean-host package ([`bridge/`](bridge)) | Implemented & verified on Node v26.13.0 (built-in `node:sqlite`, original SVG Dex portraits, second-device extension example) |
+| QNX IPC daemon, durable outbox & physical hardware integrations | Next (`.2` probe → `.13`, `.14`, `.4`, `.5`, `.15`, `.21`) |
 
 `qnx/qemu/var/` is the container's `/root` and is gitignored: SDP, license material and images live
 there and are never committed.

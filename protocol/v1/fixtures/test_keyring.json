@@ -13,6 +13,9 @@
     "secret": "test-only-fixture-key-esp8266-office-not-a-secret",
     "allowed_kinds": [
       "sensor_observation"
+    ],
+    "allowed_entities": [
+      "room.office.dht11"
     ]
   },
   "test-buoy-office": {
@@ -22,6 +25,9 @@
       "sensor_observation",
       "command_receipt",
       "ack_event"
+    ],
+    "allowed_entities": [
+      "buoy.office"
     ]
   },
   "test-light-office": {
@@ -36,6 +42,9 @@
     "secret": "test-only-fixture-key-weather-adapter-not-a-secret",
     "allowed_kinds": [
       "sensor_observation"
+    ],
+    "allowed_entities": [
+      "outdoor.halifax.robieandnorth"
     ]
   },
   "test-openclaw-adapter": {

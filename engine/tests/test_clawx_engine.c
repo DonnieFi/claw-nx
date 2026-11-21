@@ -58,14 +58,30 @@ static clawx_obs_t make_obs(
     return o;
 }
 
-/* Extracts a numeric JSON field (e.g. "temp_c": 27.4) from checked-in protocol v1 fixtures. */
-static bool read_fixture_double(const char *path, const char *key, double *val) {
-    FILE *fp = fopen(path, "rb");
+/* Extracts a numeric field inside the "readings" block of a protocol v1 fixture. */
+static bool read_fixture_double(const char *filename, const char *key, double *val) {
+    const char *env_dir = getenv("CLAWX_FIXTURE_DIR");
+    const char *dirs[3];
+    char path[512];
+    FILE *fp = NULL;
     char buf[4096];
+    size_t i;
     size_t n;
     char needle[64];
+    char *readings;
     char *pos;
+    char *end = NULL;
 
+    dirs[0] = env_dir;
+    dirs[1] = "../protocol/v1/fixtures/valid";
+    dirs[2] = "protocol/v1/fixtures/valid";
+    for (i = 0; i < 3 && !fp; ++i) {
+        if (!dirs[i]) {
+            continue;
+        }
+        snprintf(path, sizeof(path), "%s/%s", dirs[i], filename);
+        fp = fopen(path, "rb");
+    }
     if (!fp) {
         return false;
     }
@@ -73,8 +89,12 @@ static bool read_fixture_double(const char *path, const char *key, double *val) 
     fclose(fp);
     buf[n] = '\0';
 
+    readings = strstr(buf, "\"readings\"");
+    if (!readings) {
+        return false;
+    }
     snprintf(needle, sizeof(needle), "\"%s\"", key);
-    pos = strstr(buf, needle);
+    pos = strstr(readings, needle);
     if (!pos) {
         return false;
     }
@@ -82,8 +102,8 @@ static bool read_fixture_double(const char *path, const char *key, double *val) 
     if (!pos) {
         return false;
     }
-    *val = strtod(pos + 1, NULL);
-    return true;
+    *val = strtod(pos + 1, &end);
+    return end != pos + 1;
 }
 
 static void test_room_incident_ack_wins_deadline_boundary_race(void) {
@@ -377,8 +397,8 @@ static void test_protocol_v1_fixture_replay(void) {
     clawx_output_t out;
     clawx_obs_t obs;
 
-    CHECK(read_fixture_double("../protocol/v1/fixtures/valid/obs_esp8266_room.json", "temp_c", &indoor_c));
-    CHECK(read_fixture_double("../protocol/v1/fixtures/valid/obs_outdoor_fresh.json", "temp_c", &outdoor_c));
+    CHECK(read_fixture_double("obs_esp8266_room.json", "temp_c", &indoor_c));
+    CHECK(read_fixture_double("obs_outdoor_fresh.json", "temp_c", &outdoor_c));
 
     clawx_engine_init(&eng, NULL);
     obs = make_obs("wx-adapter-001", 1, 12000, 600000, degc_to_mc(outdoor_c), CLAWX_QUALITY_OK);
@@ -391,6 +411,122 @@ static void test_protocol_v1_fixture_replay(void) {
     CHECK(eng.classification == CLAWX_CLASS_ROOM_INCIDENT);
 }
 
+static void test_warn1_bump_rearms_warn2_sustain_and_persist_overdue(void) {
+    clawx_engine_t eng;
+    clawx_output_t out;
+    clawx_obs_t obs;
+    const clawx_action_t *act;
+
+    /* Temp >= warn1 at t=10000 (WARN1_SUSTAIN @ 25000), then >= warn2 at t=20000 (WARN2_SUSTAIN @ 30000). */
+    clawx_engine_init(&eng, NULL);
+    obs = make_obs("esp-1", 1, 10000, 30000, 27500, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 10000, &out);
+    obs = make_obs("esp-1", 2, 20000, 30000, 30500, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 20000, &out);
+
+    /* WARN1_SUSTAIN fires at t=25000, bumping event_id 0->1 and re-arming WARN2_SUSTAIN with event_id=1. */
+    clawx_on_timer(&eng, CLAWX_TIMER_WARN1_SUSTAIN, 0, 25000, &out);
+    CHECK(eng.state == CLAWX_STATE_WARNING_1 && eng.event_id == 1);
+    CHECK(find_timer(&out, CLAWX_ACT_TIMER_CANCEL, CLAWX_TIMER_WARN2_SUSTAIN) != NULL);
+    act = find_timer(&out, CLAWX_ACT_TIMER_ARM, CLAWX_TIMER_WARN2_SUSTAIN);
+    CHECK(act != NULL && act->event_id == 1 && act->deadline_ms == 30000);
+
+    /* Re-armed WARN2_SUSTAIN fires cleanly at t=30000 with event_id=1. */
+    clawx_on_timer(&eng, CLAWX_TIMER_WARN2_SUSTAIN, 1, 30000, &out);
+    CHECK(eng.state == CLAWX_STATE_WARNING_2);
+
+    /* Instant warn2_sustain_ms=0 cancels pending WARN1_SUSTAIN cleanly. */
+    clawx_config_t cfg = clawx_default_config();
+    cfg.warn2_sustain_ms = 0;
+    clawx_engine_init(&eng, &cfg);
+    obs = make_obs("esp-1", 1, 10000, 30000, 27500, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 10000, &out);
+    obs = make_obs("esp-1", 2, 12000, 30000, 30500, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 12000, &out);
+    CHECK(eng.state == CLAWX_STATE_WARNING_2);
+    CHECK(find_timer(&out, CLAWX_ACT_TIMER_CANCEL, CLAWX_TIMER_WARN1_SUSTAIN) != NULL);
+
+    /* Brief dip below warn1 at persist fire marks overdue; returning >= warn1 triggers Warning 2. */
+    clawx_engine_init(&eng, NULL);
+    obs = make_obs("esp-1", 1, 10000, 30000, 27500, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 10000, &out);
+    clawx_on_timer(&eng, CLAWX_TIMER_WARN1_SUSTAIN, 0, 25000, &out);
+    obs = make_obs("esp-1", 2, 140000, 30000, 26500, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 140000, &out);
+    clawx_on_timer(&eng, CLAWX_TIMER_WARN2_PERSIST, 1, 145000, &out);
+    CHECK(eng.state == CLAWX_STATE_WARNING_1 && eng.warn2_persist_overdue);
+    obs = make_obs("esp-1", 3, 146000, 30000, 27200, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 146000, &out);
+    CHECK(eng.state == CLAWX_STATE_WARNING_2);
+}
+
+static void test_clock_skew_overflow_and_null_guards(void) {
+    clawx_engine_t eng;
+    clawx_output_t out;
+    clawx_obs_t obs;
+    const clawx_action_t *act;
+
+    /* NULL pointer safety. */
+    clawx_engine_init(NULL, NULL);
+    clawx_on_indoor_obs(NULL, NULL, 0, &out);
+    clawx_on_outdoor_obs(NULL, NULL, 0, &out);
+    clawx_on_ack(NULL, 1, 1, 0, &out);
+    clawx_on_timer(NULL, CLAWX_TIMER_ACK_DEADLINE, 1, 0, &out);
+    clawx_on_personality(NULL, 1, 1, 0, 0, &out);
+    CHECK(clawx_outdoor_status(NULL, 0) == CLAWX_OUTDOOR_MISSING);
+    CHECK(clawx_classify_heat(NULL, 0) == CLAWX_CLASS_UNKNOWN);
+
+    /* Backward clock skew (now_ms < since_ms) must NOT wrap to UINT64_MAX and trip Warning 1. */
+    clawx_engine_init(&eng, NULL);
+    obs = make_obs("esp-1", 1, 20000, 30000, 27500, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 20000, &out);
+    obs = make_obs("esp-1", 2, 19000, 30000, 27600, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 19000, &out);
+    CHECK(eng.state == CLAWX_STATE_NORMAL);
+    clawx_on_timer(&eng, CLAWX_TIMER_WARN1_SUSTAIN, 0, 19500, &out);
+    CHECK(eng.state == CLAWX_STATE_NORMAL);
+
+    /* Saturating deadline addition near UINT64_MAX + extreme int32 temps without UB. */
+    clawx_engine_init(&eng, NULL);
+    obs = make_obs("wx-1", 1, UINT64_MAX - 5, 30000, INT32_MIN, CLAWX_QUALITY_OK);
+    clawx_on_outdoor_obs(&eng, &obs, UINT64_MAX - 5, &out);
+    act = find_timer(&out, CLAWX_ACT_TIMER_ARM, CLAWX_TIMER_OUTDOOR_STALE);
+    CHECK(act != NULL && act->deadline_ms == UINT64_MAX);
+    obs = make_obs("esp-1", 1, UINT64_MAX - 5, 30000, INT32_MAX, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, UINT64_MAX - 5, &out);
+    CHECK(clawx_classify_heat(&eng, UINT64_MAX - 5) == CLAWX_CLASS_ROOM_INCIDENT);
+}
+
+static void test_unavailable_recovery_emits_buoy_clear_and_alert_refresh(void) {
+    clawx_engine_t eng;
+    clawx_output_t out;
+    clawx_obs_t obs;
+
+    /* NORMAL -> UNAVAILABLE -> NORMAL emits CLAWX_ACT_BUOY_CLEAR so Buoy exits NO SIGNAL. */
+    clawx_engine_init(&eng, NULL);
+    obs = make_obs("esp-1", 1, 10000, 5000, 22000, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 10000, &out);
+    clawx_on_timer(&eng, CLAWX_TIMER_INDOOR_STALE, 0, 15001, &out);
+    CHECK(eng.state == CLAWX_STATE_UNAVAILABLE);
+
+    obs = make_obs("esp-1", 2, 20000, 5000, 22100, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 20000, &out);
+    CHECK(eng.state == CLAWX_STATE_NORMAL);
+    CHECK(find_action(&out, CLAWX_ACT_BUOY_CLEAR) != NULL);
+
+    /* Active alert -> sensor silence -> sensor returns emits CLAWX_ACT_BUOY_ALERT refresh. */
+    obs = make_obs("esp-1", 3, 25000, 30000, 28000, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 25000, &out);
+    clawx_on_timer(&eng, CLAWX_TIMER_WARN1_SUSTAIN, 0, 40000, &out);
+    CHECK(eng.state == CLAWX_STATE_WARNING_1);
+    clawx_on_timer(&eng, CLAWX_TIMER_INDOOR_STALE, 1, 55001, &out);
+    CHECK(eng.state == CLAWX_STATE_WARNING_1 && !eng.indoor.fresh);
+
+    obs = make_obs("esp-1", 4, 60000, 30000, 27900, CLAWX_QUALITY_OK);
+    clawx_on_indoor_obs(&eng, &obs, 60000, &out);
+    CHECK(find_action(&out, CLAWX_ACT_BUOY_ALERT) != NULL);
+}
+
 int main(void) {
     test_room_incident_ack_wins_deadline_boundary_race();
     test_deadline_boundary_timer_before_ack_escalates_room_fault();
@@ -400,11 +536,14 @@ int main(void) {
     test_hysteresis_and_sensor_silence_never_cooling();
     test_duplicate_out_of_order_reboot_and_personality_gate();
     test_protocol_v1_fixture_replay();
+    test_warn1_bump_rearms_warn2_sustain_and_persist_overdue();
+    test_clock_skew_overflow_and_null_guards();
+    test_unavailable_recovery_emits_buoy_clear_and_alert_refresh();
 
     if (g_failures > 0) {
         fprintf(stderr, "FAILED: %d assertions failed\n", g_failures);
         return 1;
     }
-    printf("OK: all 8 virtual-clock state machine test suites passed\n");
+    printf("OK: all 11 virtual-clock state machine test suites passed\n");
     return 0;
 }

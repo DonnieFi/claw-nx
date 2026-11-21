@@ -53,8 +53,7 @@ OpenClaw + QNX 8.0 for a home lab. QNX owns local device coordination, rule eval
 deadlines; OpenClaw owns language, memory and external services. QNX is not Linux — read the docs
 below before writing platform code, and prefer a command you ran over a pattern you remember.
 
-**Status: documentation and target bring-up. No orchestrator code exists yet.** Do not describe planned
-behaviour as implemented, and do not close a bead whose acceptance criteria need a running target.
+**Status (2026-11-20): Core contracts (`protocol/v1/`), pure C99 rule engine (`engine/`), OpenClaw SQLite adapter + Control Tower Console + clean-host package (`bridge/`), and storyboard (`docs/storyboard.md`) are implemented and host-tested; QNX 8.0 QEMU guest is booted headless (`192.168.122.158`, awaiting SSH key) while the QNX IPC runtime (`claw-nx-pxl.13`), durable outbox (`.14`), and physical device integrations (`.4`, `.5`, `.15`, `.21`) remain to be built.** Do not describe planned behaviour as implemented, and do not close a bead whose acceptance criteria need a running target.
 
 ### Documentation map
 
@@ -105,9 +104,12 @@ bd show <id>; bd update <id> --claim; bd close <id>
 cd qnx/qemu && ./qnx doctor   # host prerequisites
 ./qnx install                 # SDP, after dropping the installer in incoming/
 ./qnx boot                    # mkqnximage --run
+python3 -m unittest discover -s protocol/v1 -v
+make -C engine test
+node --test bridge/test/adapter.test.mjs bridge/test/console.test.mjs bridge/test/packaging.test.mjs
 ```
 
-No automated test suite yet. When one exists, it runs before a bead closes.
+Run the host test suites above (and any QNX target checks once available) before closing a bead.
 
 ### QNX code conventions
 

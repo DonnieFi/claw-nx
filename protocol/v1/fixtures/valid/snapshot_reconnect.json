@@ -29,7 +29,7 @@
   "active_incident": {
     "event_id": 1,
     "revision": 2,
-    "state": "warning_1_acked",
+    "state": "warning_1",
     "classification": "room_incident",
     "acked": true
   },
@@ -44,6 +44,6 @@
   "auth": {
     "scheme": "hmac-sha256",
     "key_id": "test-qnx-orchestrator",
-    "mac": "dcf95888741302e3364c3ba4afdbb009eaa8b2e1bc8a2e59a3584310102cb959"
+    "mac": "a3986e7a445299c5792f4d93e2d8cc34dd160f522856980ca715400ebbe3de76"
   }
 }

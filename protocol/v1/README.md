@@ -21,7 +21,7 @@ Transport-independent device capability and message contract for the QNX 8.0 RTO
 ## Core Guarantees
 
 1. **Bounded framing:** Serialized messages must not exceed `2048` bytes (matching QNX `resmgr_attr.msg_max_size`).
-2. **Authenticated peers:** Every message carries `peer_id` and `auth` (`hmac-sha256` over canonical JSON excluding `auth.mac`, keyed by `key_id`). Peer identity must match `device_id` (or `qnx.orchestrator` / authorized service for issued commands).
+2. **Authenticated peers:** Every message carries `peer_id` and `auth` (`hmac-sha256` over canonical UTF-8 JSON with `ensure_ascii=false` and integer-normalized whole floats, excluding `auth.mac`, keyed by `key_id`). Peer identity must match `device_id` (or `adapter.<name>` for gateway/weather adapters, or `qnx.orchestrator` / authorized service for commands), and keyring entries may bind `allowed_entities` to block cross-entity spoofing.
 3. **Boot-epoch sequence tracking:** Each sender reports `(boot_id, seq)`. Equal `seq` in the same `boot_id` is a duplicate; lower `seq` is out-of-order; a new `boot_id` with `seq == 1` is a valid reboot.
 4. **Freshness & silence:** Observations expire after `freshness_ttl_ms` on `CLOCK_MONOTONIC`. Silence or missing readings evaluate to `unavailable` and **never** count as cooling. Outdoor weather follows the exact same duplicate, out-of-order, and silence rules as room sensors.
 5. **Command expiry & receipts:** Commands carry `event_id`, `revision`, `expires_mono_ms`, and `idempotency_key`. Expired or superseded commands are rejected. Application receipts (`stage: "applied"`) are distinct from transport delivery (`stage: "received"`).

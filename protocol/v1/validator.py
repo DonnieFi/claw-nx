@@ -8,6 +8,7 @@ import copy
 import hashlib
 import hmac
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,20 +39,29 @@ def _normalize_canonical(obj: Any) -> Any:
         return {k: _normalize_canonical(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_normalize_canonical(v) for v in obj]
-    if isinstance(obj, float) and obj.is_integer():
-        return int(obj)
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("non_finite_number")
+        if obj.is_integer():
+            return int(obj)
     return obj
 
 
 def canonical_signing_bytes(message: dict[str, Any]) -> bytes:
-    """Canonical JSON excluding auth.mac so signatures match across Python and Node."""
+    """Canonical UTF-8 JSON excluding auth.mac so signatures match across Python and Node."""
     clone = copy.deepcopy(message)
     auth = clone.get("auth")
     if isinstance(auth, dict) and "mac" in auth:
         auth = dict(auth)
         auth.pop("mac", None)
         clone["auth"] = auth
-    return json.dumps(_normalize_canonical(clone), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(
+        _normalize_canonical(clone),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def compute_mac(message: dict[str, Any], secret: str) -> str:
@@ -70,7 +80,7 @@ def _is_int(val: Any) -> bool:
 
 
 def _is_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def _is_nonempty_str(val: Any) -> bool:
@@ -82,7 +92,10 @@ def _is_iso_utc(val: Any) -> bool:
 
 
 def validate_size(message: dict[str, Any]) -> list[str]:
-    encoded = json.dumps(message, separators=(",", ":")).encode("utf-8")
+    try:
+        encoded = json.dumps(message, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return ["invalid_json_value:non_finite_or_unserializable"]
     if len(encoded) > MAX_MESSAGE_BYTES:
         return [f"payload_too_large:{len(encoded)}>{MAX_MESSAGE_BYTES}"]
     return []
@@ -106,7 +119,14 @@ def verify_auth(message: dict[str, Any], keyring: dict[str, dict[str, Any]]) -> 
     allowed_kinds = entry.get("allowed_kinds", [])
     if message.get("kind") not in allowed_kinds:
         return ["unauthorized_peer:kind_not_permitted"]
-    expected = compute_mac(message, entry["secret"])
+    allowed_entities = entry.get("allowed_entities")
+    if isinstance(allowed_entities, list) and message.get("kind") in ("sensor_observation", "ack_event"):
+        if message.get("entity_id") not in allowed_entities:
+            return ["unauthorized_peer:entity_not_permitted"]
+    try:
+        expected = compute_mac(message, entry["secret"])
+    except (TypeError, ValueError):
+        return ["invalid_json_value:non_finite_or_unserializable"]
     if not hmac.compare_digest(mac, expected):
         return ["unauthorized_peer:bad_mac"]
     return []
@@ -155,6 +175,9 @@ def validate_message(
         else:
             seen_entities: set[str] = set()
             for dev in devices:
+                if not isinstance(dev, dict):
+                    errors.append("device_invalid:expected_object")
+                    continue
                 for req in msg_spec["device_required"]:
                     if req not in dev:
                         errors.append(f"device_missing:{req}")
@@ -264,7 +287,9 @@ def validate_message(
     elif kind == "state_snapshot":
         if not _is_nonempty_str(message["qnx_boot_id"]) or not _is_int(message["snapshot_seq"]) or message["snapshot_seq"] < 1:
             errors.append("invalid_snapshot_identity")
-        if not isinstance(message["devices"], list):
+        if not _is_int(message["captured_mono_ms"]) or message["captured_mono_ms"] < 0 or not _is_iso_utc(message["captured_utc"]):
+            errors.append("invalid_snapshot_timestamps")
+        if not isinstance(message["devices"], list) or not all(isinstance(d, dict) for d in message["devices"]):
             errors.append("invalid_snapshot_devices")
         if not _is_int(message["outbox_watermark"]) or message["outbox_watermark"] < 0:
             errors.append("invalid_outbox_watermark")
@@ -274,7 +299,12 @@ def validate_message(
         if not isinstance(outdoor, dict) or outdoor.get("status") not in ENUMS["outdoor_status"]:
             errors.append("invalid_outdoor_context")
         incident = message["active_incident"]
-        if not isinstance(incident, dict) or incident.get("classification") not in ENUMS["incident_classification"]:
+        if (
+            not isinstance(incident, dict)
+            or incident.get("state") not in ENUMS["incident_state"]
+            or incident.get("classification") not in ENUMS["incident_classification"]
+            or not isinstance(incident.get("acked"), bool)
+        ):
             errors.append("invalid_active_incident")
 
     return errors
