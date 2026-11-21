@@ -104,7 +104,7 @@ function readJsonBody(req) {
   });
 }
 
-export function createAdapterServer({ store }) {
+export function createAdapterServer({ store, escalation = null }) {
   const tools = new Map(createTools(store).map((t) => [t.name, t]));
 
   return http.createServer(async (req, res) => {
@@ -134,8 +134,14 @@ export function createAdapterServer({ store }) {
       if (req.method === "POST" && url.pathname === "/ingest") {
         const msg = await readJsonBody(req);
         const result = store.ingest(msg, nowMonoMs);
+        if (escalation && result.status === "accepted") {
+          result.escalation = await escalation.handleIngest(msg, result, nowMonoMs);
+        }
         const code = result.status === "rejected" ? 400 : 200;
         return sendJson(res, code, result);
+      }
+      if (req.method === "GET" && url.pathname === "/api/escalations") {
+        return sendJson(res, 200, { deliveries: escalation ? escalation.getDeliveries() : [] });
       }
       if (req.method === "GET" && url.pathname === "/api/inventory") {
         return sendJson(res, 200, { devices: store.getDeviceInventory(nowMonoMs) });

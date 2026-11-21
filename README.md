@@ -19,9 +19,9 @@
 ![claw-nx banner](banner.png)
 
 > **Status (2026-11-21):**
-> - **Implemented, Hydrogen-reviewed, and host-tested on `main`:** Versioned `protocol/v1/` contract (`25` fixtures/scenarios, `9/9` tests), pure C99 rule engine (`engine/`, `11/11` virtual-clock suites), zero-dependency OpenClaw SQLite plugin + Control Tower Console + clean-host installer (`bridge/`, `11/11` tests), QNX 8.0 IPC/pulse/timer probe (`qnx/probe/`), QNX UDP sensor ingress + ESP8266 DHT11 sketch (`qnx/ingress/`, `7/7` tests + `firmware/esp8266/`), QNX multi-Buoy coordinator + ESP-IDF 5.4.2 Claw Buoy LAN bridge (`qnx/buoy/`, `4/4` tests + `firmware/claw-buoy-qnx/`), low-priority Ambient Weather ingress (`qnx/weather_ingress/`, `5/5` tests), and [docs/storyboard.md](docs/storyboard.md).
-> - **QNX 8.0 SDP cross-compilation verified:** `qcc 12.2.0` (`-std=c99 -D_QNX_SOURCE -Werror`) produces clean `x86_64` and `aarch64le` ELF binaries for `qnx/probe`, `qnx/ingress`, `qnx/buoy`, and `qnx/light` (`8/8` ELF binaries); QNX 8.0 x86_64 QEMU guest boots headless (`192.168.122.158` on `virbr0`).
-> - **In progress (Batch 4):** QNX local LAN light adapter (`qnx/light/`, `3/3` mock-HTTP host tests + QNX cross-compiled), QNX `/dev/clawx` resmgr IPC daemon (`claw-nx-pxl.13`), durable outbox (`.14`), OpenClaw escalations + bounded Dex personality (`.8`), live QNX guest execution (awaiting `ssh-copy-id`), and physical hardware verification (`.4`, `.5`, `.15`).
+> - **Implemented, host-tested (`56/56`), and QNX 8.0 SDP cross-compiled (`10/10` ELFs):** Versioned `protocol/v1/` contract (`25` fixtures/scenarios, `9/9` tests), pure C99 rule engine (`engine/`, `11/11` virtual-clock suites), zero-dependency OpenClaw SQLite plugin + Control Tower Console + clean-host installer + Discord/HA escalations & bounded 15s Dex personality (`bridge/`, `14/14` tests), QNX 8.0 IPC/pulse/timer probe (`qnx/probe/`), QNX UDP sensor ingress + ESP8266 DHT11 sketch (`qnx/ingress/`, `7/7` tests + `firmware/esp8266/`), QNX multi-Buoy coordinator + ESP-IDF 5.4.2 Claw Buoy LAN bridge (`qnx/buoy/`, `4/4` tests + `firmware/claw-buoy-qnx/`), QNX local LAN light adapter (`qnx/light/`, `3/3` mock-HTTP tests), QNX durable outbox & CRC-32 checkpoint (`qnx/outbox/`, `3/3` fault tests), unified QNX 8.0 `/dev/clawx` resmgr IPC daemon (`qnx/daemon/`), low-priority Ambient Weather ingress (`qnx/weather_ingress/`, `5/5` tests), and [docs/storyboard.md](docs/storyboard.md).
+> - **QNX 8.0 SDP cross-compilation verified:** `qcc 12.2.0` (`-std=c99 -D_QNX_SOURCE -Werror`) produces clean `x86_64` and `aarch64le` ELF binaries for `qnx/probe`, `qnx/ingress`, `qnx/buoy`, `qnx/light`, and unified `qnx/daemon` (`10/10` ELF binaries); QNX 8.0 x86_64 QEMU guest boots headless (`192.168.122.158` on `virbr0`).
+> - **Pending live target & hardware proof:** Executing `clawx_ipc_probe_x86_64` and `clawx_daemon_x86_64 --selftest` on `192.168.122.158` (awaiting `ssh-copy-id`), physical hardware checks on ESP8266 (`.4`), Office Buoy flash (`.5`), Penny's lamp (`.15`), live QNX weather run (`.21`), and timing/demo capture (`.16`, `.18`, `.9`).
 
 ---
 
@@ -37,15 +37,15 @@ flowchart LR
         LIGHT["Local Light Actuator\n(Hue Bridge or Local HA)"]
     end
 
-    subgraph QNX["QNX 8.0 RTOS Target (VM / Pi 5)"]
-        ING["qnx/ingress\n(Low-Prio io-sock UDP)"]
-        ENG["Pure C99 Rule Engine\n(CLOCK_MONOTONIC + Pulses)"]
-        BCOORD["qnx/buoy\n(Multi-Buoy Fanout + ACK Sync)"]
+    subgraph QNX["QNX 8.0 RTOS Target — /dev/clawx Daemon (VM / Pi 5)"]
+        ING["net_ingress Thread (Prio 10)\nqnx/ingress io-sock UDP"]
+        ENG["rule_dispatch Thread (Prio 14)\nPure C99 Engine + CLOCK_MONOTONIC Pulses"]
+        BCOORD["io_worker Thread (Prio 9)\nqnx/buoy Multi-Buoy Fanout + ACK Sync"]
         LADP["qnx/light\n(Bounded Local HTTP)"]
-        OUTBOX["Durable Outbox\n(qnx6 Partition - Planned)"]
-        ING -->|"Validated Obs"| ENG
-        ENG -->|"Alert / Sync / Clear"| BCOORD
-        BCOORD -->|"Verified ACK"| ENG
+        OUTBOX["qnx/outbox\n(Atomic qnx6 Checkpoint + Outbox)"]
+        ING -->|"Bounded Inbox + Pulse"| ENG
+        ENG -->|"Bounded Outq"| BCOORD
+        BCOORD -->|"Verified ACK Pulse"| ENG
         ENG -->|"Local Actuate"| LADP
         ENG -->|"Non-Blocking Enqueue"| OUTBOX
     end
@@ -129,12 +129,14 @@ The OpenClaw plugin serves a zero-dependency retro-futurist instrument console (
 | --- | --- | --- |
 | [`protocol/v1/`](protocol/v1/) | Versioned `1.0.0` message schema, canonical HMAC-SHA256 validator, `10` signed fixtures, `15` edge-case scenarios | Verified (`9/9` tests) |
 | [`engine/`](engine/) | Pure C99 deterministic alert state machine (zero OS/network/disk/LLM deps) | Verified (`11/11` suites) |
-| [`bridge/`](bridge/) | OpenClaw plugin (`openclaw.plugin.json`, `node:sqlite`), 4 agent tools, Control Tower Console, clean-host installer, kitchen second-device example | Verified (`11/11` tests) |
+| [`bridge/`](bridge/) | OpenClaw plugin (`openclaw.plugin.json`, `node:sqlite`), 4 agent tools, Control Tower Console, clean-host installer, Discord/HA escalations & bounded 15s Dex personality | Verified (`14/14` tests) |
 | [`qnx/qemu/`](qnx/qemu/) | Ubuntu 24.04 container hosting QNX SDP 8.0 + x86_64 QEMU Quickstart guest (`./qnx doctor\|install\|boot`) | Booted headless (`192.168.122.158`) |
 | [`qnx/probe/`](qnx/probe/) | Native QNX 8.0 resmgr + `SIGEV_PULSE_PRIO_INHERIT` + `CLOCK_MONOTONIC` timer IPC probe | Cross-compiled (`x86_64`, `aarch64le`); awaits SSH key |
 | [`qnx/ingress/`](qnx/ingress/) | C99 `io-sock` UDP sensor ingress (`hmac_sha256`, depth-aware JSON parser, monotonic age translation, `slog2`) | Host-tested (`7/7`) + QNX cross-compiled |
 | [`qnx/buoy/`](qnx/buoy/) | C99 multi-Buoy local-LAN coordinator (alert fanout, receipt dedupe, cross-Buoy `sync_ack`) | Host-tested (`4/4`) + QNX cross-compiled |
 | [`qnx/light/`](qnx/light/) | C99 bounded local-LAN light actuator (Philips Hue Bridge + local HA REST, signed `command_receipt`) | Host-tested (`3/3`) + QNX cross-compiled |
+| [`qnx/outbox/`](qnx/outbox/) | C99 atomic CRC-32 lifecycle checkpoint + bounded durable outbox (`qnx6`), obsolete-urgent suppression, reconnect `state_snapshot` HTTP flush | Host-tested (`3/3`) + QNX cross-compiled |
+| [`qnx/daemon/`](qnx/daemon/) | Unified QNX 8.0 `/dev/clawx` resmgr IPC rule daemon (`ChannelCreate(_NTO_CHF_UNBLOCK)`, priority-separated threads, monotonic timer pulses, `--selftest`) | Cross-compiled (`x86_64` 84K, `aarch64le` 85K); awaits SSH key |
 | [`qnx/weather_ingress/`](qnx/weather_ingress/) | Stdlib Python 3 low-priority Ambient Weather (`RobieandNorth`) UDP ingress with bounded HTTP timeouts | Host-tested (`5/5` incl. live C99 UDP) |
 | [`firmware/esp8266/`](firmware/esp8266/) | ESP8266 + DHT11 BearSSL HMAC-SHA256 UDP sketch + `secrets.h.example` | Ready to flash |
 | [`firmware/claw-buoy-qnx/`](firmware/claw-buoy-qnx/) | ESP-IDF 5.4.2 drop-in LAN QNX alert/receipt/ACK bridge for [Claw Buoy](https://github.com/DonnieFi/claw-buoy) | Ready to integrate & flash |
@@ -151,16 +153,17 @@ python3 -m unittest discover -s protocol/v1 -v
 # Pure C99 alert state machine (virtual clock)
 make -C engine test
 
-# QNX C99 host suites (UDP ingress, 2-Buoy loopback, mock-HTTP light)
+# QNX C99 host suites (UDP ingress, 2-Buoy loopback, mock-HTTP light, durable outbox)
 make -C qnx/ingress test
 make -C qnx/buoy test
 make -C qnx/light test
+make -C qnx/outbox test
 
 # Low-priority outdoor weather ingress (mock HTTP + live Python -> C99 UDP)
 python3 -m unittest discover -s qnx/weather_ingress -v
 
-# OpenClaw plugin, Control Tower Console & clean-host packaging
-node --test bridge/test/adapter.test.mjs bridge/test/console.test.mjs bridge/test/packaging.test.mjs
+# OpenClaw plugin, Control Tower Console, escalations/Dex personality & clean-host packaging
+node --test bridge/test/adapter.test.mjs bridge/test/console.test.mjs bridge/test/packaging.test.mjs bridge/test/escalation.test.mjs
 ```
 
 QNX 8.0 target cross-builds (`x86_64` and `aarch64le`) run inside the SDP container (`qnx/qemu/`):
@@ -170,6 +173,8 @@ make -C qnx/probe x86_64 aarch64le
 make -C qnx/ingress x86_64 aarch64le
 make -C qnx/buoy x86_64 aarch64le
 make -C qnx/light x86_64 aarch64le
+make -C qnx/outbox x86_64 aarch64le
+make -C qnx/daemon x86_64 aarch64le
 ```
 
 *(Note: `qnx/qemu/var/`, `.env`, `secrets.h`, and `private_buoy_config.h` are gitignored and never committed.)*

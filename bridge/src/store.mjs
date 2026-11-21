@@ -317,14 +317,15 @@ export class AdapterStore {
         return { status: "recorded_expired", expired: true };
       }
 
-      if (msg.action === "display_alert" || msg.action === "escalate_alert" || msg.action === "clear_alert") {
+      const isEscalationAction = typeof msg.action === "string" && msg.action.startsWith("escalate");
+      if (msg.action === "display_alert" || isEscalationAction || msg.action === "clear_alert") {
         const existing = this.db.prepare("SELECT revision, acked FROM incidents WHERE event_id = ?").get(msg.event_id);
         const pendingAck = this.db.prepare("SELECT event_id FROM pending_acks WHERE event_id = ?").get(msg.event_id);
         if (!existing || msg.revision > existing.revision) {
           const nextState =
             msg.action === "clear_alert"
               ? "normal"
-              : msg.params?.level || (msg.action === "escalate_alert" ? "warning_1_escalated" : "warning_1");
+              : msg.params?.level || (isEscalationAction ? "warning_1_escalated" : "warning_1");
           const classification = msg.action === "clear_alert" ? "none" : msg.params?.classification || "unknown";
           const deadlineMono = msg.action === "clear_alert" ? null : (msg.params?.ack_deadline_mono_ms ?? null);
           const deadlineEpoch =
