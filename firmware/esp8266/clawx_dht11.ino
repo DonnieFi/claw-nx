@@ -108,10 +108,14 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
   char hum_str[16];
   char mac_hex[65];
 
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
   uint64_t obs_ms = mono_now_ms();
   format_u64(mono_str, sizeof(mono_str), obs_ms);
   format_utc_iso(utc_iso, sizeof(utc_iso), obs_ms);
-  g_seq += 1;
+  uint32_t next_seq = g_seq + 1;
 
   int n_uns;
   int n_out;
@@ -144,7 +148,7 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       temp_str,
       mono_str,
       utc_iso,
-      g_seq
+      next_seq
     );
   } else {
     n_uns = snprintf(
@@ -169,7 +173,7 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       CLAWX_PEER_ID,
       mono_str,
       utc_iso,
-      g_seq
+      next_seq
     );
   }
 
@@ -206,7 +210,7 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       temp_str,
       mono_str,
       utc_iso,
-      g_seq
+      next_seq
     );
   } else {
     n_out = snprintf(
@@ -232,7 +236,7 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       CLAWX_PEER_ID,
       mono_str,
       utc_iso,
-      g_seq
+      next_seq
     );
   }
 
@@ -240,9 +244,11 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
     return;
   }
 
-  if (WiFi.status() == WL_CONNECTED && g_udp.beginPacket(QNX_TARGET_IP, QNX_INGRESS_PORT)) {
+  if (g_udp.beginPacket(QNX_TARGET_IP, QNX_INGRESS_PORT)) {
     g_udp.write((const uint8_t *)signed_buf, (size_t)n_out);
-    g_udp.endPacket();
+    if (g_udp.endPacket() == 1) {
+      g_seq = next_seq;
+    }
   }
 }
 

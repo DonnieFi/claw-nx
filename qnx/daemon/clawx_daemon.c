@@ -911,6 +911,7 @@ static void usage(const char *prog) {
         "          [--sensor-port PORT] [--buoy-port PORT] [--buoy PEER@IP:PORT]\n"
         "          [--adapter-ip IP --adapter-port PORT]\n"
         "          [--light-backend hue|ha_local --light-ip IP --light-port PORT --light-target ID]\n"
+        "          [--warn1-sustain-ms MS] [--ack-window-ms MS] [--warn2-sustain-ms MS] [--recovery-sustain-ms MS]\n"
         "Env secrets: CLAWX_INDOOR_SECRET, CLAWX_OUTDOOR_SECRET, CLAWX_BUOY_SECRET,\n"
         "             CLAWX_QNX_SECRET, CLAWX_LIGHT_TOKEN, CLAWX_LIGHT_HMAC_SECRET\n",
         prog
@@ -931,6 +932,10 @@ int main(int argc, char **argv) {
     const char *bind_ip = "0.0.0.0";
     const char *light_backend_str = NULL;
     char default_boot_id[64];
+    long warn1_sustain_override = -1;
+    long ack_window_override = -1;
+    long warn2_sustain_override = -1;
+    long recovery_sustain_override = -1;
     uint16_t sensor_port = 0;
     uint16_t buoy_port = 0;
     bool selftest = false;
@@ -1021,6 +1026,30 @@ int main(int argc, char **argv) {
             ctx->light_cfg.port = (uint16_t)val;
         } else if (strcmp(argv[i], "--light-target") == 0 && i + 1 < argc) {
             ctx->light_cfg.target_id = argv[++i];
+        } else if (strcmp(argv[i], "--warn1-sustain-ms") == 0 && i + 1 < argc) {
+            if (!parse_long_strict(argv[++i], 0, 600000, &val)) {
+                fprintf(stderr, "invalid --warn1-sustain-ms\n");
+                return 2;
+            }
+            warn1_sustain_override = val;
+        } else if (strcmp(argv[i], "--ack-window-ms") == 0 && i + 1 < argc) {
+            if (!parse_long_strict(argv[++i], 10, 600000, &val)) {
+                fprintf(stderr, "invalid --ack-window-ms\n");
+                return 2;
+            }
+            ack_window_override = val;
+        } else if (strcmp(argv[i], "--warn2-sustain-ms") == 0 && i + 1 < argc) {
+            if (!parse_long_strict(argv[++i], 0, 600000, &val)) {
+                fprintf(stderr, "invalid --warn2-sustain-ms\n");
+                return 2;
+            }
+            warn2_sustain_override = val;
+        } else if (strcmp(argv[i], "--recovery-sustain-ms") == 0 && i + 1 < argc) {
+            if (!parse_long_strict(argv[++i], 0, 600000, &val)) {
+                fprintf(stderr, "invalid --recovery-sustain-ms\n");
+                return 2;
+            }
+            recovery_sustain_override = val;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             usage(argv[0]);
             return 0;
@@ -1113,6 +1142,18 @@ int main(int argc, char **argv) {
             cfg.warn1_sustain_ms = 0;
             cfg.ack_window_ms = 50;
             cfg.warn2_persist_ms = 5000;
+        }
+        if (warn1_sustain_override >= 0) {
+            cfg.warn1_sustain_ms = (uint64_t)warn1_sustain_override;
+        }
+        if (ack_window_override >= 0) {
+            cfg.ack_window_ms = (uint64_t)ack_window_override;
+        }
+        if (warn2_sustain_override >= 0) {
+            cfg.warn2_sustain_ms = (uint64_t)warn2_sustain_override;
+        }
+        if (recovery_sustain_override >= 0) {
+            cfg.recovery_sustain_ms = (uint64_t)recovery_sustain_override;
         }
         clawx_engine_init(&ctx->eng, &cfg);
     }

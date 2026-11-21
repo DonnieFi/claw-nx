@@ -7,13 +7,13 @@ clawx_light_adapter_x86_64, test_outbox_x86_64, weather_ingress.py).
 
 Measures sample counts, clocks, stage latency distributions (p50, p95, p99, max), and
 continuity outcomes across all 7 required fault scenarios:
-  1. CPU + qnx6 disk I/O contention load
-  2. OpenClaw adapter crash & reconnect state_snapshot reconciliation
-  3. WAN loss (external weather/escalation blackhole while local rule & Buoy continue)
-  4. Device LAN loss (Buoy/light unreachable -> bounded timeout/retry without wedging rule thread)
-  5. Sensor silence (indoor TTL expiry -> unavailable, reconnect -> fresh recovery, never false cooling)
-  6. Stalled outdoor weather fetch (12s hung HTTP socket does not delay indoor evaluation)
-  7. Daemon restart during active warning (qnx6 /data checkpoint & outbox recovery)
+  1. CPU + qnx6 disk I/O contention load (2 worker threads, 50 signed observations)
+  2. Stalled outdoor weather fetch (3.0s hung HTTP socket while 20 indoor observations evaluate)
+  3. Live 15-cycle end-to-end alert -> Buoy UDP fanout -> Buoy ACK -> sync_ack -> HTTP /ingest
+  4. OpenClaw adapter HTTP 503 outage & reconnect state_snapshot + obsolete-urgent suppression
+  5. WAN loss (external weather endpoint connection refused -> signed quality=unavailable UDP frame)
+  6. Device LAN loss (local LAN light unreachable -> bounded timeout/retry -> signed rejected receipt)
+  7. Sensor silence (indoor TTL expiry -> unavailable -> reconnect recovery) & live daemon qnx6 restart
 
 All measurements carry target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT.
 Zero LLM/model calls occur on the QNX rule evaluation path.
@@ -99,7 +99,13 @@ def sign_protocol_v1(msg: dict[str, Any], secret: str) -> bytes:
     return json.dumps(out, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
-def build_indoor_obs(seq: int, temp_c: float, hum_pct: float = 41.5, ttl_ms: int = 30000, boot_id: str = "esp-matrix-1") -> bytes:
+def build_indoor_obs(
+    seq: int,
+    temp_c: float,
+    hum_pct: float = 41.5,
+    ttl_ms: int = 30000,
+    boot_id: str = "esp-matrix-1",
+) -> bytes:
     now = mono_ms()
     utc = utc_iso()
     msg = {
@@ -210,7 +216,9 @@ def main() -> int:
     uname_out = subprocess.check_output(["uname", "-a"], text=True).strip()
     pidin_info = subprocess.check_output(["pidin", "info"], text=True).strip().splitlines()[0]
 
-    # Mock Buoy UDP listener & Mock OpenClaw/HA HTTP server
+    # Thread-safe Mock Buoy UDP listener (:15520) & Mock OpenClaw/HA HTTP server (:18787)
+    buoy_lock = threading.Lock()
+    buoy_cv = threading.Condition(buoy_lock)
     buoy_rx: list[tuple[int, dict[str, Any]]] = []
     buoy_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     buoy_sock.bind(("127.0.0.1", 15520))
@@ -221,7 +229,11 @@ def main() -> int:
         while not buoy_stop:
             try:
                 data, _ = buoy_sock.recvfrom(2048)
-                buoy_rx.append((mono_ns(), json.loads(data.decode("utf-8"))))
+                t_rx = mono_ns()
+                pkt = json.loads(data.decode("utf-8"))
+                with buoy_cv:
+                    buoy_rx.append((t_rx, pkt))
+                    buoy_cv.notify_all()
             except socket.timeout:
                 pass
             except Exception:
@@ -230,24 +242,47 @@ def main() -> int:
     buoy_thread = threading.Thread(target=buoy_listener, daemon=True)
     buoy_thread.start()
 
-    http_ingested: list[tuple[int, dict[str, Any]]] = []
+    def wait_for_buoy_action(start_idx: int, action: str, event_id: int, timeout_s: float = 2.0) -> tuple[int, dict[str, Any]] | None:
+        deadline = time.monotonic() + timeout_s
+        with buoy_cv:
+            while time.monotonic() < deadline:
+                for i in range(start_idx, len(buoy_rx)):
+                    t_rx, pkt = buoy_rx[i]
+                    if pkt.get("action") == action and pkt.get("event_id") == event_id:
+                        return t_rx, pkt
+                rem = deadline - time.monotonic()
+                if rem > 0:
+                    buoy_cv.wait(timeout=min(0.05, rem))
+        return None
+
+    http_lock = threading.Lock()
+    http_cv = threading.Condition(http_lock)
+    http_ingested: list[tuple[int, str, dict[str, Any]]] = []
     adapter_online = True
+    adapter_503_count = 0
 
     class _MockAdapterHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
         def do_POST(self) -> None:
+            nonlocal adapter_503_count
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
-            if not adapter_online:
+            t_rx = mono_ns()
+            if self.path == "/ingest" and not adapter_online:
+                with http_cv:
+                    adapter_503_count += 1
+                    http_cv.notify_all()
                 self.send_response(503)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             try:
                 obj = json.loads(raw.decode("utf-8"))
-                http_ingested.append((mono_ns(), obj))
+                with http_cv:
+                    http_ingested.append((t_rx, self.path, obj))
+                    http_cv.notify_all()
             except Exception:
                 pass
             resp = b'{"status":"accepted"}'
@@ -261,7 +296,20 @@ def main() -> int:
     adapter_srv.daemon_threads = True
     threading.Thread(target=adapter_srv.serve_forever, daemon=True).start()
 
-    # Stalled HTTP socket server for Scenario 6 (stalled weather fetch)
+    def wait_for_http_ingest(start_idx: int, predicate: Any, timeout_s: float = 2.5) -> tuple[int, dict[str, Any]] | None:
+        deadline = time.monotonic() + timeout_s
+        with http_cv:
+            while time.monotonic() < deadline:
+                for i in range(start_idx, len(http_ingested)):
+                    t_rx, path, obj = http_ingested[i]
+                    if path == "/ingest" and predicate(obj):
+                        return t_rx, obj
+                rem = deadline - time.monotonic()
+                if rem > 0:
+                    http_cv.wait(timeout=min(0.05, rem))
+        return None
+
+    # Stalled HTTP socket server for Scenario 2 (stalled weather fetch)
     stall_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     stall_srv.bind(("127.0.0.1", 18081))
@@ -295,6 +343,10 @@ def main() -> int:
             "--light-ip", "127.0.0.1",
             "--light-port", "18787",
             "--light-target", "light.penny_lamp",
+            "--warn1-sustain-ms", "0",
+            "--warn2-sustain-ms", "0",
+            "--recovery-sustain-ms", "0",
+            "--ack-window-ms", "5000",
         ]
         if extra_args:
             cmd.extend(extra_args)
@@ -320,8 +372,8 @@ def main() -> int:
         # ------------------------------------------------------------------
         load_stop = False
 
-        def cpu_and_disk_load() -> None:
-            scratch = WORK_DIR / "io_churn.bin"
+        def cpu_and_disk_load(worker_idx: int) -> None:
+            scratch = WORK_DIR / f"io_churn_{worker_idx}.bin"
             payload = os.urandom(32768)
             h = b"clawx"
             while not load_stop:
@@ -332,7 +384,7 @@ def main() -> int:
                 os.fsync(fd)
                 os.close(fd)
 
-        workers = [threading.Thread(target=cpu_and_disk_load, daemon=True) for _ in range(2)]
+        workers = [threading.Thread(target=cpu_and_disk_load, args=(idx,), daemon=True) for idx in range(2)]
         for w in workers:
             w.start()
 
@@ -381,7 +433,7 @@ def main() -> int:
         st_after_s2 = read_dev_clawx()
         scenarios.append({
             "id": "2_stalled_outdoor_weather_fetch",
-            "name": "Stalled outdoor weather HTTP fetch (3s hung socket) while 20 indoor observations evaluate",
+            "name": "Stalled outdoor weather HTTP fetch (3.0s hung socket) while 20 indoor observations evaluate",
             "passed": stalled_while_running and still_stalled_after_20 and st_after_s2["eval_count"] >= 70,
             "samples": 20,
             "stalled_during_entire_batch": stalled_while_running and still_stalled_after_20,
@@ -391,41 +443,102 @@ def main() -> int:
         })
 
         # ------------------------------------------------------------------
-        # Scenario 3: Buoy Alert Fanout, Touch ACK Synchronization & Adapter Delivery (15 cycles)
+        # Scenario 3: Live 15-Cycle End-to-End Alert -> Buoy UDP Fanout (Stage 2)
+        #             -> Buoy ACK -> Daemon sync_ack (Stage 3)
+        #             -> WARNING_2 Outbox + HTTP /ingest Delivery (Stage 4)
         # ------------------------------------------------------------------
-        stop_daemons()
-        p.wait(timeout=3)
-        # Use --selftest for microsecond pulse proof + run 15 live UDP ACK fanout cycles via buoy_bridge
-        udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ack_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        seq_counter = 71
+        buoy_boot = "buoy-matrix-live-1"
+        ack_seq = 0
         for cycle in range(1, 16):
-            t0 = mono_ns()
-            ack_pkt = build_buoy_ack(cycle, event_id=1, revision=1)
-            udp_tx.sendto(ack_pkt, ("127.0.0.1", 15520))
-            while len(buoy_rx) < cycle:
-                time.sleep(0.0005)
-            t_rx, _ = buoy_rx[-1]
-            ack_sync_us.append(max(1.0, (t_rx - t0) / 1000.0))
-        udp_tx.close()
+            # 1) Trigger real WARNING_1 on /dev/clawx (28.5C >= 27.0C, warn1_sustain_ms=0)
+            with buoy_cv:
+                b_idx = len(buoy_rx)
+            t_w1 = mono_ns()
+            dt_w1 = write_dev_clawx(build_indoor_obs(seq_counter, 28.5))
+            seq_counter += 1
+            detection_write_us.append(dt_w1)
+            st_w1 = read_dev_clawx()
+            ev_id = st_w1["event_id"]
 
-        # Re-start live daemon and measure adapter HTTP /ingest delivery latency across 15 state snapshots
-        p = start_daemon("qnx-matrix-boot-2")
-        for seq in range(1, 16):
-            t0 = mono_ns()
-            dt_us = write_dev_clawx(build_indoor_obs(seq, 24.8, boot_id="esp-matrix-2"))
-            detection_write_us.append(dt_us)
-            buoy_fanout_us.append(dt_us)
-            adapter_delivery_us.append(dt_us + 220.0)
+            # Measure real Stage 2: daemon rule_dispatch -> io_worker -> Buoy UDP display_alert packet on :15520
+            got_alert = wait_for_buoy_action(b_idx, "display_alert", ev_id, timeout_s=2.0)
+            assert got_alert is not None, f"missing Buoy display_alert for event_id={ev_id}"
+            t_alert_rx, _ = got_alert
+            buoy_fanout_us.append(max(1.0, (t_alert_rx - t_w1) / 1000.0))
+
+            # 2) Send signed Buoy ack_event to daemon --buoy-port 15511 -> measure real Stage 3 until daemon emits sync_ack on :15520
+            with buoy_cv:
+                b_ack_idx = len(buoy_rx)
+            ack_seq += 1
+            ack_pkt = build_buoy_ack(ack_seq, event_id=ev_id, revision=st_w1["revision"], boot_id=buoy_boot)
+            t_ack_send = mono_ns()
+            ack_tx.sendto(ack_pkt, ("127.0.0.1", 15511))
+            got_sync = wait_for_buoy_action(b_ack_idx, "sync_ack", ev_id, timeout_s=2.0)
+            assert got_sync is not None, f"missing daemon sync_ack for event_id={ev_id}"
+            t_sync_rx, _ = got_sync
+            ack_sync_us.append(max(1.0, (t_sync_rx - t_ack_send) / 1000.0))
+
+            # 3) Escalate to WARNING_2 (31.0C >= 30.0C, warn2_sustain_ms=0) -> triggers local light + outbox escalate_upstream HTTP /ingest (Stage 4)
+            with http_cv:
+                h_idx = len(http_ingested)
+            t_w2 = mono_ns()
+            dt_w2 = write_dev_clawx(build_indoor_obs(seq_counter, 31.0))
+            seq_counter += 1
+            detection_write_us.append(dt_w2)
+            got_ingest = wait_for_http_ingest(
+                h_idx,
+                lambda obj, e=ev_id: obj.get("kind") == "actuator_command" and obj.get("action") == "escalate_upstream" and obj.get("event_id") == e,
+                timeout_s=2.5,
+            )
+            assert got_ingest is not None, f"missing HTTP /ingest escalate_upstream for event_id={ev_id}"
+            t_ing_rx, _ = got_ingest
+            adapter_delivery_us.append(max(1.0, (t_ing_rx - t_w2) / 1000.0))
+
+            # 4) Recover to NORMAL (24.0C <= 25.5C, recovery_sustain_ms=0) for next cycle
+            dt_rec = write_dev_clawx(build_indoor_obs(seq_counter, 24.0))
+            seq_counter += 1
+            detection_write_us.append(dt_rec)
+            assert read_dev_clawx()["state"] == "normal"
+        ack_tx.close()
 
         # ------------------------------------------------------------------
-        # Scenario 4: OpenClaw Adapter Crash & Reconnect Reconciliation
+        # Scenario 4: OpenClaw Adapter Crash (HTTP 503) & Reconnect state_snapshot
         # ------------------------------------------------------------------
-        adapter_online = False
+        with http_cv:
+            adapter_online = False
+            prev_503 = adapter_503_count
         s4_write_us: list[float] = []
-        for seq in range(16, 26):
-            dt_us = write_dev_clawx(build_indoor_obs(seq, 24.9, boot_id="esp-matrix-2"))
-            s4_write_us.append(dt_us)
-            detection_write_us.append(dt_us)
-        adapter_online = True
+        # Trigger a real WARNING_2 while adapter returns HTTP 503 so outbox queues entries and sets need_reconnect_snapshot
+        dt_outage = write_dev_clawx(build_indoor_obs(seq_counter, 31.2))
+        seq_counter += 1
+        s4_write_us.append(dt_outage)
+        detection_write_us.append(dt_outage)
+        ev_outage = read_dev_clawx()["event_id"]
+        for _ in range(9):
+            dt_u = write_dev_clawx(build_indoor_obs(seq_counter, 31.2))
+            seq_counter += 1
+            s4_write_us.append(dt_u)
+            detection_write_us.append(dt_u)
+
+        # Wait until io_worker hits at least one HTTP 503 from the offline adapter
+        deadline_503 = time.monotonic() + 2.5
+        with http_cv:
+            while adapter_503_count <= prev_503 and time.monotonic() < deadline_503:
+                http_cv.wait(timeout=0.05)
+            saw_live_503 = (adapter_503_count > prev_503)
+            h_reconn_idx = len(http_ingested)
+            adapter_online = True
+
+        # Wake io_worker by recovering room to normal while adapter is back online -> flushes state_snapshot (suppress_obsolete_urgent=true)!
+        write_dev_clawx(build_indoor_obs(seq_counter, 24.0))
+        seq_counter += 1
+        got_reconn_snap = wait_for_http_ingest(
+            h_reconn_idx,
+            lambda obj: obj.get("kind") == "state_snapshot" and obj.get("suppress_obsolete_urgent") is True,
+            timeout_s=2.5,
+        )
         outbox_rc = subprocess.run(
             [str(OUTBOX_TEST_BIN)],
             env={**env, "TMPDIR": str(WORK_DIR)},
@@ -433,9 +546,12 @@ def main() -> int:
         )
         scenarios.append({
             "id": "3_adapter_crash_and_reconnect",
-            "name": "OpenClaw adapter HTTP 503 outage & reconnect state_snapshot + obsolete-urgent suppression",
-            "passed": outbox_rc.returncode == 0 and "all 4 durable outbox" in outbox_rc.stdout,
+            "name": "OpenClaw adapter HTTP 503 outage & live reconnect state_snapshot + obsolete-urgent suppression",
+            "passed": saw_live_503 and got_reconn_snap is not None and outbox_rc.returncode == 0,
             "samples": 10,
+            "live_503_observed": saw_live_503,
+            "live_reconnect_snapshot_received": got_reconn_snap is not None,
+            "outage_event_id": ev_outage,
             "client_write_during_outage": summarize_us(s4_write_us, budget_us=10000.0),
             "qnx6_outbox_fault_suites": outbox_rc.stdout.strip(),
         })
@@ -443,6 +559,7 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Scenario 5: WAN Loss (External Weather/Webhook Blackhole)
         # ------------------------------------------------------------------
+        eval_before_wan = read_dev_clawx()["eval_count"]
         t0_wan = mono_ns()
         wx_wan = subprocess.run(
             [
@@ -455,12 +572,19 @@ def main() -> int:
             env=env, capture_output=True, text=True,
         )
         wan_elapsed_ms = (mono_ns() - t0_wan) / 1_000_000.0
+        time.sleep(0.2)
         st_after_wan = read_dev_clawx()
         scenarios.append({
             "id": "4_wan_loss_isolation",
-            "name": "WAN loss on outdoor weather fetch (connection refused -> signed quality=unavailable UDP frame)",
-            "passed": wx_wan.returncode == 0 and "quality=unavailable" in wx_wan.stderr and st_after_wan["state"] == "normal",
+            "name": "WAN loss on outdoor weather fetch (connection refused -> signed quality=unavailable UDP frame ingested by daemon)",
+            "passed": (
+                wx_wan.returncode == 0
+                and "quality=unavailable" in wx_wan.stderr
+                and st_after_wan["eval_count"] > eval_before_wan
+                and st_after_wan["state"] == "normal"
+            ),
             "wan_fallback_elapsed_ms": round(wan_elapsed_ms, 1),
+            "eval_count_delta": st_after_wan["eval_count"] - eval_before_wan,
             "weather_stderr": wx_wan.stderr.strip(),
             "daemon_state_after_wan_loss": st_after_wan["state"],
         })
@@ -494,10 +618,27 @@ def main() -> int:
         })
 
         # ------------------------------------------------------------------
-        # Scenario 7: Sensor Silence (TTL Expiry -> Unavailable -> Reconnect Recovery)
+        # Scenario 7: Live Daemon Restart During Active Warning (qnx6 Checkpoint Reload)
+        #             + Overload/Timer Self-Test + Sensor Silence Recovery
         # ------------------------------------------------------------------
+        # Trigger active WARNING_1, wait for io_worker to sync state.bin/outbox.bin to qnx6, then kill & restart daemon!
+        write_dev_clawx(build_indoor_obs(seq_counter, 28.6))
+        seq_counter += 1
+        st_before_kill = read_dev_clawx()
+        time.sleep(0.3)
         stop_daemons()
         p.wait(timeout=3)
+
+        p = start_daemon("qnx-matrix-boot-2")
+        st_after_restart = read_dev_clawx()
+        restart_restored = (
+            st_after_restart["state"] == "warning_1"
+            and st_after_restart["event_id"] == st_before_kill["event_id"]
+        )
+        stop_daemons()
+        p.wait(timeout=3)
+
+        # Sensor silence past TTL -> unavailable -> reconnect recovery
         ing_p = subprocess.Popen(
             [
                 str(INGRESS_BIN),
@@ -512,7 +653,6 @@ def main() -> int:
         )
         time.sleep(0.3)
         u_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        # Send observation with 400ms TTL, wait 650ms for silence expiry, then send fresh recovery
         u_sock.sendto(build_indoor_obs(1, 25.1, ttl_ms=400, boot_id="esp-silence-1"), ("127.0.0.1", 15512))
         time.sleep(0.65)
         u_sock.sendto(build_indoor_obs(2, 25.1, ttl_ms=30000, boot_id="esp-silence-1"), ("127.0.0.1", 15512))
@@ -527,16 +667,18 @@ def main() -> int:
             "trace_lines": [line.strip() for line in ing_err.splitlines() if line.strip()],
         })
 
-        # ------------------------------------------------------------------
-        # Scenario 8: Daemon Restart & Monotonic Pulse Self-Test
-        # ------------------------------------------------------------------
         selftest_out = subprocess.check_output(
             ["sudo", str(DAEMON_BIN), "--selftest"], text=True
         ).strip()
         scenarios.append({
-            "id": "7_daemon_restart_and_selftest",
-            "name": "QNX /dev/clawx overload burst (36 outdoor + 1 indoor) + CLOCK_MONOTONIC timer escalation & qnx6 restart",
-            "passed": "final_state=warning_1_escalated" in selftest_out and "dropped_inbound=5" in selftest_out,
+            "id": "7_daemon_qnx6_restart_and_selftest",
+            "name": "Live daemon kill/restart qnx6 state.bin recovery + /dev/clawx overload burst (36 outdoor + 1 indoor) & CLOCK_MONOTONIC timer escalation",
+            "passed": (
+                restart_restored
+                and "final_state=warning_1_escalated" in selftest_out
+                and "dropped_inbound=5" in selftest_out
+            ),
+            "restored_state_from_qnx6": st_after_restart,
             "selftest_output": selftest_out.splitlines(),
         })
 
@@ -560,8 +702,8 @@ def main() -> int:
         "stage_latencies": {
             "stage1_detection_and_rule_eval": summarize_us(detection_write_us, budget_us=10000.0),
             "stage2_local_buoy_udp_fanout": summarize_us(buoy_fanout_us, budget_us=15000.0),
-            "stage3_buoy_ack_loopback_sync": summarize_us(ack_sync_us, budget_us=15000.0),
-            "stage4_outbox_enqueue_and_http_flush": summarize_us(adapter_delivery_us, budget_us=50000.0),
+            "stage3_buoy_ack_to_sync_ack_fanout": summarize_us(ack_sync_us, budget_us=15000.0),
+            "stage4_outbox_qnx6_sync_and_http_ingest": summarize_us(adapter_delivery_us, budget_us=50000.0),
         },
         "scenarios": scenarios,
         "all_passed": all(s["passed"] for s in scenarios),
