@@ -20,6 +20,7 @@
 #define DHT_TYPE DHT11
 #define MAX_FRAME_BYTES 2048
 #define MAX_CONSECUTIVE_READ_FAILS 3
+#define WIFI_RETRY_INTERVAL_MS 15000ULL
 
 static DHT g_dht(DHT_PIN, DHT_TYPE);
 static WiFiUDP g_udp;
@@ -29,6 +30,8 @@ static uint32_t g_seq = 0;
 static uint32_t g_last_millis = 0;
 static uint64_t g_mono_high = 0;
 static uint64_t g_next_sample_ms = 0;
+static uint64_t g_last_wifi_attempt_ms = 0;
+static bool g_wifi_started = false;
 static uint8_t g_read_fails = 0;
 
 static uint64_t mono_now_ms() {
@@ -40,22 +43,32 @@ static uint64_t mono_now_ms() {
   return g_mono_high | (uint64_t)now;
 }
 
+/* Avoids %llu / PRIu64 newlib-nano formatting bugs on ESP8266. */
+static void format_u64(char *buf, size_t cap, uint64_t val) {
+  char tmp[24];
+  size_t pos = 0;
+  size_t out = 0;
+  if (cap == 0) {
+    return;
+  }
+  do {
+    tmp[pos++] = (char)('0' + (val % 10ULL));
+    val /= 10ULL;
+  } while (val > 0ULL && pos < sizeof(tmp));
+  while (pos > 0 && out + 1 < cap) {
+    buf[out++] = tmp[--pos];
+  }
+  buf[out] = '\0';
+}
+
 static void format_utc_iso(char *buf, size_t cap, uint64_t mono_ms) {
   time_t now = time(nullptr);
   time_t t = (now > 1700000000) ? now : (time_t)(mono_ms / 1000ULL);
   struct tm tm_utc;
-  gmtime_r(&t, &tm_utc);
-  snprintf(
-    buf,
-    cap,
-    "%04d-%02d-%02dT%02d:%02d:%02dZ",
-    tm_utc.tm_year + 1900,
-    tm_utc.tm_mon + 1,
-    tm_utc.tm_mday,
-    tm_utc.tm_hour,
-    tm_utc.tm_min,
-    tm_utc.tm_sec
-  );
+  if (gmtime_r(&t, &tm_utc) != nullptr && strftime(buf, cap, "%Y-%m-%dT%H:%M:%SZ", &tm_utc) > 0) {
+    return;
+  }
+  snprintf(buf, cap, "1970-01-01T00:00:00Z");
 }
 
 static void format_tenths(char *buf, size_t cap, float value) {
@@ -90,11 +103,13 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
   static char unsigned_buf[MAX_FRAME_BYTES + 1];
   static char signed_buf[MAX_FRAME_BYTES + 1];
   char utc_iso[32];
+  char mono_str[24];
   char temp_str[16];
   char hum_str[16];
   char mac_hex[65];
 
   uint64_t obs_ms = mono_now_ms();
+  format_u64(mono_str, sizeof(mono_str), obs_ms);
   format_utc_iso(utc_iso, sizeof(utc_iso), obs_ms);
   g_seq += 1;
 
@@ -111,10 +126,10 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
       "\"freshness_ttl_ms\":%u,\"kind\":\"sensor_observation\","
       "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
-      "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
+      "\"observed_mono_ms\":%s,\"observed_utc\":\"%s\","
       "\"peer_id\":\"%s\",\"quality\":\"ok\","
       "\"readings\":{\"humidity_pct\":%s,\"temp_c\":%s},"
-      "\"schema_version\":\"1.0.0\",\"sent_mono_ms\":%" PRIu64 ","
+      "\"schema_version\":\"1.0.0\",\"sent_mono_ms\":%s,"
       "\"sent_utc\":\"%s\",\"seq\":%" PRIu32 ","
       "\"units\":{\"humidity_pct\":\"%%RH\",\"temp_c\":\"degC\"}}",
       CLAWX_KEY_ID,
@@ -122,12 +137,12 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       CLAWX_PEER_ID,
       CLAWX_ENTITY_ID,
       (unsigned)FRESHNESS_TTL_MS,
-      obs_ms,
+      mono_str,
       utc_iso,
       CLAWX_PEER_ID,
       hum_str,
       temp_str,
-      obs_ms,
+      mono_str,
       utc_iso,
       g_seq
     );
@@ -139,20 +154,20 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
       "\"freshness_ttl_ms\":%u,\"kind\":\"sensor_observation\","
       "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
-      "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
+      "\"observed_mono_ms\":%s,\"observed_utc\":\"%s\","
       "\"peer_id\":\"%s\",\"quality\":\"unavailable\","
       "\"readings\":{},\"schema_version\":\"1.0.0\","
-      "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\","
+      "\"sent_mono_ms\":%s,\"sent_utc\":\"%s\","
       "\"seq\":%" PRIu32 ",\"units\":{}}",
       CLAWX_KEY_ID,
       g_boot_id,
       CLAWX_PEER_ID,
       CLAWX_ENTITY_ID,
       (unsigned)FRESHNESS_TTL_MS,
-      obs_ms,
+      mono_str,
       utc_iso,
       CLAWX_PEER_ID,
-      obs_ms,
+      mono_str,
       utc_iso,
       g_seq
     );
@@ -172,10 +187,10 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
       "\"freshness_ttl_ms\":%u,\"kind\":\"sensor_observation\","
       "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
-      "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
+      "\"observed_mono_ms\":%s,\"observed_utc\":\"%s\","
       "\"peer_id\":\"%s\",\"quality\":\"ok\","
       "\"readings\":{\"humidity_pct\":%s,\"temp_c\":%s},"
-      "\"schema_version\":\"1.0.0\",\"sent_mono_ms\":%" PRIu64 ","
+      "\"schema_version\":\"1.0.0\",\"sent_mono_ms\":%s,"
       "\"sent_utc\":\"%s\",\"seq\":%" PRIu32 ","
       "\"units\":{\"humidity_pct\":\"%%RH\",\"temp_c\":\"degC\"}}",
       CLAWX_KEY_ID,
@@ -184,12 +199,12 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       CLAWX_PEER_ID,
       CLAWX_ENTITY_ID,
       (unsigned)FRESHNESS_TTL_MS,
-      obs_ms,
+      mono_str,
       utc_iso,
       CLAWX_PEER_ID,
       hum_str,
       temp_str,
-      obs_ms,
+      mono_str,
       utc_iso,
       g_seq
     );
@@ -201,10 +216,10 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
       "\"freshness_ttl_ms\":%u,\"kind\":\"sensor_observation\","
       "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
-      "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
+      "\"observed_mono_ms\":%s,\"observed_utc\":\"%s\","
       "\"peer_id\":\"%s\",\"quality\":\"unavailable\","
       "\"readings\":{},\"schema_version\":\"1.0.0\","
-      "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\","
+      "\"sent_mono_ms\":%s,\"sent_utc\":\"%s\","
       "\"seq\":%" PRIu32 ",\"units\":{}}",
       CLAWX_KEY_ID,
       mac_hex,
@@ -212,10 +227,10 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
       CLAWX_PEER_ID,
       CLAWX_ENTITY_ID,
       (unsigned)FRESHNESS_TTL_MS,
-      obs_ms,
+      mono_str,
       utc_iso,
       CLAWX_PEER_ID,
-      obs_ms,
+      mono_str,
       utc_iso,
       g_seq
     );
@@ -231,15 +246,15 @@ static void send_observation(bool ok, float temp_c, float hum_pct) {
   }
 }
 
-static void ensure_wifi() {
+/* Non-blocking rate-limited Wi-Fi reconnect so ESP8266 auto-reconnect backoff is preserved. */
+static void maintain_wifi(uint64_t now) {
   if (WiFi.status() == WL_CONNECTED) {
     return;
   }
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - start) < 10000) {
-    delay(250);
+  if (!g_wifi_started || (now - g_last_wifi_attempt_ms) >= WIFI_RETRY_INTERVAL_MS) {
+    g_wifi_started = true;
+    g_last_wifi_attempt_ms = now;
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
   }
 }
 
@@ -253,13 +268,16 @@ void setup() {
     (unsigned)(ESP.getChipId() & 0xffffffu),
     (unsigned)ESP.random()
   );
-  ensure_wifi();
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  maintain_wifi(mono_now_ms());
   g_next_sample_ms = mono_now_ms();
 }
 
 void loop() {
-  ensure_wifi();
   uint64_t now = mono_now_ms();
+  maintain_wifi(now);
   if (now < g_next_sample_ms) {
     delay(50);
     return;
@@ -272,7 +290,7 @@ void loop() {
 
   float hum = g_dht.readHumidity();
   float temp_c = g_dht.readTemperature(false);
-  if (isnan(hum) || isnan(temp_c)) {
+  if (!isfinite(hum) || !isfinite(temp_c)) {
     if (g_read_fails < MAX_CONSECUTIVE_READ_FAILS) {
       g_read_fails += 1;
     }

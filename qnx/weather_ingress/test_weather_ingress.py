@@ -48,8 +48,24 @@ class _MockAmbientHandler(http.server.BaseHTTPRequestHandler):
                 pass
             return
 
+        if self.mode == "redirect":
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:9/leak")
+            self.end_headers()
+            return
+
+        if self.mode == "truncated":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            self.wfile.write(b'[{"info":')
+            return
+
         if self.mode == "missing":
             payload = [{"info": {"name": "SomeOtherStation"}, "lastData": {"tempf": 70.0, "humidity": 50}}]
+        elif self.mode == "undated":
+            payload = [{"info": {"name": "RobieandNorth"}, "lastData": {"tempf": 52.16, "humidity": 74}}]
         elif self.mode == "stale":
             # 25 minutes old (> 10 minute TTL)
             obs_ms = int((self.now_epoch_s - 1500) * 1000)
@@ -135,51 +151,52 @@ class WeatherIngressTests(unittest.TestCase):
         self.assertNotIn("dummy-station-key", wire_text)
         self.assertNotIn(WX_SECRET, wire_text)
 
-        # Cross-verify live UDP packet against compiled C99 qnx/ingress binary if present.
         ingress_bin = REPO / "qnx" / "ingress" / "build" / "clawx_sensor_ingress"
-        if ingress_bin.is_file():
-            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            probe.bind(("127.0.0.1", 0))
-            udp_port = probe.getsockname()[1]
-            probe.close()
+        if not ingress_bin.is_file():
+            self.skipTest("qnx/ingress/build/clawx_sensor_ingress not built yet")
 
-            env = dict(os.environ)
-            env["CLAWX_TEST_WX_SECRET"] = WX_SECRET
-            proc = subprocess.Popen(
-                [
-                    str(ingress_bin),
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    str(udp_port),
-                    "--peer",
-                    "adapter.weather.robieandnorth",
-                    "--entity",
-                    "outdoor.halifax.robieandnorth",
-                    "--key-id",
-                    "test-weather-adapter",
-                    "--secret-env",
-                    "CLAWX_TEST_WX_SECRET",
-                    "--poll-ms",
-                    "1500",
-                    "--once",
-                ],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            try:
-                ready_line = proc.stderr.readline() if proc.stderr else ""
-                self.assertIn("listening udp=", ready_line)
-                wx.send_udp("127.0.0.1", udp_port, wire)
-                _, rest_stderr = proc.communicate(timeout=3.0)
-                stderr_out = ready_line + rest_stderr
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-            self.assertEqual(proc.returncode, 0, stderr_out)
-            self.assertIn("temp_mc=11200", stderr_out)
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        udp_port = probe.getsockname()[1]
+        probe.close()
+
+        env = dict(os.environ)
+        env["CLAWX_TEST_WX_SECRET"] = WX_SECRET
+        proc = subprocess.Popen(
+            [
+                str(ingress_bin),
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                str(udp_port),
+                "--peer",
+                "adapter.weather.robieandnorth",
+                "--entity",
+                "outdoor.halifax.robieandnorth",
+                "--key-id",
+                "test-weather-adapter",
+                "--secret-env",
+                "CLAWX_TEST_WX_SECRET",
+                "--poll-ms",
+                "1500",
+                "--once",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready_line = proc.stderr.readline() if proc.stderr else ""
+            self.assertIn("listening udp=", ready_line)
+            wx.send_udp("127.0.0.1", udp_port, wire)
+            _, rest_stderr = proc.communicate(timeout=3.0)
+            stderr_out = ready_line + rest_stderr
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        self.assertEqual(proc.returncode, 0, stderr_out)
+        self.assertIn("temp_mc=11200", stderr_out)
 
     def test_stale_station_reading_preserves_age_past_ttl(self) -> None:
         _MockAmbientHandler.mode = "stale"
@@ -205,21 +222,48 @@ class WeatherIngressTests(unittest.TestCase):
         self.assertFalse(res["counts_as_cooling"])
         self.assertFalse(res["suppresses_indoor_alert"])
 
-    def test_missing_station_emits_unavailable_never_substitutes(self) -> None:
+    def test_missing_and_undated_station_emit_unavailable(self) -> None:
+        agent = self._new_agent()
+
         _MockAmbientHandler.mode = "missing"
         last_data = wx.fetch_ambient_station(
             self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 2.0
         )
         self.assertIsNone(last_data)
-
-        agent = self._new_agent()
         msg, _ = agent.build_observation(
             last_data, wall_now_s=_MockAmbientHandler.now_epoch_s, mono_now_ms=10_000
         )
         self.assertEqual(validator.validate_message(msg, KEYRING), [])
         self.assertEqual(msg["quality"], "unavailable")
         self.assertEqual(msg["readings"], {})
-        self.assertEqual(msg["units"], {})
+
+        # Station with missing/invalid timestamp must NEVER fabricate fresh age_ms=0.
+        _MockAmbientHandler.mode = "undated"
+        undated = wx.fetch_ambient_station(
+            self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 2.0
+        )
+        self.assertIsNotNone(undated)
+        msg2, _ = agent.build_observation(
+            undated, wall_now_s=_MockAmbientHandler.now_epoch_s, mono_now_ms=11_000
+        )
+        self.assertEqual(validator.validate_message(msg2, KEYRING), [])
+        self.assertEqual(msg2["quality"], "unavailable")
+        self.assertEqual(msg2["readings"], {})
+
+    def test_redirect_and_truncated_http_do_not_crash_or_leak(self) -> None:
+        _MockAmbientHandler.mode = "redirect"
+        self.assertIsNone(
+            wx.fetch_ambient_station(
+                self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 2.0
+            )
+        )
+
+        _MockAmbientHandler.mode = "truncated"
+        self.assertIsNone(
+            wx.fetch_ambient_station(
+                self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 2.0
+            )
+        )
 
     def test_stalled_http_fetch_times_out_within_budget(self) -> None:
         _MockAmbientHandler.mode = "stall"

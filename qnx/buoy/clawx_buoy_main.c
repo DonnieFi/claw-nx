@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -30,7 +31,8 @@
 #define DEFAULT_POLL_MS       250
 
 #if defined(__QNX__)
-#define BUOY_QNX_PRIORITY 12
+/* Network I/O worker stays at default priority 10 (strictly below rule/timer threads in pxl.13). */
+#define BUOY_QNX_PRIORITY 10
 #define SLOG_CODE_BUOY    200U
 static slog2_buffer_t g_slog_buf = NULL;
 #endif
@@ -40,6 +42,21 @@ static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int sig) {
     (void)sig;
     g_stop = 1;
+}
+
+static bool parse_long_strict(const char *s, long min_val, long max_val, long *out) {
+    char *end = NULL;
+    long v;
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < min_val || v > max_val) {
+        return false;
+    }
+    *out = v;
+    return true;
 }
 
 static uint64_t mono_now_ms(void) {
@@ -83,7 +100,7 @@ static bool parse_buoy_spec(const char *spec, buoy_spec_t *out) {
     char *parts[6];
     char *p;
     int count = 0;
-    unsigned long port;
+    long port = 0;
 
     if (!spec || strlen(spec) >= sizeof(copy)) {
         return false;
@@ -101,8 +118,7 @@ static bool parse_buoy_spec(const char *spec, buoy_spec_t *out) {
     if (count != 6 || p != NULL) {
         return false;
     }
-    port = strtoul(parts[4], NULL, 10);
-    if (port == 0 || port > 65535UL) {
+    if (!parse_long_strict(parts[4], 1, 65535, &port)) {
         return false;
     }
     snprintf(out->peer_id, sizeof(out->peer_id), "%s", parts[0]);
@@ -136,18 +152,19 @@ int main(int argc, char **argv) {
     clawx_qnx_signer_t signer;
     clawx_buoy_hub_t hub;
     clawx_engine_t eng;
+    struct sigaction sa;
     uint16_t bound_port = 0;
     int sock_fd;
     int i;
     size_t s;
-    char msg[192];
+    char msg[256];
 
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
             bind_ip = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-            unsigned long p = strtoul(argv[++i], NULL, 10);
-            if (p == 0 || p > 65535UL) {
+            long p = 0;
+            if (!parse_long_strict(argv[++i], 1, 65535, &p)) {
                 fprintf(stderr, "invalid --port\n");
                 return 2;
             }
@@ -163,8 +180,8 @@ int main(int argc, char **argv) {
             }
             spec_count++;
         } else if (strcmp(argv[i], "--poll-ms") == 0 && i + 1 < argc) {
-            long pm = strtol(argv[++i], NULL, 10);
-            if (pm < 10 || pm > 5000) {
+            long pm = 0;
+            if (!parse_long_strict(argv[++i], 10, 5000, &pm)) {
                 fprintf(stderr, "invalid --poll-ms\n");
                 return 2;
             }
@@ -218,10 +235,6 @@ int main(int argc, char **argv) {
     {
         struct sched_param sp;
         slog2_buffer_set_config_t scfg;
-        memset(&sp, 0, sizeof(sp));
-        sp.sched_priority = BUOY_QNX_PRIORITY;
-        (void)sched_setparam(0, &sp);
-
         memset(&scfg, 0, sizeof(scfg));
         scfg.buffer_set_name = "clawx_buoy";
         scfg.num_buffers = 1;
@@ -229,11 +242,22 @@ int main(int argc, char **argv) {
         scfg.buffer_config[0].buffer_name = "lan";
         scfg.buffer_config[0].num_pages = 1;
         (void)slog2_register(&scfg, &g_slog_buf, 0);
+
+        memset(&sp, 0, sizeof(sp));
+        sp.sched_priority = BUOY_QNX_PRIORITY;
+        if (sched_setparam(0, &sp) != 0) {
+            snprintf(msg, sizeof(msg), "sched_setparam(prio=%d) failed: %s", BUOY_QNX_PRIORITY, strerror(errno));
+            log_buoy("WARN", 0, msg);
+        }
     }
 #endif
 
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
 
     clawx_engine_init(&eng, NULL);
     sock_fd = clawx_udp_bind(bind_ip, port, &bound_port);
@@ -246,16 +270,38 @@ int main(int argc, char **argv) {
     log_buoy("INFO", 0, msg);
 
     while (!g_stop) {
+        struct pollfd pfd;
         clawx_output_t out;
         clawx_buoy_inbound_t inbound;
         clawx_buoy_status_t st;
         char utc[32];
+        int ready;
         int rc;
 
-        utc_now_iso(utc, sizeof(utc));
-        rc = clawx_buoy_poll_step(sock_fd, poll_ms, &hub, &eng, mono_now_ms(), utc, &out, &inbound, &st);
-        if (rc < 0) {
+        pfd.fd = sock_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        ready = poll(&pfd, 1, poll_ms);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             fprintf(stderr, "poll error: %s\n", strerror(errno));
+            close(sock_fd);
+            return 1;
+        }
+        if (ready == 0) {
+            if (run_once) {
+                break;
+            }
+            continue;
+        }
+
+        /* Sample clocks AFTER poll() wakes so sync_ack replies carry fresh timestamps. */
+        utc_now_iso(utc, sizeof(utc));
+        rc = clawx_buoy_poll_step(sock_fd, 0, &hub, &eng, mono_now_ms(), utc, &out, &inbound, &st);
+        if (rc < 0) {
+            fprintf(stderr, "buoy recv error: %s\n", strerror(errno));
             close(sock_fd);
             return 1;
         }

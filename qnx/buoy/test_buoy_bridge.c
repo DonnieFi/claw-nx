@@ -256,17 +256,29 @@ static void test_two_buoy_offline_alert_and_ack_fanout(void) {
     assert(strstr(pkt, "\"action\":\"sync_ack\"") != NULL);
     assert(strstr(pkt, "\"revision\":2") != NULL);
 
-    /* 4. Duplicate ack (seq=1) rejected at replay layer, bad reboot (seq=3) rejected, second Buoy late ack dropped */
+    /* 4. Duplicate ack (seq=1) rejected at replay layer, duplicate receipt rejected,
+     *    fresh reboot seq=3 accepted (1st UDP drop tolerant), second Buoy late ack dropped */
     send_udp(hub_port, msg, (size_t)len);
     assert(clawx_buoy_poll_step(hub_fd, 200, &hub, &eng, 12050, "2026-11-20T12:00:12Z", &out, &in, &st) == 1);
     assert(st == CLAWX_BUOY_ERR_REPLAY);
 
+    /* Duplicate command_receipt with same receipt_id must NOT double-increment applied_count */
+    len = clawx_buoy_format_receipt(
+        msg, sizeof(msg), &hub.buoys[0], "rcpt-o-1", "cmd-ev1-rev1-buoy.office.1-display_alert",
+        1, 1, "applied", 10040, "2026-11-20T12:00:10Z", "rendered_warning_1"
+    );
+    send_udp(hub_port, msg, (size_t)len);
+    assert(clawx_buoy_poll_step(hub_fd, 200, &hub, &eng, 12060, "2026-11-20T12:00:12Z", &out, &in, &st) == 1);
+    assert(st == CLAWX_BUOY_ERR_REPLAY);
+    assert(hub.buoys[0].applied_count == 1);
+
+    /* Fresh reboot boot_id with seq=3 (e.g. seq=1,2 lost over UDP) is accepted cleanly */
     len = clawx_buoy_format_ack(
-        msg, sizeof(msg), &hub.buoys[0], "ack-bad-reboot", 1, 2, "buoy-o-boot-2", 3, 12100, "2026-11-20T12:00:12Z"
+        msg, sizeof(msg), &hub.buoys[0], "ack-reboot-seq3", 1, 2, "buoy-o-boot-2", 3, 12100, "2026-11-20T12:00:12Z"
     );
     send_udp(hub_port, msg, (size_t)len);
     assert(clawx_buoy_poll_step(hub_fd, 200, &hub, &eng, 12110, "2026-11-20T12:00:12Z", &out, &in, &st) == 1);
-    assert(st == CLAWX_BUOY_ERR_REPLAY);
+    assert(st == CLAWX_BUOY_OK);
 
     len = clawx_buoy_format_ack(
         msg, sizeof(msg), &hub.buoys[1], "ack-ev1-kitchen-late", 1, 1, "buoy-k-boot-1", 1, 12200, "2026-11-20T12:00:12Z"
@@ -300,10 +312,68 @@ static void test_two_buoy_offline_alert_and_ack_fanout(void) {
     close(kitchen_fd);
 }
 
+static void test_unavailable_rev_floor_and_key_smuggling(void) {
+    clawx_buoy_hub_t hub;
+    clawx_action_t act;
+    clawx_buoy_inbound_t in;
+    char cmd_buf[CLAWX_BUOY_MAX_MSG_BYTES + 1];
+    char rcpt_buf[CLAWX_BUOY_MAX_MSG_BYTES + 1];
+    int len;
+
+    clawx_buoy_hub_init(&hub, &TEST_QNX);
+    assert(clawx_buoy_hub_add(&hub, "buoy.office.1", "buoy.office", "test-buoy-office", OFFICE_SECRET, "127.0.0.1", 41299));
+
+    /* NORMAL -> UNAVAILABLE emits action.revision=0 from engine; wire protocol must use revision >= 1. */
+    memset(&act, 0, sizeof(act));
+    act.kind = CLAWX_ACT_BUOY_UNAVAILABLE;
+    act.state = CLAWX_STATE_UNAVAILABLE;
+    act.event_id = 0;
+    act.revision = 0;
+    len = clawx_buoy_format_cmd(cmd_buf, sizeof(cmd_buf), &TEST_QNX, &hub.buoys[0], &act, 5000, "2026-11-20T12:00:05Z", NULL);
+    assert(len > 0);
+    assert(strstr(cmd_buf, "\"revision\":1") != NULL);
+    assert(clawx_buoy_verify_cmd(cmd_buf, (size_t)len, &TEST_QNX, "buoy.office.1", "buoy.office"));
+
+    /* Matching Buoy receipt with revision=1 and long command_id (>64 chars) parses cleanly. */
+    len = clawx_buoy_format_receipt(
+        rcpt_buf,
+        sizeof(rcpt_buf),
+        &hub.buoys[0],
+        "rcpt-unavail-1",
+        "cmd-ev0-rev1-buoy.office.1.long-room-name-display_unavailable",
+        0,
+        1,
+        "applied",
+        5020,
+        "2026-11-20T12:00:05Z",
+        "display_unavailable"
+    );
+    assert(len > 0);
+    assert(clawx_buoy_parse_inbound(&hub, rcpt_buf, (size_t)len, &in) == CLAWX_BUOY_OK);
+    assert(in.kind == CLAWX_BUOY_MSG_RECEIPT && in.revision == 1);
+
+    /* Nested params:{"target_device_id":"buoy.office.1"} must NOT fool top-level target check. */
+    {
+        static const char *smuggled =
+            "{\"action\":\"display_alert\",\"auth\":{\"key_id\":\"test-qnx-orchestrator\","
+            "\"mac\":\"0000000000000000000000000000000000000000000000000000000000000000\","
+            "\"scheme\":\"hmac-sha256\"},\"command_id\":\"cmd-1\",\"event_id\":1,"
+            "\"expires_mono_ms\":2000,\"expires_utc\":\"2026-11-20T12:00:02Z\","
+            "\"idempotency_key\":\"k1\",\"issued_mono_ms\":1000,\"issued_utc\":\"2026-11-20T12:00:01Z\","
+            "\"kind\":\"actuator_command\",\"locality\":\"local_lan\","
+            "\"params\":{\"target_device_id\":\"buoy.office.1\"},\"peer_id\":\"qnx.orchestrator\","
+            "\"revision\":1,\"schema_version\":\"1.0.0\",\"sent_mono_ms\":1000,"
+            "\"sent_utc\":\"2026-11-20T12:00:01Z\",\"target_device_id\":\"buoy.kitchen.1\","
+            "\"target_entity_id\":\"buoy.office\"}";
+        assert(!clawx_buoy_verify_cmd(smuggled, strlen(smuggled), &TEST_QNX, "buoy.office.1", "buoy.office"));
+    }
+}
+
 int main(void) {
     test_protocol_v1_buoy_fixture_parity();
     test_auth_spoof_replay_and_size_rejection();
     test_two_buoy_offline_alert_and_ack_fanout();
-    printf("qnx/buoy: all 3 Buoy coordinator & cross-Buoy ack test suites passed\n");
+    test_unavailable_rev_floor_and_key_smuggling();
+    printf("qnx/buoy: all 4 Buoy coordinator & cross-Buoy ack test suites passed\n");
     return 0;
 }

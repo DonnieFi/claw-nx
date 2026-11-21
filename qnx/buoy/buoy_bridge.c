@@ -21,19 +21,155 @@ static bool is_lower_hex(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
 }
 
-static bool extract_json_str(const char *json, const char *key, char *dst, size_t dst_cap) {
-    char needle[64];
-    const char *p;
-    size_t i = 0;
-
-    snprintf(needle, sizeof(needle), "\"%s\":\"", key);
-    p = strstr(json, needle);
-    if (!p) {
+static bool is_safe_json_token(const char *s) {
+    if (!s || s[0] == '\0') {
         return false;
     }
-    p += strlen(needle);
+    while (*s != '\0') {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x20 || c == '"' || c == '\\') {
+            return false;
+        }
+        s++;
+    }
+    return true;
+}
+
+static const char *skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    return p;
+}
+
+static const char *skip_json_string(const char *p) {
+    if (*p != '"') {
+        return NULL;
+    }
+    p++;
+    while (*p != '\0') {
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0') {
+                return NULL;
+            }
+            p++;
+            continue;
+        }
+        if (*p == '"') {
+            return p + 1;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static const char *skip_json_value(const char *p) {
+    int depth = 0;
+    p = skip_ws(p);
+    if (*p == '"') {
+        return skip_json_string(p);
+    }
+    if (*p == '{' || *p == '[') {
+        depth = 1;
+        p++;
+        while (*p != '\0' && depth > 0) {
+            if (*p == '"') {
+                p = skip_json_string(p);
+                if (!p) {
+                    return NULL;
+                }
+                continue;
+            }
+            if (*p == '{' || *p == '[') {
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                depth--;
+            }
+            p++;
+        }
+        return (depth == 0) ? p : NULL;
+    }
+    while (*p != '\0' && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+/* Depth-aware JSON object member lookup: matches key strictly at depth 1 of obj. */
+static const char *json_find_field(const char *obj, const char *key, const char **key_start_out) {
+    size_t key_len = strlen(key);
+    const char *p = skip_ws(obj);
+
+    if (*p != '{') {
+        return NULL;
+    }
+    p = skip_ws(p + 1);
+    while (*p != '\0' && *p != '}') {
+        const char *k_start;
+        const char *k_end;
+        size_t k_len;
+
+        if (*p != '"') {
+            return NULL;
+        }
+        k_start = p;
+        k_end = skip_json_string(p);
+        if (!k_end) {
+            return NULL;
+        }
+        k_len = (size_t)((k_end - 1) - (k_start + 1));
+
+        p = skip_ws(k_end);
+        if (*p != ':') {
+            return NULL;
+        }
+        p = skip_ws(p + 1);
+
+        if (k_len == key_len && memcmp(k_start + 1, key, key_len) == 0) {
+            if (key_start_out) {
+                *key_start_out = k_start;
+            }
+            return p;
+        }
+
+        p = skip_json_value(p);
+        if (!p) {
+            return NULL;
+        }
+        p = skip_ws(p);
+        if (*p == ',') {
+            p = skip_ws(p + 1);
+        } else if (*p != '}') {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static bool extract_json_str_in(const char *obj, const char *key, char *dst, size_t dst_cap) {
+    const char *p = json_find_field(obj, key, NULL);
+    size_t i = 0;
+
+    if (!p || *p != '"') {
+        return false;
+    }
+    p++;
     while (*p != '\0' && *p != '"') {
-        if (*p == '\\' || i + 1 >= dst_cap) {
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0' || i + 1 >= dst_cap) {
+                return false;
+            }
+            if (*p == '"' || *p == '\\' || *p == '/') {
+                dst[i++] = *p++;
+            } else {
+                return false;
+            }
+            continue;
+        }
+        if ((unsigned char)*p < 0x20 || i + 1 >= dst_cap) {
             return false;
         }
         dst[i++] = *p++;
@@ -45,24 +181,21 @@ static bool extract_json_str(const char *json, const char *key, char *dst, size_
     return i > 0;
 }
 
-static bool extract_json_u64(const char *json, const char *key, uint64_t *val) {
-    char needle[64];
-    const char *p;
+static bool extract_json_u64_in(const char *obj, const char *key, uint64_t *val) {
+    const char *p = json_find_field(obj, key, NULL);
     char *end = NULL;
     unsigned long long parsed;
 
-    snprintf(needle, sizeof(needle), "\"%s\":", key);
-    p = strstr(json, needle);
-    if (!p) {
-        return false;
-    }
-    p += strlen(needle);
-    if (*p < '0' || *p > '9') {
+    if (!p || *p < '0' || *p > '9') {
         return false;
     }
     errno = 0;
     parsed = strtoull(p, &end, 10);
-    if (errno != 0 || end == p || (*end != ',' && *end != '}')) {
+    if (errno != 0 || end == p) {
+        return false;
+    }
+    end = (char *)skip_ws(end);
+    if (*end != ',' && *end != '}') {
         return false;
     }
     *val = (uint64_t)parsed;
@@ -72,10 +205,12 @@ static bool extract_json_u64(const char *json, const char *key, uint64_t *val) {
 static bool verify_canonical_hmac(const char *frame, size_t frame_len, const char *secret) {
     char signing_buf[CLAWX_BUOY_MAX_MSG_BYTES + 1];
     char expected_hex[CLAWX_SHA256_HEX_LEN + 1];
-    const char *auth_start;
-    const char *auth_end;
-    const char *mac_marker;
+    const char *auth_obj;
+    const char *mac_key_start = NULL;
+    const char *mac_val;
     const char *mac_hex;
+    const char *remove_start;
+    const char *remove_end;
     size_t prefix_len;
     size_t suffix_offset;
     size_t suffix_len;
@@ -84,20 +219,17 @@ static bool verify_canonical_hmac(const char *frame, size_t frame_len, const cha
     if (frame_len == 0 || frame_len > CLAWX_BUOY_MAX_MSG_BYTES || !secret) {
         return false;
     }
-    auth_start = strstr(frame, "\"auth\":{");
-    if (!auth_start) {
+    auth_obj = json_find_field(frame, "auth", NULL);
+    if (!auth_obj || *auth_obj != '{') {
         return false;
     }
-    auth_end = strchr(auth_start, '}');
-    if (!auth_end) {
+    mac_val = json_find_field(auth_obj, "mac", &mac_key_start);
+    if (!mac_val || !mac_key_start || *mac_val != '"') {
         return false;
     }
-    mac_marker = strstr(auth_start, ",\"mac\":\"");
-    if (!mac_marker || mac_marker >= auth_end) {
-        return false;
-    }
-    mac_hex = mac_marker + 8;
-    if (mac_hex + CLAWX_SHA256_HEX_LEN >= auth_end || mac_hex[CLAWX_SHA256_HEX_LEN] != '"') {
+    mac_hex = mac_val + 1;
+    if ((size_t)(mac_hex - frame) + CLAWX_SHA256_HEX_LEN + 1 > frame_len ||
+        mac_hex[CLAWX_SHA256_HEX_LEN] != '"') {
         return false;
     }
     for (i = 0; i < CLAWX_SHA256_HEX_LEN; ++i) {
@@ -106,8 +238,18 @@ static bool verify_canonical_hmac(const char *frame, size_t frame_len, const cha
         }
     }
 
-    prefix_len = (size_t)(mac_marker - frame);
-    suffix_offset = (size_t)((mac_hex + CLAWX_SHA256_HEX_LEN + 1) - frame);
+    remove_start = mac_key_start;
+    remove_end = mac_hex + CLAWX_SHA256_HEX_LEN + 1;
+    if (remove_start > auth_obj && remove_start[-1] == ',') {
+        remove_start--;
+    } else if (*remove_end == ',') {
+        remove_end++;
+    } else {
+        return false;
+    }
+
+    prefix_len = (size_t)(remove_start - frame);
+    suffix_offset = (size_t)(remove_end - frame);
     suffix_len = frame_len - suffix_offset;
     if (prefix_len + suffix_len > CLAWX_BUOY_MAX_MSG_BYTES) {
         return false;
@@ -156,15 +298,17 @@ static bool is_buoy_action(clawx_action_kind_t kind) {
            kind == CLAWX_ACT_BUOY_PERSONALITY;
 }
 
-/* Pure UTC ISO-8601 offset helper (Howard Hinnant civil-days math; no TZ/mktime pitfalls). */
+/* Pure UTC ISO-8601 offset helper (Howard Hinnant civil-days math; rejects pre-1970 / overflow). */
 static void offset_utc_iso(const char *base_iso, uint64_t add_sec, char *out, size_t out_cap) {
     int y, m, d, H, M, S;
     int64_t days, z, era, yoe, doy, mp;
     uint64_t total_sec, rem_sec;
     unsigned doe;
 
-    if (!base_iso || sscanf(base_iso, "%d-%d-%dT%d:%d:%dZ", &y, &m, &d, &H, &M, &S) != 6) {
-        snprintf(out, out_cap, "%s", base_iso ? base_iso : "1970-01-01T00:00:15Z");
+    if (!base_iso || sscanf(base_iso, "%d-%d-%dT%d:%d:%dZ", &y, &m, &d, &H, &M, &S) != 6 ||
+        y < 1970 || y > 9998 || m < 1 || m > 12 || d < 1 || d > 31 ||
+        H < 0 || H > 23 || M < 0 || M > 59 || S < 0 || S > 59) {
+        snprintf(out, out_cap, "1970-01-01T00:00:15Z");
         return;
     }
     if (m <= 2) {
@@ -175,8 +319,13 @@ static void offset_utc_iso(const char *base_iso, uint64_t add_sec, char *out, si
     doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
     doe = (unsigned)(yoe * 365 + yoe / 4 - yoe / 100 + doy);
     days = era * 146097 + (int64_t)doe - 719468;
+    if (days < 0) {
+        snprintf(out, out_cap, "1970-01-01T00:00:15Z");
+        return;
+    }
 
-    total_sec = (uint64_t)(days * 86400 + H * 3600 + M * 60 + S) + add_sec;
+    total_sec = ((uint64_t)days * 86400ULL) + ((uint64_t)H * 3600ULL) +
+                ((uint64_t)M * 60ULL) + (uint64_t)S + add_sec;
     days = (int64_t)(total_sec / 86400ULL);
     rem_sec = total_sec % 86400ULL;
 
@@ -192,6 +341,9 @@ static void offset_utc_iso(const char *base_iso, uint64_t add_sec, char *out, si
     if (m <= 2) {
         y += 1;
     }
+    if (y > 9999) {
+        y = 9999;
+    }
     H = (int)(rem_sec / 3600ULL);
     M = (int)((rem_sec % 3600ULL) / 60ULL);
     S = (int)(rem_sec % 60ULL);
@@ -199,12 +351,12 @@ static void offset_utc_iso(const char *base_iso, uint64_t add_sec, char *out, si
         out,
         out_cap,
         "%04u-%02u-%02uT%02u:%02u:%02uZ",
-        (unsigned)(y & 0x3fff),
-        (unsigned)(m & 0x0f),
-        (unsigned)(d & 0x1f),
-        (unsigned)(H & 0x1f),
-        (unsigned)(M & 0x3f),
-        (unsigned)(S & 0x3f)
+        (unsigned)y,
+        (unsigned)m,
+        (unsigned)d,
+        (unsigned)H,
+        (unsigned)M,
+        (unsigned)S
     );
 }
 
@@ -229,7 +381,8 @@ bool clawx_buoy_hub_add(
 ) {
     clawx_buoy_peer_t *b;
     if (!hub || hub->buoy_count >= CLAWX_MAX_BUOYS ||
-        !peer_id || !entity_id || !key_id || !secret || !ip || port == 0) {
+        !is_safe_json_token(peer_id) || !is_safe_json_token(entity_id) ||
+        !is_safe_json_token(key_id) || !secret || !ip || port == 0) {
         return false;
     }
     b = &hub->buoys[hub->buoy_count++];
@@ -255,25 +408,33 @@ int clawx_buoy_format_cmd(
 ) {
     char unsigned_msg[CLAWX_BUOY_MAX_MSG_BYTES + 1];
     char mac_hex[CLAWX_SHA256_HEX_LEN + 1];
-    char cmd_id[96];
+    char cmd_id[112];
     char idem_key[128];
     char params_json[256];
     char computed_exp_utc[32];
     const char *act_name = NULL;
     const char *exp_utc_use;
+    uint32_t wire_rev;
     uint64_t expires_ms = now_ms + 15000ULL;
     int n_uns;
     int n_out;
 
-    if (!buf || !signer || !signer->peer_id || !signer->key_id || !signer->secret ||
-        !buoy || !buoy->peer_id || !buoy->entity_id || !action || !issued_utc) {
+    if (!buf || !signer || !is_safe_json_token(signer->peer_id) || !is_safe_json_token(signer->key_id) ||
+        !signer->secret || !buoy || !is_safe_json_token(buoy->peer_id) || !is_safe_json_token(buoy->entity_id) ||
+        !action || !is_safe_json_token(issued_utc)) {
         return -1;
     }
+
+    /* protocol/v1 requires actuator_command & command_receipt revision >= 1 (even for NORMAL <-> UNAVAILABLE). */
+    wire_rev = (action->revision > 0) ? action->revision : 1U;
 
     if (action->deadline_ms > now_ms) {
         expires_ms = action->deadline_ms;
     }
     if (expires_utc && expires_utc[0] != '\0') {
+        if (!is_safe_json_token(expires_utc)) {
+            return -1;
+        }
         exp_utc_use = expires_utc;
     } else {
         uint64_t delta_s = (expires_ms - now_ms + 999ULL) / 1000ULL;
@@ -337,7 +498,7 @@ int clawx_buoy_format_cmd(
         sizeof(cmd_id),
         "cmd-ev%" PRIu32 "-rev%" PRIu32 "-%s-%s",
         action->event_id,
-        action->revision,
+        wire_rev,
         buoy->peer_id,
         act_name
     );
@@ -346,7 +507,7 @@ int clawx_buoy_format_cmd(
         sizeof(idem_key),
         "ev%" PRIu32 "-rev%" PRIu32 "-%s-%s",
         action->event_id,
-        action->revision,
+        wire_rev,
         buoy->peer_id,
         act_name
     );
@@ -373,7 +534,7 @@ int clawx_buoy_format_cmd(
         issued_utc,
         params_json,
         signer->peer_id,
-        action->revision,
+        wire_rev,
         now_ms,
         issued_utc,
         buoy->peer_id,
@@ -413,7 +574,7 @@ int clawx_buoy_format_cmd(
         issued_utc,
         params_json,
         signer->peer_id,
-        action->revision,
+        wire_rev,
         now_ms,
         issued_utc,
         buoy->peer_id,
@@ -442,8 +603,9 @@ int clawx_buoy_format_ack(
     int n_uns;
     int n_out;
 
-    if (!buf || !buoy || !buoy->peer_id || !buoy->entity_id || !buoy->key_id || !buoy->secret ||
-        !ack_id || !boot_id || !utc_iso) {
+    if (!buf || !buoy || !is_safe_json_token(buoy->peer_id) || !is_safe_json_token(buoy->entity_id) ||
+        !is_safe_json_token(buoy->key_id) || !buoy->secret || !is_safe_json_token(ack_id) ||
+        !is_safe_json_token(boot_id) || !is_safe_json_token(utc_iso)) {
         return -1;
     }
 
@@ -530,8 +692,9 @@ int clawx_buoy_format_receipt(
     int n_uns;
     int n_out;
 
-    if (!buf || !buoy || !buoy->peer_id || !buoy->key_id || !buoy->secret ||
-        !receipt_id || !command_id || !stage || !utc_iso || !reason) {
+    if (!buf || !buoy || !is_safe_json_token(buoy->peer_id) || !is_safe_json_token(buoy->key_id) ||
+        !buoy->secret || !is_safe_json_token(receipt_id) || !is_safe_json_token(command_id) ||
+        !is_safe_json_token(stage) || !is_safe_json_token(utc_iso) || !is_safe_json_token(reason)) {
         return -1;
     }
 
@@ -611,6 +774,7 @@ bool clawx_buoy_verify_cmd(
     char scheme[24];
     char target_dev[64];
     char target_ent[64];
+    const char *auth_obj;
 
     if (!frame || !signer || !signer->peer_id || !signer->key_id || !signer->secret ||
         frame_len == 0 || frame_len > CLAWX_BUOY_MAX_MSG_BYTES ||
@@ -620,13 +784,18 @@ bool clawx_buoy_verify_cmd(
     memcpy(copy, frame, frame_len);
     copy[frame_len] = '\0';
 
-    if (!extract_json_str(copy, "schema_version", version, sizeof(version)) || strcmp(version, "1.0.0") != 0 ||
-        !extract_json_str(copy, "kind", kind, sizeof(kind)) || strcmp(kind, "actuator_command") != 0 ||
-        !extract_json_str(copy, "peer_id", peer_id, sizeof(peer_id)) ||
-        !extract_json_str(copy, "key_id", key_id, sizeof(key_id)) ||
-        !extract_json_str(copy, "scheme", scheme, sizeof(scheme)) ||
-        !extract_json_str(copy, "target_device_id", target_dev, sizeof(target_dev)) ||
-        !extract_json_str(copy, "target_entity_id", target_ent, sizeof(target_ent))) {
+    auth_obj = json_find_field(copy, "auth", NULL);
+    if (!auth_obj || *auth_obj != '{') {
+        return false;
+    }
+
+    if (!extract_json_str_in(copy, "schema_version", version, sizeof(version)) || strcmp(version, "1.0.0") != 0 ||
+        !extract_json_str_in(copy, "kind", kind, sizeof(kind)) || strcmp(kind, "actuator_command") != 0 ||
+        !extract_json_str_in(copy, "peer_id", peer_id, sizeof(peer_id)) ||
+        !extract_json_str_in(auth_obj, "key_id", key_id, sizeof(key_id)) ||
+        !extract_json_str_in(auth_obj, "scheme", scheme, sizeof(scheme)) ||
+        !extract_json_str_in(copy, "target_device_id", target_dev, sizeof(target_dev)) ||
+        !extract_json_str_in(copy, "target_entity_id", target_ent, sizeof(target_ent))) {
         return false;
     }
     if (strcmp(scheme, "hmac-sha256") != 0 ||
@@ -654,6 +823,24 @@ static int find_buoy_peer(const clawx_buoy_hub_t *hub, const char *peer_id, cons
     return -1;
 }
 
+static bool receipt_seen_or_record(clawx_buoy_peer_t *buoy, const char *receipt_id) {
+    size_t i;
+    for (i = 0; i < CLAWX_RECEIPT_RING; ++i) {
+        if (buoy->seen_receipt_ids[i][0] != '\0' &&
+            strcmp(buoy->seen_receipt_ids[i], receipt_id) == 0) {
+            return true;
+        }
+    }
+    snprintf(
+        buoy->seen_receipt_ids[buoy->seen_receipt_next],
+        sizeof(buoy->seen_receipt_ids[0]),
+        "%s",
+        receipt_id
+    );
+    buoy->seen_receipt_next = (buoy->seen_receipt_next + 1) % CLAWX_RECEIPT_RING;
+    return false;
+}
+
 clawx_buoy_status_t clawx_buoy_parse_inbound(
     clawx_buoy_hub_t *hub,
     const char *frame,
@@ -667,8 +854,11 @@ clawx_buoy_status_t clawx_buoy_parse_inbound(
     char device_id[64];
     char key_id[64];
     char scheme[24];
+    char sent_utc[32];
+    const char *auth_obj;
     uint64_t ev_id = 0;
     uint64_t rev = 0;
+    uint64_t sent_ms = 0;
     int idx;
     clawx_buoy_peer_t *buoy;
 
@@ -686,14 +876,21 @@ clawx_buoy_status_t clawx_buoy_parse_inbound(
     copy[frame_len] = '\0';
     memset(out, 0, sizeof(*out));
 
-    if (!extract_json_str(copy, "schema_version", version, sizeof(version)) || strcmp(version, "1.0.0") != 0 ||
-        !extract_json_str(copy, "kind", kind, sizeof(kind)) ||
-        !extract_json_str(copy, "peer_id", peer_id, sizeof(peer_id)) ||
-        !extract_json_str(copy, "device_id", device_id, sizeof(device_id)) ||
-        !extract_json_str(copy, "key_id", key_id, sizeof(key_id)) ||
-        !extract_json_str(copy, "scheme", scheme, sizeof(scheme)) ||
-        !extract_json_u64(copy, "event_id", &ev_id) || ev_id > UINT32_MAX ||
-        !extract_json_u64(copy, "revision", &rev) || rev == 0 || rev > UINT32_MAX) {
+    auth_obj = json_find_field(copy, "auth", NULL);
+    if (!auth_obj || *auth_obj != '{') {
+        return CLAWX_BUOY_ERR_PARSE;
+    }
+
+    if (!extract_json_str_in(copy, "schema_version", version, sizeof(version)) || strcmp(version, "1.0.0") != 0 ||
+        !extract_json_str_in(copy, "kind", kind, sizeof(kind)) ||
+        !extract_json_str_in(copy, "peer_id", peer_id, sizeof(peer_id)) ||
+        !extract_json_str_in(copy, "device_id", device_id, sizeof(device_id)) ||
+        !extract_json_str_in(copy, "sent_utc", sent_utc, sizeof(sent_utc)) ||
+        !extract_json_u64_in(copy, "sent_mono_ms", &sent_ms) ||
+        !extract_json_str_in(auth_obj, "key_id", key_id, sizeof(key_id)) ||
+        !extract_json_str_in(auth_obj, "scheme", scheme, sizeof(scheme)) ||
+        !extract_json_u64_in(copy, "event_id", &ev_id) || ev_id > UINT32_MAX ||
+        !extract_json_u64_in(copy, "revision", &rev) || rev == 0 || rev > UINT32_MAX) {
         return CLAWX_BUOY_ERR_PARSE;
     }
 
@@ -716,27 +913,27 @@ clawx_buoy_status_t clawx_buoy_parse_inbound(
 
     if (strcmp(kind, "ack_event") == 0) {
         char entity_id[64];
+        char acked_utc[32];
         uint64_t seq = 0;
         uint64_t acked_ms = 0;
 
-        if (!extract_json_str(copy, "entity_id", entity_id, sizeof(entity_id)) ||
-            !extract_json_str(copy, "ack_id", out->id, sizeof(out->id)) ||
-            !extract_json_str(copy, "boot_id", out->boot_id, sizeof(out->boot_id)) ||
-            !extract_json_u64(copy, "seq", &seq) || seq == 0 || seq > UINT32_MAX ||
-            !extract_json_u64(copy, "acked_mono_ms", &acked_ms)) {
+        if (!extract_json_str_in(copy, "entity_id", entity_id, sizeof(entity_id)) ||
+            !extract_json_str_in(copy, "ack_id", out->id, sizeof(out->id)) ||
+            !extract_json_str_in(copy, "boot_id", out->boot_id, sizeof(out->boot_id)) ||
+            !extract_json_str_in(copy, "acked_utc", acked_utc, sizeof(acked_utc)) ||
+            !extract_json_u64_in(copy, "seq", &seq) || seq == 0 || seq > UINT32_MAX ||
+            !extract_json_u64_in(copy, "acked_mono_ms", &acked_ms)) {
             return CLAWX_BUOY_ERR_PARSE;
         }
         if (strcmp(entity_id, buoy->entity_id) != 0) {
             return CLAWX_BUOY_ERR_ENTITY;
         }
-        if (buoy->ack_seen) {
-            if (strncmp(buoy->last_ack_boot_id, out->boot_id, CLAWX_BOOT_ID_MAX) == 0) {
-                if ((uint32_t)seq <= buoy->last_ack_seq) {
-                    return CLAWX_BUOY_ERR_REPLAY;
-                }
-            } else if (seq != 1) {
-                return CLAWX_BUOY_ERR_REPLAY;
-            }
+        /* Reject non-increasing seq within same boot_id; allow any seq >= 1 on fresh boot_id
+         * so a single dropped first UDP ACK after reboot cannot permanently lock out ACKs. */
+        if (buoy->ack_seen &&
+            strncmp(buoy->last_ack_boot_id, out->boot_id, CLAWX_BOOT_ID_MAX) == 0 &&
+            (uint32_t)seq <= buoy->last_ack_seq) {
+            return CLAWX_BUOY_ERR_REPLAY;
         }
         buoy->ack_seen = true;
         snprintf(buoy->last_ack_boot_id, sizeof(buoy->last_ack_boot_id), "%s", out->boot_id);
@@ -750,16 +947,20 @@ clawx_buoy_status_t clawx_buoy_parse_inbound(
 
     if (strcmp(kind, "command_receipt") == 0) {
         uint64_t applied_ms = 0;
-        if (!extract_json_str(copy, "command_id", out->id, sizeof(out->id)) ||
-            !extract_json_str(copy, "stage", out->stage, sizeof(out->stage)) ||
-            !extract_json_str(copy, "reason", out->reason, sizeof(out->reason)) ||
-            !extract_json_u64(copy, "applied_mono_ms", &applied_ms)) {
+        if (!extract_json_str_in(copy, "receipt_id", out->receipt_id, sizeof(out->receipt_id)) ||
+            !extract_json_str_in(copy, "command_id", out->id, sizeof(out->id)) ||
+            !extract_json_str_in(copy, "stage", out->stage, sizeof(out->stage)) ||
+            !extract_json_str_in(copy, "reason", out->reason, sizeof(out->reason)) ||
+            !extract_json_u64_in(copy, "applied_mono_ms", &applied_ms)) {
             return CLAWX_BUOY_ERR_PARSE;
         }
         if (strcmp(out->stage, "received") != 0 &&
             strcmp(out->stage, "applied") != 0 &&
             strcmp(out->stage, "rejected") != 0) {
             return CLAWX_BUOY_ERR_PARSE;
+        }
+        if (receipt_seen_or_record(buoy, out->receipt_id)) {
+            return CLAWX_BUOY_ERR_REPLAY;
         }
         if (strcmp(out->stage, "applied") == 0) {
             buoy->applied_count += 1;
@@ -875,6 +1076,9 @@ int clawx_buoy_poll_step(
 
     n = recvfrom(sock_fd, pkt, sizeof(pkt), 0, NULL, NULL);
     if (n <= 0) {
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNREFUSED)) {
+            return 0;
+        }
         return -1;
     }
     if ((size_t)n > CLAWX_BUOY_MAX_MSG_BYTES) {

@@ -13,6 +13,7 @@ import argparse
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import os
@@ -36,6 +37,18 @@ DEFAULT_SECRET_ENV = "CLAWX_WEATHER_SECRET"
 DEFAULT_FRESHNESS_TTL_MS = 600_000
 MAX_MESSAGE_BYTES = 2048
 MAX_HTTP_BODY_BYTES = 65_536
+MIN_VALID_EPOCH_S = 1_000_000_000.0   # 2001-09-09 UTC
+MAX_VALID_EPOCH_S = 4_102_444_800.0   # 2100-01-01 UTC
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Blocks redirects so query-string API keys are never forwarded to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.URLError("redirect_blocked")
+
+
+_HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def load_env(path: Path) -> None:
@@ -110,11 +123,12 @@ def _utc_iso(epoch_s: float) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _parse_obs_epoch_s(last_data: dict[str, Any], fallback_epoch_s: float) -> tuple[float, str]:
+def _parse_obs_epoch_s(last_data: dict[str, Any]) -> tuple[float, str] | None:
+    """Parses Ambient station timestamp strictly; returns None if missing, invalid, or out-of-range."""
     dateutc = last_data.get("dateutc")
     if isinstance(dateutc, (int, float)) and not isinstance(dateutc, bool) and math.isfinite(dateutc):
         epoch_s = float(dateutc) / 1000.0
-        if epoch_s > 1_000_000_000:
+        if MIN_VALID_EPOCH_S <= epoch_s <= MAX_VALID_EPOCH_S:
             return epoch_s, _utc_iso(epoch_s)
     date_str = last_data.get("date")
     if isinstance(date_str, str) and date_str:
@@ -124,10 +138,11 @@ def _parse_obs_epoch_s(last_data: dict[str, Any], fallback_epoch_s: float) -> tu
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=datetime.timezone.utc)
             epoch_s = dt.timestamp()
-            return epoch_s, _utc_iso(epoch_s)
-        except ValueError:
+            if MIN_VALID_EPOCH_S <= epoch_s <= MAX_VALID_EPOCH_S:
+                return epoch_s, _utc_iso(epoch_s)
+        except (ValueError, OverflowError):
             pass
-    return fallback_epoch_s, _utc_iso(fallback_epoch_s)
+    return None
 
 
 def _finite_float(val: Any) -> float | None:
@@ -143,25 +158,39 @@ def fetch_ambient_station(
     station_name: str,
     timeout_s: float,
 ) -> dict[str, Any] | None:
-    """Fetches Ambient realtime devices with bounded timeout and selects station_name only."""
+    """Fetches Ambient realtime devices with total wall-clock deadline, no redirects, and size cap."""
     query = urllib.parse.urlencode({"applicationKey": app_key, "apiKey": station_key})
     sep = "&" if "?" in api_url else "?"
     full_url = f"{api_url}{sep}{query}"
-    req = urllib.request.Request(full_url, headers={"Accept": "application/json", "User-Agent": "claw-nx-weather/1.0"})
+    req = urllib.request.Request(
+        full_url,
+        headers={"Accept": "application/json", "User-Agent": "claw-nx-weather/1.0"},
+    )
+    deadline = time.monotonic() + timeout_s
+    chunks: list[bytes] = []
+    total = 0
 
-    # Never leak keys in exception strings if URL open fails.
+    # Never leak keys in exception strings if URL open or body read fails.
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with _HTTP_OPENER.open(req, timeout=timeout_s) as resp:
             if getattr(resp, "status", 200) != 200:
                 return None
-            raw = resp.read(MAX_HTTP_BODY_BYTES + 1)
-            if len(raw) > MAX_HTTP_BODY_BYTES:
-                return None
-    except (urllib.error.URLError, TimeoutError, OSError):
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                chunk = resp.read(4096)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_HTTP_BODY_BYTES:
+                    return None
+                chunks.append(chunk)
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
         return None
 
     try:
-        devices = json.loads(raw.decode("utf-8"))
+        devices = json.loads(b"".join(chunks).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None
 
@@ -220,7 +249,7 @@ class WeatherIngressAgent:
         wall_now_s: float | None = None,
         mono_now_ms: int | None = None,
     ) -> tuple[dict[str, Any], bytes]:
-        """Normalizes Ambient lastData (or missing/stalled None) into signed protocol/v1 wire bytes."""
+        """Normalizes Ambient lastData (or missing/stalled/undated None) into signed protocol/v1 bytes."""
         now_s = time.time() if wall_now_s is None else float(wall_now_s)
         m_ms = int(time.monotonic() * 1000) if mono_now_ms is None else int(mono_now_ms)
         self.seq += 1
@@ -235,8 +264,9 @@ class WeatherIngressAgent:
         if isinstance(last_data, dict):
             tempf = _finite_float(last_data.get("tempf"))
             humidity = _finite_float(last_data.get("humidity"))
-            if tempf is not None and humidity is not None:
-                obs_epoch_s, obs_utc = _parse_obs_epoch_s(last_data, now_s)
+            parsed_ts = _parse_obs_epoch_s(last_data)
+            if tempf is not None and humidity is not None and parsed_ts is not None:
+                obs_epoch_s, obs_utc = parsed_ts
                 age_ms = max(0, int((now_s - obs_epoch_s) * 1000))
                 quality = "ok"
                 readings["temp_c"] = round((tempf - 32.0) * 5.0 / 9.0, 1)
@@ -313,8 +343,8 @@ def main(argv: list[str] | None = None) -> int:
     # Lower process priority so WAN fetches never contend with indoor QNX rule evaluation.
     try:
         os.nice(10)
-    except (AttributeError, OSError):
-        pass
+    except (AttributeError, OSError) as exc:
+        print(f"[clawx-weather][WARN] os.nice(10) skipped: {exc}", file=sys.stderr)
 
     load_env(Path(args.env_file))
     app_key = os.environ.get("WEATHER_APP_KEY", "").strip()
@@ -341,13 +371,18 @@ def main(argv: list[str] | None = None) -> int:
             last_data = fetch_ambient_station(args.api_url, app_key, station_key, args.station, timeout_s)
 
         msg, wire = agent.build_observation(last_data)
-        send_udp(args.qnx_ip, args.qnx_port, wire)
-        print(
-            f"[clawx-weather][INFO] station={args.station} seq={msg['seq']} "
-            f"quality={msg['quality']} temp_c={msg['readings'].get('temp_c', 'n/a')} "
-            f"age_ms={msg['sent_mono_ms'] - msg['observed_mono_ms']} bytes={len(wire)}",
-            file=sys.stderr,
-        )
+        try:
+            send_udp(args.qnx_ip, args.qnx_port, wire)
+            print(
+                f"[clawx-weather][INFO] station={args.station} seq={msg['seq']} "
+                f"quality={msg['quality']} temp_c={msg['readings'].get('temp_c', 'n/a')} "
+                f"age_ms={msg['sent_mono_ms'] - msg['observed_mono_ms']} bytes={len(wire)}",
+                file=sys.stderr,
+            )
+        except OSError as exc:
+            print(f"[clawx-weather][WARN] udp send failed: {exc}", file=sys.stderr)
+            if args.once:
+                return 1
         if args.once:
             return 0
         time.sleep(max(1.0, args.interval_s))

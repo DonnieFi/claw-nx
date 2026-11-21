@@ -29,6 +29,7 @@
 
 #define CLAW_QNX_MAX_MSG_BYTES 2048
 #define CLAW_QNX_SHA256_HEX    64
+#define CLAW_QNX_IDEM_RING     16
 
 static const char *TAG = "claw_buoy_qnx";
 
@@ -37,6 +38,8 @@ static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_tx_lock;
 static char s_tx_uns[CLAW_QNX_MAX_MSG_BYTES + 1];
 static char s_tx_out[CLAW_QNX_MAX_MSG_BYTES + 1];
+static char s_idem_keys[CLAW_QNX_IDEM_RING][128];
+static size_t s_idem_next = 0;
 static int s_sock = -1;
 static char s_boot_id[32];
 static uint32_t s_ack_seq = 0;
@@ -59,12 +62,164 @@ static void format_utc_iso(char *buf, size_t cap, uint64_t mono_ms) {
     snprintf(buf, cap, "1970-01-01T00:00:00Z");
 }
 
+static bool is_lower_hex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
 static bool ct_eq_hex(const char *a, const char *b, size_t n) {
     uint8_t diff = 0;
     for (size_t i = 0; i < n; ++i) {
         diff |= (uint8_t)((unsigned char)a[i] ^ (unsigned char)b[i]);
     }
     return diff == 0;
+}
+
+static bool json_escape_str(const char *src, char *dst, size_t dst_cap) {
+    size_t i = 0;
+    if (!src || !dst || dst_cap == 0) {
+        return false;
+    }
+    while (*src != '\0') {
+        unsigned char c = (unsigned char)*src++;
+        if (c < 0x20) {
+            return false;
+        }
+        if (c == '"' || c == '\\') {
+            if (i + 2 >= dst_cap) {
+                return false;
+            }
+            dst[i++] = '\\';
+            dst[i++] = (char)c;
+        } else {
+            if (i + 1 >= dst_cap) {
+                return false;
+            }
+            dst[i++] = (char)c;
+        }
+    }
+    dst[i] = '\0';
+    return true;
+}
+
+static bool json_u64_strict(const cJSON *item, uint64_t min_v, uint64_t max_v, uint64_t *out) {
+    if (!cJSON_IsNumber(item) || !isfinite(item->valuedouble) ||
+        item->valuedouble < 0.0 || floor(item->valuedouble) != item->valuedouble ||
+        item->valuedouble > 9007199254740991.0) {
+        return false;
+    }
+    uint64_t v = (uint64_t)item->valuedouble;
+    if (v < min_v || v > max_v) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static const char *skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    return p;
+}
+
+static const char *skip_json_string(const char *p) {
+    if (*p != '"') {
+        return NULL;
+    }
+    p++;
+    while (*p != '\0') {
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0') {
+                return NULL;
+            }
+            p++;
+            continue;
+        }
+        if (*p == '"') {
+            return p + 1;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static const char *skip_json_value(const char *p) {
+    int depth = 0;
+    p = skip_ws(p);
+    if (*p == '"') {
+        return skip_json_string(p);
+    }
+    if (*p == '{' || *p == '[') {
+        depth = 1;
+        p++;
+        while (*p != '\0' && depth > 0) {
+            if (*p == '"') {
+                p = skip_json_string(p);
+                if (!p) {
+                    return NULL;
+                }
+                continue;
+            }
+            if (*p == '{' || *p == '[') {
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                depth--;
+            }
+            p++;
+        }
+        return (depth == 0) ? p : NULL;
+    }
+    while (*p != '\0' && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+static const char *json_find_field(const char *obj, const char *key, const char **key_start_out) {
+    size_t key_len = strlen(key);
+    const char *p = skip_ws(obj);
+    if (*p != '{') {
+        return NULL;
+    }
+    p = skip_ws(p + 1);
+    while (*p != '\0' && *p != '}') {
+        const char *k_start;
+        const char *k_end;
+        size_t k_len;
+        if (*p != '"') {
+            return NULL;
+        }
+        k_start = p;
+        k_end = skip_json_string(p);
+        if (!k_end) {
+            return NULL;
+        }
+        k_len = (size_t)((k_end - 1) - (k_start + 1));
+        p = skip_ws(k_end);
+        if (*p != ':') {
+            return NULL;
+        }
+        p = skip_ws(p + 1);
+        if (k_len == key_len && memcmp(k_start + 1, key, key_len) == 0) {
+            if (key_start_out) {
+                *key_start_out = k_start;
+            }
+            return p;
+        }
+        p = skip_json_value(p);
+        if (!p) {
+            return NULL;
+        }
+        p = skip_ws(p);
+        if (*p == ',') {
+            p = skip_ws(p + 1);
+        } else if (*p != '}') {
+            return NULL;
+        }
+    }
+    return NULL;
 }
 
 static bool hmac_sha256_hex(const char *secret, const char *msg, size_t len, char hex_out[65]) {
@@ -91,49 +246,78 @@ static bool hmac_sha256_hex(const char *secret, const char *msg, size_t len, cha
     return true;
 }
 
-/* Strips ,"mac":"<64hex>" inside the canonical auth block and verifies constant-time HMAC-SHA256. */
+/* Copies into NUL-terminated static buffer (single-threaded qnx_lan_task), strips auth.mac, verifies HMAC. */
 static bool verify_canonical_frame(const char *frame, size_t len, const char *secret) {
+    static char copy_buf[CLAW_QNX_MAX_MSG_BYTES + 1];
     static char signing_buf[CLAW_QNX_MAX_MSG_BYTES + 1];
     char expected_hex[65];
-    const char *auth_start;
-    const char *auth_end;
-    const char *mac_marker;
+    const char *auth_obj;
+    const char *mac_key_start = NULL;
+    const char *mac_val;
     const char *mac_hex;
+    const char *remove_start;
+    const char *remove_end;
     size_t prefix_len;
     size_t suffix_off;
     size_t suffix_len;
 
-    if (len == 0 || len > CLAW_QNX_MAX_MSG_BYTES || memchr(frame, '\0', len) != NULL) {
+    if (!frame || !secret || len == 0 || len > CLAW_QNX_MAX_MSG_BYTES || memchr(frame, '\0', len) != NULL) {
         return false;
     }
-    auth_start = strstr(frame, "\"auth\":{");
-    if (!auth_start) {
+    memcpy(copy_buf, frame, len);
+    copy_buf[len] = '\0';
+
+    auth_obj = json_find_field(copy_buf, "auth", NULL);
+    if (!auth_obj || *auth_obj != '{') {
         return false;
     }
-    auth_end = strchr(auth_start, '}');
-    if (!auth_end) {
+    mac_val = json_find_field(auth_obj, "mac", &mac_key_start);
+    if (!mac_val || !mac_key_start || *mac_val != '"') {
         return false;
     }
-    mac_marker = strstr(auth_start, ",\"mac\":\"");
-    if (!mac_marker || mac_marker >= auth_end) {
+    mac_hex = mac_val + 1;
+    if ((size_t)(mac_hex - copy_buf) + CLAW_QNX_SHA256_HEX + 1 > len ||
+        mac_hex[CLAW_QNX_SHA256_HEX] != '"') {
         return false;
     }
-    mac_hex = mac_marker + 8;
-    if (mac_hex + CLAW_QNX_SHA256_HEX >= auth_end || mac_hex[CLAW_QNX_SHA256_HEX] != '"') {
+    for (size_t i = 0; i < CLAW_QNX_SHA256_HEX; ++i) {
+        if (!is_lower_hex(mac_hex[i])) {
+            return false;
+        }
+    }
+
+    remove_start = mac_key_start;
+    remove_end = mac_hex + CLAW_QNX_SHA256_HEX + 1;
+    if (remove_start > auth_obj && remove_start[-1] == ',') {
+        remove_start--;
+    } else if (*remove_end == ',') {
+        remove_end++;
+    } else {
         return false;
     }
 
-    prefix_len = (size_t)(mac_marker - frame);
-    suffix_off = (size_t)((mac_hex + CLAW_QNX_SHA256_HEX + 1) - frame);
+    prefix_len = (size_t)(remove_start - copy_buf);
+    suffix_off = (size_t)(remove_end - copy_buf);
     suffix_len = len - suffix_off;
-    memcpy(signing_buf, frame, prefix_len);
-    memcpy(signing_buf + prefix_len, frame + suffix_off, suffix_len);
+    memcpy(signing_buf, copy_buf, prefix_len);
+    memcpy(signing_buf + prefix_len, copy_buf + suffix_off, suffix_len);
     signing_buf[prefix_len + suffix_len] = '\0';
 
     if (!hmac_sha256_hex(secret, signing_buf, prefix_len + suffix_len, expected_hex)) {
         return false;
     }
     return ct_eq_hex(mac_hex, expected_hex, CLAW_QNX_SHA256_HEX);
+}
+
+static bool idem_seen_or_record(const char *idem_key) {
+    for (size_t i = 0; i < CLAW_QNX_IDEM_RING; ++i) {
+        if (s_idem_keys[i][0] != '\0' && strcmp(s_idem_keys[i], idem_key) == 0) {
+            return true;
+        }
+    }
+    snprintf(s_idem_keys[s_idem_next], sizeof(s_idem_keys[0]), "%s", idem_key);
+    s_idem_next = (s_idem_next + 1) % CLAW_QNX_IDEM_RING;
+    return false;
 }
 
 static esp_err_t send_udp_qnx(uint16_t port, const char *buf, size_t len) {
@@ -152,14 +336,22 @@ static esp_err_t send_udp_qnx(uint16_t port, const char *buf, size_t len) {
 }
 
 static void send_receipt(const char *cmd_id, uint32_t event_id, uint32_t rev, const char *stage, const char *reason) {
+    char esc_cmd[160];
+    char esc_reason[96];
     char mac[65];
     char utc[32];
     char rcpt_id[48];
     uint64_t now_ms = mono_now_ms();
+    uint32_t wire_rev = (rev > 0) ? rev : 1U;
+
+    if (!json_escape_str(cmd_id, esc_cmd, sizeof(esc_cmd)) ||
+        !json_escape_str(reason, esc_reason, sizeof(esc_reason))) {
+        return;
+    }
 
     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
     format_utc_iso(utc, sizeof(utc), now_ms);
-    snprintf(rcpt_id, sizeof(rcpt_id), "rcpt-ev%" PRIu32 "-rev%" PRIu32 "-%" PRIu32, event_id, rev, ++s_rcpt_seq);
+    snprintf(rcpt_id, sizeof(rcpt_id), "rcpt-ev%" PRIu32 "-rev%" PRIu32 "-%" PRIu32, event_id, wire_rev, ++s_rcpt_seq);
 
     int n_uns = snprintf(
         s_tx_uns,
@@ -171,13 +363,13 @@ static void send_receipt(const char *cmd_id, uint32_t event_id, uint32_t rev, co
         "\"sent_mono_ms\":%" PRIu64 ",\"sent_utc\":\"%s\",\"stage\":\"%s\"}",
         now_ms,
         s_cfg.buoy_key_id,
-        cmd_id,
+        esc_cmd,
         s_cfg.buoy_peer_id,
         event_id,
         s_cfg.buoy_peer_id,
-        reason,
+        esc_reason,
         rcpt_id,
-        rev,
+        wire_rev,
         now_ms,
         utc,
         stage
@@ -199,13 +391,13 @@ static void send_receipt(const char *cmd_id, uint32_t event_id, uint32_t rev, co
         now_ms,
         s_cfg.buoy_key_id,
         mac,
-        cmd_id,
+        esc_cmd,
         s_cfg.buoy_peer_id,
         event_id,
         s_cfg.buoy_peer_id,
-        reason,
+        esc_reason,
         rcpt_id,
-        rev,
+        wire_rev,
         now_ms,
         utc,
         stage
@@ -237,9 +429,18 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
     const cJSON *tent = cJSON_GetObjectItemCaseSensitive(root, "target_entity_id");
     const cJSON *act = cJSON_GetObjectItemCaseSensitive(root, "action");
     const cJSON *cid = cJSON_GetObjectItemCaseSensitive(root, "command_id");
+    const cJSON *idem = cJSON_GetObjectItemCaseSensitive(root, "idempotency_key");
     const cJSON *ev = cJSON_GetObjectItemCaseSensitive(root, "event_id");
     const cJSON *rev = cJSON_GetObjectItemCaseSensitive(root, "revision");
+    const cJSON *issued = cJSON_GetObjectItemCaseSensitive(root, "issued_mono_ms");
+    const cJSON *expires = cJSON_GetObjectItemCaseSensitive(root, "expires_mono_ms");
+    const cJSON *issued_utc = cJSON_GetObjectItemCaseSensitive(root, "issued_utc");
     const cJSON *params = cJSON_GetObjectItemCaseSensitive(root, "params");
+
+    uint64_t ev_u64 = 0;
+    uint64_t rev_u64 = 0;
+    uint64_t issued_ms = 0;
+    uint64_t expires_ms = 0;
 
     if (!cJSON_IsString(ver) || strcmp(ver->valuestring, "1.0.0") != 0 ||
         !cJSON_IsString(key_id) || strcmp(key_id->valuestring, s_cfg.qnx_key_id) != 0 ||
@@ -248,14 +449,25 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
         !cJSON_IsString(peer) || strcmp(peer->valuestring, s_cfg.qnx_peer_id) != 0 ||
         !cJSON_IsString(tdev) || strcmp(tdev->valuestring, s_cfg.buoy_peer_id) != 0 ||
         !cJSON_IsString(tent) || strcmp(tent->valuestring, s_cfg.buoy_entity_id) != 0 ||
-        !cJSON_IsString(act) || !cJSON_IsString(cid) ||
-        !cJSON_IsNumber(ev) || !cJSON_IsNumber(rev)) {
+        !cJSON_IsString(act) || !cJSON_IsString(cid) || cid->valuestring[0] == '\0' ||
+        !cJSON_IsString(idem) || idem->valuestring[0] == '\0' ||
+        !cJSON_IsString(issued_utc) || issued_utc->valuestring[0] == '\0' ||
+        !json_u64_strict(ev, 0, UINT32_MAX, &ev_u64) ||
+        !json_u64_strict(rev, 1, UINT32_MAX, &rev_u64) ||
+        !json_u64_strict(issued, 0, UINT64_MAX, &issued_ms) ||
+        !json_u64_strict(expires, 1, UINT64_MAX, &expires_ms)) {
         cJSON_Delete(root);
         return;
     }
 
-    uint32_t event_id = (uint32_t)ev->valuedouble;
-    uint32_t revision = (uint32_t)rev->valuedouble;
+    uint32_t event_id = (uint32_t)ev_u64;
+    uint32_t revision = (uint32_t)rev_u64;
+
+    if (expires_ms <= issued_ms) {
+        send_receipt(cid->valuestring, event_id, revision, "rejected", "invalid_expiry_window");
+        cJSON_Delete(root);
+        return;
+    }
 
     claw_buoy_qnx_action_t mapped = CLAW_BUOY_QNX_ACT_NONE;
     if (strcmp(act->valuestring, "display_alert") == 0) {
@@ -276,25 +488,67 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
 
     claw_buoy_qnx_state_t next_state;
     bool stale = false;
+    bool duplicate = false;
+    uint64_t local_now_ms = mono_now_ms();
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    /* Reject stale or older revisions so replayed/late packets never overwrite active state. */
-    if (event_id < s_state.event_id ||
-        (event_id == s_state.event_id && revision < s_state.revision &&
-         mapped != CLAW_BUOY_QNX_ACT_DISPLAY_UNAVAILABLE)) {
+    /* Detect a genuine QNX reboot (sender monotonic clock reset + newer UTC or >10s local gap),
+     * preventing delayed pre-clear replays from resurrecting cleared incidents. */
+    bool qnx_rebooted = (event_id <= 1 && revision == 1 &&
+                         s_state.last_issued_mono_ms > 0 &&
+                         issued_ms < s_state.last_issued_mono_ms &&
+                         (strcmp(issued_utc->valuestring, s_state.last_issued_utc) > 0 ||
+                          (local_now_ms > s_state.last_rx_local_mono_ms &&
+                           (local_now_ms - s_state.last_rx_local_mono_ms) > 10000ULL)));
+    if (qnx_rebooted) {
+        memset(s_idem_keys, 0, sizeof(s_idem_keys));
+        s_idem_next = 0;
+    }
+
+    bool idle_state_change = (event_id == 0 && s_state.event_id == 0 &&
+                              mapped != s_state.action &&
+                              issued_ms > s_state.last_issued_mono_ms);
+    bool restore_from_unavail = (s_state.action == CLAW_BUOY_QNX_ACT_DISPLAY_UNAVAILABLE &&
+                                 mapped == CLAW_BUOY_QNX_ACT_DISPLAY_ALERT &&
+                                 event_id == s_state.event_id &&
+                                 revision >= s_state.revision &&
+                                 issued_ms >= s_state.last_issued_mono_ms);
+
+    if (!idle_state_change && !restore_from_unavail && idem_seen_or_record(idem->valuestring)) {
+        duplicate = true;
+    } else if (!qnx_rebooted &&
+               (event_id < s_state.event_id ||
+                (event_id == s_state.event_id && revision < s_state.revision) ||
+                (event_id == s_state.event_id && revision == s_state.revision &&
+                 s_state.last_issued_mono_ms > 0 && issued_ms < s_state.last_issued_mono_ms))) {
         stale = true;
     } else {
+        bool same_event = (!qnx_rebooted && event_id == s_state.event_id);
         memset(&next_state, 0, sizeof(next_state));
         next_state.action = mapped;
         next_state.event_id = event_id;
         next_state.revision = revision;
-        next_state.acked = (mapped == CLAW_BUOY_QNX_ACT_SYNC_ACK);
+        next_state.last_issued_mono_ms = issued_ms;
+        next_state.last_rx_local_mono_ms = local_now_ms;
+        snprintf(next_state.last_issued_utc, sizeof(next_state.last_issued_utc), "%s", issued_utc->valuestring);
 
+        /* Preserve acked across same-event refreshes (unavailable/personality); clear on clear_alert or new event. */
+        if (mapped == CLAW_BUOY_QNX_ACT_CLEAR_ALERT) {
+            next_state.acked = false;
+        } else if (mapped == CLAW_BUOY_QNX_ACT_SYNC_ACK) {
+            next_state.acked = true;
+        } else if (same_event) {
+            next_state.acked = s_state.acked;
+        }
+
+        /* Translate relative QNX countdown window onto ESP32 local monotonic clock domain. */
+        uint64_t rel_ms = expires_ms - issued_ms;
         if (cJSON_IsObject(params)) {
             const cJSON *lvl = cJSON_GetObjectItemCaseSensitive(params, "level");
             const cJSON *cls = cJSON_GetObjectItemCaseSensitive(params, "classification");
             const cJSON *mas = cJSON_GetObjectItemCaseSensitive(params, "mascot");
             const cJSON *dl = cJSON_GetObjectItemCaseSensitive(params, "ack_deadline_mono_ms");
+            uint64_t dl_u64 = 0;
             if (cJSON_IsString(lvl)) {
                 snprintf(next_state.level, sizeof(next_state.level), "%s", lvl->valuestring);
             }
@@ -304,14 +558,23 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
             if (cJSON_IsString(mas)) {
                 snprintf(next_state.mascot, sizeof(next_state.mascot), "%s", mas->valuestring);
             }
-            if (cJSON_IsNumber(dl)) {
-                next_state.ack_deadline_mono_ms = (uint64_t)dl->valuedouble;
+            if (json_u64_strict(dl, 1, UINT64_MAX, &dl_u64) && dl_u64 > issued_ms) {
+                rel_ms = dl_u64 - issued_ms;
             }
+        }
+        if (mapped == CLAW_BUOY_QNX_ACT_DISPLAY_ALERT && !next_state.acked) {
+            next_state.ack_remaining_ms = rel_ms;
+            next_state.local_ack_deadline_mono_ms = local_now_ms + rel_ms;
         }
         s_state = next_state;
     }
     xSemaphoreGive(s_lock);
 
+    if (duplicate) {
+        send_receipt(cid->valuestring, event_id, revision, "applied", "duplicate_idempotent");
+        cJSON_Delete(root);
+        return;
+    }
     if (stale) {
         send_receipt(cid->valuestring, event_id, revision, "rejected", "stale_revision");
         cJSON_Delete(root);
@@ -339,6 +602,7 @@ static void qnx_lan_task(void *arg) {
             ESP_LOGW(TAG, "dropped oversized QNX packet (%d bytes)", n);
             continue;
         }
+        rx_buf[n] = '\0';
         handle_qnx_packet(rx_buf, (size_t)n);
     }
 }
@@ -366,13 +630,27 @@ esp_err_t claw_buoy_qnx_lan_start(const claw_buoy_qnx_config_t *cfg) {
     s_lock = xSemaphoreCreateMutex();
     s_tx_lock = xSemaphoreCreateMutex();
     if (!s_lock || !s_tx_lock) {
+        if (s_lock) {
+            vSemaphoreDelete(s_lock);
+            s_lock = NULL;
+        }
+        if (s_tx_lock) {
+            vSemaphoreDelete(s_tx_lock);
+            s_tx_lock = NULL;
+        }
         return ESP_ERR_NO_MEM;
     }
     memset(&s_state, 0, sizeof(s_state));
+    memset(s_idem_keys, 0, sizeof(s_idem_keys));
+    s_idem_next = 0;
     snprintf(s_boot_id, sizeof(s_boot_id), "buoy-%08" PRIx32, (uint32_t)esp_random());
 
     s_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     if (s_sock < 0) {
+        vSemaphoreDelete(s_lock);
+        vSemaphoreDelete(s_tx_lock);
+        s_lock = NULL;
+        s_tx_lock = NULL;
         return ESP_FAIL;
     }
     struct sockaddr_in bind_addr;
@@ -383,6 +661,10 @@ esp_err_t claw_buoy_qnx_lan_start(const claw_buoy_qnx_config_t *cfg) {
     if (bind(s_sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0) {
         close(s_sock);
         s_sock = -1;
+        vSemaphoreDelete(s_lock);
+        vSemaphoreDelete(s_tx_lock);
+        s_lock = NULL;
+        s_tx_lock = NULL;
         return ESP_FAIL;
     }
 
@@ -390,6 +672,10 @@ esp_err_t claw_buoy_qnx_lan_start(const claw_buoy_qnx_config_t *cfg) {
     if (ok != pdPASS) {
         close(s_sock);
         s_sock = -1;
+        vSemaphoreDelete(s_lock);
+        vSemaphoreDelete(s_tx_lock);
+        s_lock = NULL;
+        s_tx_lock = NULL;
         return ESP_ERR_NO_MEM;
     }
 
@@ -405,6 +691,7 @@ esp_err_t claw_buoy_qnx_send_ack(void) {
     uint32_t ev_id;
     uint32_t rev;
     uint32_t seq;
+    bool can_ack;
     uint64_t now_ms = mono_now_ms();
     esp_err_t res = ESP_FAIL;
 
@@ -415,14 +702,17 @@ esp_err_t claw_buoy_qnx_send_ack(void) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     ev_id = s_state.event_id;
     rev = s_state.revision;
-    seq = ++s_ack_seq;
+    can_ack = (ev_id > 0 && rev > 0 && !s_state.acked &&
+               s_state.action != CLAW_BUOY_QNX_ACT_NONE &&
+               s_state.action != CLAW_BUOY_QNX_ACT_CLEAR_ALERT);
     xSemaphoreGive(s_lock);
 
-    if (ev_id == 0 || rev == 0) {
+    if (!can_ack) {
         return ESP_ERR_INVALID_STATE;
     }
 
     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    seq = ++s_ack_seq;
     format_utc_iso(utc, sizeof(utc), now_ms);
     snprintf(ack_id, sizeof(ack_id), "ack-ev%" PRIu32 "-%" PRIu32, ev_id, seq);
 
@@ -508,11 +798,9 @@ esp_err_t claw_buoy_qnx_send_aht20(double temp_c, double humidity_pct, bool ok) 
         return ESP_ERR_INVALID_STATE;
     }
 
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    seq = ++s_obs_seq;
-    xSemaphoreGive(s_lock);
-
+    /* Hold s_tx_lock across seq increment and UDP send so concurrent callers preserve wire seq order. */
     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    seq = ++s_obs_seq;
     format_utc_iso(utc, sizeof(utc), now_ms);
     if (ok && isfinite(temp_c) && isfinite(humidity_pct)) {
         long t10 = lround(temp_c * 10.0);

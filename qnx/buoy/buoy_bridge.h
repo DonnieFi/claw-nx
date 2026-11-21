@@ -9,6 +9,7 @@
 
 #define CLAWX_BUOY_MAX_MSG_BYTES 2048
 #define CLAWX_MAX_BUOYS 4
+#define CLAWX_RECEIPT_RING 8
 
 typedef enum {
     CLAWX_BUOY_OK = 0,
@@ -37,6 +38,8 @@ typedef struct {
     bool        ack_seen;
     char        last_ack_boot_id[CLAWX_BOOT_ID_MAX];
     uint32_t    last_ack_seq;
+    char        seen_receipt_ids[CLAWX_RECEIPT_RING][64];
+    size_t      seen_receipt_next;
     uint32_t    sent_count;
     uint32_t    applied_count;
     uint32_t    last_applied_event_id;
@@ -63,7 +66,8 @@ typedef struct {
     uint32_t              seq;
     uint64_t              mono_ms;
     char                  boot_id[CLAWX_BOOT_ID_MAX];
-    char                  id[64];      /* ack_id or command_id */
+    char                  id[128];     /* ack_id or command_id */
+    char                  receipt_id[64];
     char                  stage[16];   /* receipt stage: received/applied/rejected */
     char                  reason[64];
 } clawx_buoy_inbound_t;

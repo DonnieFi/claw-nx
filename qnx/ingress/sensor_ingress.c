@@ -21,19 +21,155 @@ static bool is_lower_hex(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
 }
 
-static bool extract_json_str(const char *json, const char *key, char *dst, size_t dst_cap) {
-    char needle[64];
-    const char *p;
-    size_t i = 0;
-
-    snprintf(needle, sizeof(needle), "\"%s\":\"", key);
-    p = strstr(json, needle);
-    if (!p) {
+static bool is_safe_json_token(const char *s) {
+    if (!s || s[0] == '\0') {
         return false;
     }
-    p += strlen(needle);
+    while (*s != '\0') {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x20 || c == '"' || c == '\\') {
+            return false;
+        }
+        s++;
+    }
+    return true;
+}
+
+static const char *skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    return p;
+}
+
+static const char *skip_json_string(const char *p) {
+    if (*p != '"') {
+        return NULL;
+    }
+    p++;
+    while (*p != '\0') {
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0') {
+                return NULL;
+            }
+            p++;
+            continue;
+        }
+        if (*p == '"') {
+            return p + 1;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static const char *skip_json_value(const char *p) {
+    int depth = 0;
+    p = skip_ws(p);
+    if (*p == '"') {
+        return skip_json_string(p);
+    }
+    if (*p == '{' || *p == '[') {
+        depth = 1;
+        p++;
+        while (*p != '\0' && depth > 0) {
+            if (*p == '"') {
+                p = skip_json_string(p);
+                if (!p) {
+                    return NULL;
+                }
+                continue;
+            }
+            if (*p == '{' || *p == '[') {
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                depth--;
+            }
+            p++;
+        }
+        return (depth == 0) ? p : NULL;
+    }
+    while (*p != '\0' && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+/* Depth-aware JSON object member lookup: matches key strictly at depth 1 of obj. */
+static const char *json_find_field(const char *obj, const char *key, const char **key_start_out) {
+    size_t key_len = strlen(key);
+    const char *p = skip_ws(obj);
+
+    if (*p != '{') {
+        return NULL;
+    }
+    p = skip_ws(p + 1);
+    while (*p != '\0' && *p != '}') {
+        const char *k_start;
+        const char *k_end;
+        size_t k_len;
+
+        if (*p != '"') {
+            return NULL;
+        }
+        k_start = p;
+        k_end = skip_json_string(p);
+        if (!k_end) {
+            return NULL;
+        }
+        k_len = (size_t)((k_end - 1) - (k_start + 1));
+
+        p = skip_ws(k_end);
+        if (*p != ':') {
+            return NULL;
+        }
+        p = skip_ws(p + 1);
+
+        if (k_len == key_len && memcmp(k_start + 1, key, key_len) == 0) {
+            if (key_start_out) {
+                *key_start_out = k_start;
+            }
+            return p;
+        }
+
+        p = skip_json_value(p);
+        if (!p) {
+            return NULL;
+        }
+        p = skip_ws(p);
+        if (*p == ',') {
+            p = skip_ws(p + 1);
+        } else if (*p != '}') {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static bool extract_json_str_in(const char *obj, const char *key, char *dst, size_t dst_cap) {
+    const char *p = json_find_field(obj, key, NULL);
+    size_t i = 0;
+
+    if (!p || *p != '"') {
+        return false;
+    }
+    p++;
     while (*p != '\0' && *p != '"') {
-        if (*p == '\\' || i + 1 >= dst_cap) {
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0' || i + 1 >= dst_cap) {
+                return false;
+            }
+            if (*p == '"' || *p == '\\' || *p == '/') {
+                dst[i++] = *p++;
+            } else {
+                return false;
+            }
+            continue;
+        }
+        if ((unsigned char)*p < 0x20 || i + 1 >= dst_cap) {
             return false;
         }
         dst[i++] = *p++;
@@ -45,24 +181,21 @@ static bool extract_json_str(const char *json, const char *key, char *dst, size_
     return i > 0;
 }
 
-static bool extract_json_u64(const char *json, const char *key, uint64_t *val) {
-    char needle[64];
-    const char *p;
+static bool extract_json_u64_in(const char *obj, const char *key, uint64_t *val) {
+    const char *p = json_find_field(obj, key, NULL);
     char *end = NULL;
     unsigned long long parsed;
 
-    snprintf(needle, sizeof(needle), "\"%s\":", key);
-    p = strstr(json, needle);
-    if (!p) {
-        return false;
-    }
-    p += strlen(needle);
-    if (*p < '0' || *p > '9') {
+    if (!p || *p < '0' || *p > '9') {
         return false;
     }
     errno = 0;
     parsed = strtoull(p, &end, 10);
-    if (errno != 0 || end == p || (*end != ',' && *end != '}')) {
+    if (errno != 0 || end == p) {
+        return false;
+    }
+    end = (char *)skip_ws(end);
+    if (*end != ',' && *end != '}') {
         return false;
     }
     *val = (uint64_t)parsed;
@@ -70,21 +203,17 @@ static bool extract_json_u64(const char *json, const char *key, uint64_t *val) {
 }
 
 /* Parses a signed decimal number (e.g. "27.4" or "-3.25") into exact milli-units without float drift. */
-static bool extract_json_milli(const char *scope, const char *key, int32_t *out_mc) {
-    char needle[64];
-    const char *p;
+static bool extract_json_milli_in(const char *obj, const char *key, int32_t *out_mc) {
+    const char *p = json_find_field(obj, key, NULL);
     int sign = 1;
     int64_t whole = 0;
     int64_t frac = 0;
     int frac_digits = 0;
     bool has_digit = false;
 
-    snprintf(needle, sizeof(needle), "\"%s\":", key);
-    p = strstr(scope, needle);
     if (!p) {
         return false;
     }
-    p += strlen(needle);
     if (*p == '-') {
         sign = -1;
         p++;
@@ -115,6 +244,7 @@ static bool extract_json_milli(const char *scope, const char *key, int32_t *out_
             return false;
         }
     }
+    p = skip_ws(p);
     if (*p != ',' && *p != '}') {
         return false;
     }
@@ -126,14 +256,16 @@ static bool extract_json_milli(const char *scope, const char *key, int32_t *out_
     return true;
 }
 
-/* Strips ,"mac":"<64-hex>" from the canonical JSON auth block to recover signing bytes. */
+/* Strips "mac":"<64-hex>" strictly inside the top-level canonical auth object to recover signing bytes. */
 static bool verify_canonical_hmac(const char *frame, size_t frame_len, const char *secret) {
     char signing_buf[CLAWX_MAX_MSG_BYTES + 1];
     char expected_hex[CLAWX_SHA256_HEX_LEN + 1];
-    const char *auth_start;
-    const char *auth_end;
-    const char *mac_marker;
+    const char *auth_obj;
+    const char *mac_key_start = NULL;
+    const char *mac_val;
     const char *mac_hex;
+    const char *remove_start;
+    const char *remove_end;
     size_t prefix_len;
     size_t suffix_offset;
     size_t suffix_len;
@@ -142,20 +274,17 @@ static bool verify_canonical_hmac(const char *frame, size_t frame_len, const cha
     if (frame_len == 0 || frame_len > CLAWX_MAX_MSG_BYTES || !secret) {
         return false;
     }
-    auth_start = strstr(frame, "\"auth\":{");
-    if (!auth_start) {
+    auth_obj = json_find_field(frame, "auth", NULL);
+    if (!auth_obj || *auth_obj != '{') {
         return false;
     }
-    auth_end = strchr(auth_start, '}');
-    if (!auth_end) {
+    mac_val = json_find_field(auth_obj, "mac", &mac_key_start);
+    if (!mac_val || !mac_key_start || *mac_val != '"') {
         return false;
     }
-    mac_marker = strstr(auth_start, ",\"mac\":\"");
-    if (!mac_marker || mac_marker >= auth_end) {
-        return false;
-    }
-    mac_hex = mac_marker + 8;
-    if (mac_hex + CLAWX_SHA256_HEX_LEN >= auth_end || mac_hex[CLAWX_SHA256_HEX_LEN] != '"') {
+    mac_hex = mac_val + 1;
+    if ((size_t)(mac_hex - frame) + CLAWX_SHA256_HEX_LEN + 1 > frame_len ||
+        mac_hex[CLAWX_SHA256_HEX_LEN] != '"') {
         return false;
     }
     for (i = 0; i < CLAWX_SHA256_HEX_LEN; i++) {
@@ -164,8 +293,18 @@ static bool verify_canonical_hmac(const char *frame, size_t frame_len, const cha
         }
     }
 
-    prefix_len = (size_t)(mac_marker - frame);
-    suffix_offset = (size_t)((mac_hex + CLAWX_SHA256_HEX_LEN + 1) - frame);
+    remove_start = mac_key_start;
+    remove_end = mac_hex + CLAWX_SHA256_HEX_LEN + 1;
+    if (remove_start > auth_obj && remove_start[-1] == ',') {
+        remove_start--;
+    } else if (*remove_end == ',') {
+        remove_end++;
+    } else {
+        return false;
+    }
+
+    prefix_len = (size_t)(remove_start - frame);
+    suffix_offset = (size_t)(remove_end - frame);
     suffix_len = frame_len - suffix_offset;
     if (prefix_len + suffix_len > CLAWX_MAX_MSG_BYTES) {
         return false;
@@ -201,7 +340,8 @@ clawx_ingress_status_t clawx_parse_and_verify_obs(
     char quality[24];
     char key_id[64];
     char scheme[24];
-    const char *readings_pos;
+    const char *auth_obj;
+    const char *readings_obj;
     uint64_t seq = 0;
     uint64_t obs_ms = 0;
     uint64_t sent_ms = 0;
@@ -221,20 +361,26 @@ clawx_ingress_status_t clawx_parse_and_verify_obs(
     copy[frame_len] = '\0';
     memset(out, 0, sizeof(*out));
 
-    if (!extract_json_str(copy, "schema_version", version, sizeof(version)) || strcmp(version, "1.0.0") != 0 ||
-        !extract_json_str(copy, "kind", kind, sizeof(kind)) || strcmp(kind, "sensor_observation") != 0 ||
-        !extract_json_str(copy, "peer_id", peer_id, sizeof(peer_id)) ||
-        !extract_json_str(copy, "device_id", device_id, sizeof(device_id)) ||
-        !extract_json_str(copy, "entity_id", entity_id, sizeof(entity_id)) ||
-        !extract_json_str(copy, "location_scope", scope, sizeof(scope)) ||
-        !extract_json_str(copy, "quality", quality, sizeof(quality)) ||
-        !extract_json_str(copy, "boot_id", out->obs.boot_id, sizeof(out->obs.boot_id)) ||
-        !extract_json_str(copy, "key_id", key_id, sizeof(key_id)) ||
-        !extract_json_str(copy, "scheme", scheme, sizeof(scheme)) ||
-        !extract_json_u64(copy, "seq", &seq) || seq == 0 || seq > UINT32_MAX ||
-        !extract_json_u64(copy, "observed_mono_ms", &obs_ms) ||
-        !extract_json_u64(copy, "sent_mono_ms", &sent_ms) ||
-        !extract_json_u64(copy, "freshness_ttl_ms", &ttl_ms) || ttl_ms == 0) {
+    auth_obj = json_find_field(copy, "auth", NULL);
+    readings_obj = json_find_field(copy, "readings", NULL);
+    if (!auth_obj || *auth_obj != '{' || !readings_obj || *readings_obj != '{') {
+        return CLAWX_INGRESS_ERR_PARSE;
+    }
+
+    if (!extract_json_str_in(copy, "schema_version", version, sizeof(version)) || strcmp(version, "1.0.0") != 0 ||
+        !extract_json_str_in(copy, "kind", kind, sizeof(kind)) || strcmp(kind, "sensor_observation") != 0 ||
+        !extract_json_str_in(copy, "peer_id", peer_id, sizeof(peer_id)) ||
+        !extract_json_str_in(copy, "device_id", device_id, sizeof(device_id)) ||
+        !extract_json_str_in(copy, "entity_id", entity_id, sizeof(entity_id)) ||
+        !extract_json_str_in(copy, "location_scope", scope, sizeof(scope)) ||
+        !extract_json_str_in(copy, "quality", quality, sizeof(quality)) ||
+        !extract_json_str_in(copy, "boot_id", out->obs.boot_id, sizeof(out->obs.boot_id)) ||
+        !extract_json_str_in(auth_obj, "key_id", key_id, sizeof(key_id)) ||
+        !extract_json_str_in(auth_obj, "scheme", scheme, sizeof(scheme)) ||
+        !extract_json_u64_in(copy, "seq", &seq) || seq == 0 || seq > UINT32_MAX ||
+        !extract_json_u64_in(copy, "observed_mono_ms", &obs_ms) ||
+        !extract_json_u64_in(copy, "sent_mono_ms", &sent_ms) ||
+        !extract_json_u64_in(copy, "freshness_ttl_ms", &ttl_ms) || ttl_ms == 0) {
         return CLAWX_INGRESS_ERR_PARSE;
     }
 
@@ -271,15 +417,11 @@ clawx_ingress_status_t clawx_parse_and_verify_obs(
         return CLAWX_INGRESS_ERR_PARSE;
     }
 
-    readings_pos = strstr(copy, "\"readings\":{");
-    if (!readings_pos) {
-        return CLAWX_INGRESS_ERR_PARSE;
-    }
     if (out->obs.quality != CLAWX_QUALITY_UNAVAILABLE) {
-        if (!extract_json_milli(readings_pos, "temp_c", &out->obs.temp_mc)) {
+        if (!extract_json_milli_in(readings_obj, "temp_c", &out->obs.temp_mc)) {
             return CLAWX_INGRESS_ERR_PARSE;
         }
-        (void)extract_json_milli(readings_pos, "humidity_pct", &out->humidity_mpct);
+        (void)extract_json_milli_in(readings_obj, "humidity_pct", &out->humidity_mpct);
     }
 
     out->obs.seq = (uint32_t)seq;
@@ -307,14 +449,20 @@ void clawx_ingress_apply_obs(
         age_ms = parsed->sent_mono_ms - parsed->obs.observed_ms;
     }
 
-    /* Translate sender monotonic age into QNX local CLOCK_MONOTONIC domain. */
+    /* Translate sender monotonic age into QNX local CLOCK_MONOTONIC domain without extending TTL. */
     if (age_ms > local_obs.freshness_ttl_ms) {
         local_obs.quality = CLAWX_QUALITY_UNAVAILABLE;
         local_obs.observed_ms = (now_ms >= age_ms) ? (now_ms - age_ms) : 0;
     } else if (now_ms >= age_ms) {
         local_obs.observed_ms = now_ms - age_ms;
     } else {
+        uint64_t deficit = age_ms - now_ms;
         local_obs.observed_ms = 0;
+        if (deficit >= local_obs.freshness_ttl_ms) {
+            local_obs.quality = CLAWX_QUALITY_UNAVAILABLE;
+        } else {
+            local_obs.freshness_ttl_ms -= deficit;
+        }
     }
 
     if (parsed->is_outdoor) {
@@ -329,10 +477,17 @@ void clawx_ingress_check_stale(
     uint64_t now_ms,
     clawx_output_t *out
 ) {
+    clawx_output_t outdoor_out;
+
     if (!eng || !out) {
         return;
     }
     memset(out, 0, sizeof(*out));
+    if (eng->outdoor.seen && eng->outdoor.fresh &&
+        now_ms > eng->outdoor.observed_ms &&
+        (now_ms - eng->outdoor.observed_ms) > eng->outdoor.freshness_ttl_ms) {
+        clawx_on_timer(eng, CLAWX_TIMER_OUTDOOR_STALE, eng->event_id, now_ms, &outdoor_out);
+    }
     if (eng->indoor.seen && eng->indoor.fresh &&
         now_ms > eng->indoor.observed_ms &&
         (now_ms - eng->indoor.observed_ms) > eng->indoor.freshness_ttl_ms) {
@@ -360,8 +515,9 @@ int clawx_format_signed_obs(
     int n_uns;
     int n_out;
 
-    if (!buf || !auth || !auth->key_id || !auth->peer_id || !auth->entity_id || !auth->secret ||
-        !boot_id || !utc_iso) {
+    if (!buf || !auth || !is_safe_json_token(auth->key_id) || !is_safe_json_token(auth->peer_id) ||
+        !is_safe_json_token(auth->entity_id) || !auth->secret || !is_safe_json_token(boot_id) ||
+        !is_safe_json_token(utc_iso)) {
         return -1;
     }
 
@@ -533,12 +689,17 @@ int clawx_udp_poll_step(
 
     n = recvfrom(sock_fd, pkt, sizeof(pkt), 0, NULL, NULL);
     if (n <= 0) {
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNREFUSED)) {
+            clawx_ingress_check_stale(eng, now_ms, out);
+            return 0;
+        }
         return -1;
     }
     if ((size_t)n > CLAWX_MAX_MSG_BYTES) {
         if (status_out) {
             *status_out = CLAWX_INGRESS_ERR_SIZE;
         }
+        clawx_ingress_check_stale(eng, now_ms, out);
         return 1;
     }
 
@@ -547,6 +708,7 @@ int clawx_udp_poll_step(
         *status_out = st;
     }
     if (st != CLAWX_INGRESS_OK) {
+        clawx_ingress_check_stale(eng, now_ms, out);
         return 1;
     }
 

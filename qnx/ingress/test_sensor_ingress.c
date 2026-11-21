@@ -427,6 +427,103 @@ static void test_unavailable_quality_frame(void) {
     assert(has_action(&out, CLAWX_ACT_BUOY_UNAVAILABLE));
 }
 
+static void test_early_boot_age_and_key_smuggling_and_stale_starvation(void) {
+    /* 1. Early-boot fresh observation (20s old, 30s TTL) at now_ms=5000 must expire at ~15001, not 30001. */
+    clawx_engine_t eng;
+    clawx_parsed_obs_t parsed;
+    clawx_output_t out;
+
+    clawx_engine_init(&eng, NULL);
+    memset(&parsed, 0, sizeof(parsed));
+    strcpy(parsed.obs.boot_id, "esp-boot-011");
+    parsed.obs.seq = 1;
+    parsed.obs.observed_ms = 5000;
+    parsed.sent_mono_ms = 25000; /* 20s old */
+    parsed.obs.freshness_ttl_ms = 30000;
+    parsed.obs.temp_mc = 24000;
+    parsed.obs.quality = CLAWX_QUALITY_OK;
+
+    clawx_ingress_apply_obs(&eng, &parsed, 5000, &out);
+    assert(eng.indoor.fresh);
+    assert(eng.indoor.observed_ms == 0);
+    assert(eng.indoor.freshness_ttl_ms == 15000);
+    clawx_ingress_check_stale(&eng, 15000, &out);
+    assert(eng.indoor.fresh);
+    clawx_ingress_check_stale(&eng, 15001, &out);
+    assert(!eng.indoor.fresh && eng.state == CLAWX_STATE_UNAVAILABLE);
+
+    /* 2. Nested readings:{"seq":999} must NOT shadow top-level seq:7. */
+    {
+        static const char *uns =
+            "{\"auth\":{\"key_id\":\"test-esp8266-office\",\"scheme\":\"hmac-sha256\"},"
+            "\"boot_id\":\"esp-boot-012\",\"device_id\":\"esp8266.office.1\","
+            "\"entity_id\":\"room.office.dht11\",\"freshness_ttl_ms\":30000,"
+            "\"kind\":\"sensor_observation\",\"locality\":\"local_lan\","
+            "\"location_scope\":\"indoor\",\"observed_mono_ms\":1000,"
+            "\"observed_utc\":\"2026-11-20T12:00:01Z\",\"peer_id\":\"esp8266.office.1\","
+            "\"quality\":\"ok\",\"readings\":{\"seq\":999,\"temp_c\":25.5},"
+            "\"schema_version\":\"1.0.0\",\"sent_mono_ms\":1000,"
+            "\"sent_utc\":\"2026-11-20T12:00:01Z\",\"seq\":7,"
+            "\"units\":{\"temp_c\":\"degC\"}}";
+        char mac_hex[CLAWX_SHA256_HEX_LEN + 1];
+        char signed_msg[CLAWX_MAX_MSG_BYTES + 1];
+        int n;
+
+        clawx_hmac_sha256_hex(
+            (const uint8_t *)TEST_ESP_AUTH.secret,
+            strlen(TEST_ESP_AUTH.secret),
+            (const uint8_t *)uns,
+            strlen(uns),
+            mac_hex
+        );
+        n = snprintf(
+            signed_msg,
+            sizeof(signed_msg),
+            "{\"auth\":{\"key_id\":\"test-esp8266-office\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
+            "\"boot_id\":\"esp-boot-012\",\"device_id\":\"esp8266.office.1\","
+            "\"entity_id\":\"room.office.dht11\",\"freshness_ttl_ms\":30000,"
+            "\"kind\":\"sensor_observation\",\"locality\":\"local_lan\","
+            "\"location_scope\":\"indoor\",\"observed_mono_ms\":1000,"
+            "\"observed_utc\":\"2026-11-20T12:00:01Z\",\"peer_id\":\"esp8266.office.1\","
+            "\"quality\":\"ok\",\"readings\":{\"seq\":999,\"temp_c\":25.5},"
+            "\"schema_version\":\"1.0.0\",\"sent_mono_ms\":1000,"
+            "\"sent_utc\":\"2026-11-20T12:00:01Z\",\"seq\":7,"
+            "\"units\":{\"temp_c\":\"degC\"}}",
+            mac_hex
+        );
+        assert(n > 0);
+        assert(clawx_parse_and_verify_obs(signed_msg, (size_t)n, &TEST_ESP_AUTH, &parsed) == CLAWX_INGRESS_OK);
+        assert(parsed.obs.seq == 7);
+    }
+
+    /* 3. Rejected UDP packets arriving after TTL must NOT starve staleness detection. */
+    {
+        uint16_t port = 0;
+        int sock_fd = clawx_udp_bind("127.0.0.1", 0, &port);
+        clawx_ingress_status_t st;
+        char frame[CLAWX_MAX_MSG_BYTES + 1];
+        int len;
+
+        assert(sock_fd >= 0);
+        clawx_engine_init(&eng, NULL);
+        len = clawx_format_signed_obs(
+            frame, sizeof(frame), &TEST_ESP_AUTH, "esp-boot-013", 1, 1000,
+            "2026-11-20T12:00:01Z", 30000, 24000, 45
+        );
+        send_udp(port, frame, (size_t)len);
+        assert(clawx_udp_poll_step(sock_fd, 200, &TEST_ESP_AUTH, &eng, 10000, &out, &st) == 1);
+        assert(eng.indoor.fresh);
+
+        /* Flood a rejected garbage packet after TTL expired: staleness must still fire. */
+        send_udp(port, "bad-json", 8);
+        assert(clawx_udp_poll_step(sock_fd, 200, &TEST_ESP_AUTH, &eng, 40001, &out, &st) == 1);
+        assert(st == CLAWX_INGRESS_ERR_PARSE);
+        assert(!eng.indoor.fresh && eng.state == CLAWX_STATE_UNAVAILABLE);
+        assert(has_action(&out, CLAWX_ACT_BUOY_UNAVAILABLE));
+        close(sock_fd);
+    }
+}
+
 int main(void) {
     test_rfc4231_hmac_and_sha256();
     test_protocol_v1_fixture_parity();
@@ -434,6 +531,7 @@ int main(void) {
     test_udp_loopback_lifecycle();
     test_pre_stale_observation_after_boot();
     test_unavailable_quality_frame();
-    printf("qnx/ingress: all 6 sensor ingress test suites passed\n");
+    test_early_boot_age_and_key_smuggling_and_stale_starvation();
+    printf("qnx/ingress: all 7 sensor ingress test suites passed\n");
     return 0;
 }

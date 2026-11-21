@@ -46,6 +46,21 @@ static void handle_signal(int sig) {
     g_stop = 1;
 }
 
+static bool parse_long_strict(const char *s, long min_val, long max_val, long *out) {
+    char *end = NULL;
+    long v;
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < min_val || v > max_val) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
 static uint64_t mono_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -140,6 +155,7 @@ int main(int argc, char **argv) {
     const char *secret;
     clawx_peer_auth_t auth;
     clawx_engine_t eng;
+    struct sigaction sa;
     uint16_t bound_port = 0;
     int sock_fd;
     int i;
@@ -150,8 +166,8 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
             bind_ip = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-            unsigned long p = strtoul(argv[++i], NULL, 10);
-            if (p == 0 || p > 65535UL) {
+            long p = 0;
+            if (!parse_long_strict(argv[++i], 1, 65535, &p)) {
                 fprintf(stderr, "invalid --port\n");
                 return 2;
             }
@@ -165,8 +181,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--secret-env") == 0 && i + 1 < argc) {
             secret_env = argv[++i];
         } else if (strcmp(argv[i], "--poll-ms") == 0 && i + 1 < argc) {
-            long pm = strtol(argv[++i], NULL, 10);
-            if (pm < 10 || pm > 5000) {
+            long pm = 0;
+            if (!parse_long_strict(argv[++i], 10, 5000, &pm)) {
                 fprintf(stderr, "invalid --poll-ms (expected 10..5000)\n");
                 return 2;
             }
@@ -192,10 +208,6 @@ int main(int argc, char **argv) {
     {
         struct sched_param sp;
         slog2_buffer_set_config_t scfg;
-        memset(&sp, 0, sizeof(sp));
-        sp.sched_priority = INGRESS_QNX_PRIORITY;
-        (void)sched_setparam(0, &sp);
-
         memset(&scfg, 0, sizeof(scfg));
         scfg.buffer_set_name = "clawx_ingress";
         scfg.num_buffers = 1;
@@ -203,11 +215,22 @@ int main(int argc, char **argv) {
         scfg.buffer_config[0].buffer_name = "udp";
         scfg.buffer_config[0].num_pages = 1;
         (void)slog2_register(&scfg, &g_slog_buf, 0);
+
+        memset(&sp, 0, sizeof(sp));
+        sp.sched_priority = INGRESS_QNX_PRIORITY;
+        if (sched_setparam(0, &sp) != 0) {
+            snprintf(msg, sizeof(msg), "sched_setparam(prio=%d) failed: %s", INGRESS_QNX_PRIORITY, strerror(errno));
+            log_line(SLOG_CODE_OBS, "WARN", 0, msg);
+        }
     }
 #endif
 
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
 
     auth.peer_id = peer_id;
     auth.entity_id = entity_id;
@@ -280,6 +303,13 @@ int main(int argc, char **argv) {
             clawx_ingress_status_t st;
 
             if (n <= 0) {
+                clawx_ingress_check_stale(&eng, now_ms, &out);
+                log_actions(&out);
+                if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNREFUSED) {
+                    fprintf(stderr, "recvfrom failed: %s\n", strerror(errno));
+                    close(sock_fd);
+                    return 1;
+                }
                 continue;
             }
             if ((size_t)n > CLAWX_MAX_MSG_BYTES) {
@@ -293,6 +323,8 @@ int main(int argc, char **argv) {
                     eng.event_id,
                     "dropped oversized packet (>2048 bytes)"
                 );
+                clawx_ingress_check_stale(&eng, now_ms, &out);
+                log_actions(&out);
                 if (run_once) {
                     break;
                 }
@@ -312,6 +344,8 @@ int main(int argc, char **argv) {
                     eng.event_id,
                     msg
                 );
+                clawx_ingress_check_stale(&eng, now_ms, &out);
+                log_actions(&out);
                 if (run_once) {
                     break;
                 }

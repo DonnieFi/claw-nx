@@ -1,13 +1,15 @@
 # claw-nx QNX Buoy Coordinator (`claw-nx-pxl.5`)
 
-Pure C99, zero-dependency local-LAN Buoy coordinator targeting QNX 8.0 (`io-sock`, `poll`, `CLOCK_MONOTONIC`, `slog2`, priority `12`) and Linux host tests.
+Pure C99, zero-dependency local-LAN Buoy coordinator targeting QNX 8.0 (`io-sock`, `poll`, `CLOCK_MONOTONIC`, `slog2`, network worker priority `10`) and Linux host tests.
 
 ## What it does
 
 - Fans out signed canonical `protocol/v1` `actuator_command` frames (`display_alert`, `sync_ack`, `clear_alert`, `display_unavailable`, `display_personality`) to up to 4 registered Claw Buoy peers over local LAN UDP without OpenClaw or WAN.
-- Verifies inbound Buoy `command_receipt` (`received` / `applied` / `rejected`) and `ack_event` frames using constant-time HMAC-SHA256 (`qnx/ingress/hmac_sha256.c`) and strict peer/key/entity binding.
-- Tracks per-Buoy `(boot_id, seq)` to drop duplicate, out-of-order, or bad-reboot ack replays.
+- Verifies inbound Buoy `command_receipt` (`received` / `applied` / `rejected`, deduplicated by `receipt_id`) and `ack_event` frames using depth-aware JSON parsing, constant-time HMAC-SHA256 (`qnx/ingress/hmac_sha256.c`), and strict peer/key/entity binding.
+- Tracks per-Buoy `(boot_id, seq)` to drop duplicate or out-of-order ACK replays while tolerating lost initial packets after a Buoy reboot.
 - On valid `ack_event` from any Buoy, feeds `clawx_on_ack()` (cancelling `CLAWX_TIMER_ACK_DEADLINE`) and immediately fans out `sync_ack` to **all** registered Buoys.
+
+*(Note: standalone `clawx_buoy_coord` validates ACK/receipt wire handling and fanout mechanics; live sensor-driven alerts link `buoy_bridge.c` directly into the `/dev/clawx` rule daemon in `claw-nx-pxl.13`.)*
 
 ## Host tests (Linux)
 

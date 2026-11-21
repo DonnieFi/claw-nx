@@ -22,7 +22,11 @@ typedef struct {
     claw_buoy_qnx_action_t action;
     uint32_t               event_id;
     uint32_t               revision;
-    uint64_t               ack_deadline_mono_ms;
+    uint64_t               last_issued_mono_ms;        /* Sender QNX monotonic ms (for reboot detection) */
+    uint64_t               last_rx_local_mono_ms;      /* ESP32 monotonic ms of last accepted command */
+    char                   last_issued_utc[24];        /* Sender ISO-8601 UTC (guards delayed replays) */
+    uint64_t               ack_remaining_ms;           /* Relative window derived from QNX command */
+    uint64_t               local_ack_deadline_mono_ms; /* Translated to ESP32 esp_timer monotonic ms */
     bool                   acked;
     char                   level[24];          /* normal, unavailable, warning_1, warning_1_escalated, warning_2 */
     char                   classification[24]; /* none, room_incident, weather, unknown */
@@ -50,7 +54,7 @@ typedef struct {
 /* Starts the local-LAN QNX UDP listener task independently of OpenClaw Gateway state. */
 esp_err_t claw_buoy_qnx_lan_start(const claw_buoy_qnx_config_t *cfg);
 
-/* Sends a signed protocol/v1 ack_event for the currently active QNX alert directly over LAN. */
+/* Sends a signed protocol/v1 ack_event for the currently active unacked QNX alert over LAN. */
 esp_err_t claw_buoy_qnx_send_ack(void);
 
 /* Copies the latest authoritative QNX alert state for UI rendering. */

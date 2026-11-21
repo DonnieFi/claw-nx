@@ -89,6 +89,8 @@ Desktop.ini
 *credentials*.json
 *secrets*.json
 firmware/esp8266/secrets.h
+firmware/claw-buoy-qnx/qnx_buoy_config.h
+firmware/claw-buoy-qnx/private_buoy_config.h
 
 # Logs and local databases
 *.log
