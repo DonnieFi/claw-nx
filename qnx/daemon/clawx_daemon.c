@@ -179,11 +179,14 @@ static bool parse_long_strict(const char *s, long min_val, long max_val, long *o
     return true;
 }
 
-/* Parses "<peer_id>@<ip>:<port>" into persistent storage. */
+/* Parses "<peer_id>@<ip>:<port>" or "<peer_id>,<entity_id>@<ip>:<port>" into persistent storage. */
 static bool parse_buoy_spec(const char *spec, buoy_spec_storage_t *out) {
     const char *at;
     const char *colon;
+    const char *comma;
+    size_t left_len;
     size_t peer_len;
+    size_t entity_len;
     size_t ip_len;
     long port_val = 0;
 
@@ -198,9 +201,20 @@ static bool parse_buoy_spec(const char *spec, buoy_spec_storage_t *out) {
     if (!colon || colon == at + 1) {
         return false;
     }
-    peer_len = (size_t)(at - spec);
+    left_len = (size_t)(at - spec);
+    comma = memchr(spec, ',', left_len);
+    if (comma != NULL) {
+        peer_len = (size_t)(comma - spec);
+        entity_len = (size_t)(at - (comma + 1));
+    } else {
+        peer_len = left_len;
+        entity_len = left_len;
+    }
     ip_len = (size_t)(colon - (at + 1));
-    if (peer_len >= sizeof(out->peer_id) || ip_len >= sizeof(out->ip)) {
+    if (peer_len == 0 || entity_len == 0 ||
+        peer_len >= sizeof(out->peer_id) ||
+        entity_len >= sizeof(out->entity_id) ||
+        ip_len >= sizeof(out->ip)) {
         return false;
     }
     if (!parse_long_strict(colon + 1, 1, 65535, &port_val)) {
@@ -210,8 +224,12 @@ static bool parse_buoy_spec(const char *spec, buoy_spec_storage_t *out) {
     memset(out, 0, sizeof(*out));
     memcpy(out->peer_id, spec, peer_len);
     out->peer_id[peer_len] = '\0';
-    memcpy(out->entity_id, spec, peer_len);
-    out->entity_id[peer_len] = '\0';
+    if (comma != NULL) {
+        memcpy(out->entity_id, comma + 1, entity_len);
+    } else {
+        memcpy(out->entity_id, spec, entity_len);
+    }
+    out->entity_id[entity_len] = '\0';
     memcpy(out->ip, at + 1, ip_len);
     out->ip[ip_len] = '\0';
     out->port = (uint16_t)port_val;
