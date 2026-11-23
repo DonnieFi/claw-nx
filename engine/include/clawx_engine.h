@@ -103,6 +103,7 @@ typedef struct {
     uint64_t               deadline_ms;
     bool                   room_fault;
     bool                   urgent;
+    char                   personality_text[168];
 } clawx_action_t;
 
 typedef struct {

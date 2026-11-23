@@ -33,6 +33,7 @@
 #define CLAWX_DEFAULT_STATEDIR "/tmp/clawx-state"
 #define CLAWX_INBOX_CAP        32
 #define CLAWX_OUTQ_CAP         32
+#define CLAWX_TELEM_CAP        8
 #define CLAWX_TIMER_SLOTS      8
 #define CLAWX_SLOG_RULE        10U
 #define CLAWX_SLOG_NET         20U
@@ -45,17 +46,25 @@
 
 typedef enum {
     IN_KIND_OBS = 1,
-    IN_KIND_BUOY_ACK = 2
+    IN_KIND_BUOY_ACK = 2,
+    IN_KIND_PERSONALITY = 3
 } inbound_kind_t;
 
 typedef struct {
-    inbound_kind_t     kind;
-    bool               urgent;
-    clawx_parsed_obs_t obs;
-    uint32_t           ack_event_id;
-    uint32_t           ack_revision;
-    uint64_t           rx_mono_ms;
+    inbound_kind_t          kind;
+    bool                    urgent;
+    clawx_parsed_obs_t      obs;
+    uint32_t                ack_event_id;
+    uint32_t                ack_revision;
+    clawx_personality_req_t personality;
+    uint64_t                rx_mono_ms;
 } inbound_item_t;
+
+typedef struct {
+    char     frame[CLAWX_MAX_MSG_BYTES + 1];
+    size_t   len;
+    uint32_t seq;
+} telemetry_item_t;
 
 typedef struct {
     clawx_action_t action;
@@ -87,6 +96,7 @@ typedef struct {
     clawx_engine_t         eng;
     clawx_peer_auth_t      indoor_auth;
     clawx_peer_auth_t      outdoor_auth;
+    clawx_qnx_signer_t     openclaw_signer;
     clawx_buoy_hub_t       buoy_hub;
     buoy_spec_storage_t    buoy_specs[CLAWX_MAX_BUOYS];
     size_t                 buoy_spec_count;
@@ -112,17 +122,21 @@ typedef struct {
     pthread_cond_t         outq_cv;
     outbound_job_t         outq[CLAWX_OUTQ_CAP];
     size_t                 outq_count;
+    telemetry_item_t       telem_q[CLAWX_TELEM_CAP];
+    size_t                 telem_count;
     uint32_t               dropped_outbound;
     bool                   need_disk_sync;
     clawx_engine_t         eng_snapshot;
     uint32_t               snap_timer_fires;
 
-    /* Metrics for timing/continuity evidence (pxl.13 / pxl.18 / pxl.22 / pxl.23). */
+    /* Metrics for timing/continuity evidence (pxl.13 / pxl.18 / pxl.22 / pxl.23 / pxl.29). */
     uint64_t               eval_count;
     uint64_t               eval_max_us;
     uint32_t               unblock_events;
     uint32_t               timer_fires;
     uint32_t               stale_pulse_drops;
+    uint32_t               personality_accepted;
+    uint32_t               personality_rejected;
 
     volatile sig_atomic_t  stop;
 } daemon_ctx_t;
@@ -460,6 +474,24 @@ static bool push_inbox_item(daemon_ctx_t *ctx, const inbound_item_t *item) {
     return (MsgSendPulse(ctx->coid, SIGEV_PULSE_PRIO_INHERIT, ctx->inbox_pulse_code, 0) == 0);
 }
 
+static void enqueue_telemetry_frame(daemon_ctx_t *ctx, const char *frame, size_t len, uint32_t seq) {
+    if (!ctx || !frame || len == 0 || len > CLAWX_MAX_MSG_BYTES || !ctx->adapter_ip || ctx->adapter_port == 0) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->outq_mu);
+    if (ctx->telem_count >= CLAWX_TELEM_CAP) {
+        memmove(&ctx->telem_q[0], &ctx->telem_q[1], (CLAWX_TELEM_CAP - 1) * sizeof(ctx->telem_q[0]));
+        ctx->telem_count = CLAWX_TELEM_CAP - 1;
+    }
+    memcpy(ctx->telem_q[ctx->telem_count].frame, frame, len);
+    ctx->telem_q[ctx->telem_count].frame[len] = '\0';
+    ctx->telem_q[ctx->telem_count].len = len;
+    ctx->telem_q[ctx->telem_count].seq = seq;
+    ctx->telem_count++;
+    pthread_cond_signal(&ctx->outq_cv);
+    pthread_mutex_unlock(&ctx->outq_mu);
+}
+
 static int on_inbox_pulse(message_context_t *ctp, int code, unsigned flags, void *handle) {
     daemon_ctx_t *ctx = (daemon_ctx_t *)handle;
     inbound_item_t batch[CLAWX_INBOX_CAP];
@@ -486,8 +518,51 @@ static int on_inbox_pulse(message_context_t *ctp, int code, unsigned flags, void
 
         if (batch[i].kind == IN_KIND_OBS) {
             clawx_ingress_apply_obs(&ctx->eng, &batch[i].obs, now_ms, &out);
-        } else {
+        } else if (batch[i].kind == IN_KIND_BUOY_ACK) {
             clawx_on_ack(&ctx->eng, batch[i].ack_event_id, batch[i].ack_revision, now_ms, &out);
+        } else if (batch[i].kind == IN_KIND_PERSONALITY) {
+            char now_utc[32];
+            char log_msg[256];
+            uint64_t exp_qnx_ms = 0;
+            size_t j;
+            bool accepted = false;
+
+            utc_now_iso(now_utc, sizeof(now_utc));
+            /* Reject immediately if UTC expiry has already passed or relative window is non-positive. */
+            if (batch[i].personality.expires_mono_ms > batch[i].personality.issued_mono_ms &&
+                strcmp(now_utc, batch[i].personality.expires_utc) <= 0) {
+                uint64_t rel_ms = batch[i].personality.expires_mono_ms - batch[i].personality.issued_mono_ms;
+                exp_qnx_ms = now_ms + rel_ms;
+            }
+            clawx_on_personality(
+                &ctx->eng,
+                batch[i].personality.event_id,
+                batch[i].personality.revision,
+                exp_qnx_ms,
+                now_ms,
+                &out
+            );
+            for (j = 0; j < out.count; ++j) {
+                if (out.items[j].kind == CLAWX_ACT_BUOY_PERSONALITY) {
+                    snprintf(out.items[j].personality_text, sizeof(out.items[j].personality_text),
+                             "%s", batch[i].personality.text);
+                    accepted = true;
+                }
+            }
+            if (accepted) {
+                ctx->personality_accepted++;
+                snprintf(log_msg, sizeof(log_msg), "personality_accepted rev=%" PRIu32 " text=%s",
+                         batch[i].personality.revision, batch[i].personality.text);
+                log_slog(ctx, CLAWX_SLOG_RULE, SLOG2_INFO, batch[i].personality.event_id, log_msg);
+            } else {
+                ctx->personality_rejected++;
+                snprintf(log_msg, sizeof(log_msg),
+                         "personality_rejected req_ev=%" PRIu32 " req_rev=%" PRIu32 " active_ev=%" PRIu32 " active_rev=%" PRIu32 " state=%s exp_utc=%s",
+                         batch[i].personality.event_id, batch[i].personality.revision,
+                         ctx->eng.event_id, ctx->eng.revision, state_label(ctx->eng.state),
+                         batch[i].personality.expires_utc);
+                log_slog(ctx, CLAWX_SLOG_RULE, SLOG2_WARNING, batch[i].personality.event_id, log_msg);
+            }
         }
         handle_engine_output(ctx, &out, now_ms);
 
@@ -574,7 +649,8 @@ static int dev_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
         "{\"state\":\"%s\",\"classification\":\"%s\",\"event_id\":%" PRIu32 ","
         "\"revision\":%" PRIu32 ",\"acked\":%s,\"eval_count\":%" PRIu64 ","
         "\"eval_max_us\":%" PRIu64 ",\"dropped_inbound\":%" PRIu32 ","
-        "\"dropped_outbound\":%" PRIu32 ",\"stale_pulse_drops\":%" PRIu32 "}\n",
+        "\"dropped_outbound\":%" PRIu32 ",\"stale_pulse_drops\":%" PRIu32 ","
+        "\"personality_accepted\":%" PRIu32 ",\"personality_rejected\":%" PRIu32 "}\n",
         state_label(g_ctx->eng.state),
         class_label(g_ctx->eng.classification),
         g_ctx->eng.event_id,
@@ -584,7 +660,9 @@ static int dev_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
         g_ctx->eval_max_us,
         dropped_in,
         dropped_out,
-        g_ctx->stale_pulse_drops
+        g_ctx->stale_pulse_drops,
+        g_ctx->personality_accepted,
+        g_ctx->personality_rejected
     );
     if (len < 0 || (size_t)len >= sizeof(status)) {
         return EIO;
@@ -641,6 +719,7 @@ static int dev_io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *oc
     now_ms = t0_ns / 1000000ULL;
     clawx_ingress_apply_obs(&g_ctx->eng, &parsed, now_ms, &out);
     handle_engine_output(g_ctx, &out, now_ms);
+    enqueue_telemetry_frame(g_ctx, buf, nbytes, parsed.obs.seq);
     eval_us = (mono_now_ns() - t0_ns) / 1000ULL;
     g_ctx->eval_count++;
     if (eval_us > g_ctx->eval_max_us) {
@@ -707,21 +786,37 @@ static void *net_ingress_thread(void *arg) {
                 memset(&item, 0, sizeof(item));
                 if (clawx_parse_and_verify_obs(pkt, (size_t)n, &ctx->indoor_auth, &item.obs) == CLAWX_INGRESS_OK ||
                     clawx_parse_and_verify_obs(pkt, (size_t)n, &ctx->outdoor_auth, &item.obs) == CLAWX_INGRESS_OK) {
+                    char lmsg[160];
+                    snprintf(lmsg, sizeof(lmsg), "obs_rx scope=%s boot=%s seq=%" PRIu32 " temp_mc=%" PRId32 " q=%d",
+                             item.obs.is_outdoor ? "outdoor" : "indoor",
+                             item.obs.obs.boot_id, item.obs.obs.seq, item.obs.obs.temp_mc, (int)item.obs.obs.quality);
+                    log_slog(ctx, CLAWX_SLOG_NET, SLOG2_INFO, ctx->eng.event_id, lmsg);
                     item.kind = IN_KIND_OBS;
                     item.urgent = !item.obs.is_outdoor;
+                    item.rx_mono_ms = mono_now_ms();
+                    (void)push_inbox_item(ctx, &item);
+                    enqueue_telemetry_frame(ctx, pkt, (size_t)n, item.obs.obs.seq);
+                } else if (clawx_buoy_parse_personality_cmd(pkt, (size_t)n, &ctx->openclaw_signer, &item.personality)) {
+                    item.kind = IN_KIND_PERSONALITY;
+                    item.urgent = false;
                     item.rx_mono_ms = mono_now_ms();
                     (void)push_inbox_item(ctx, &item);
                 }
             } else if (pfds[i].fd == ctx->buoy_fd) {
                 clawx_buoy_inbound_t in;
+                inbound_item_t item;
+                memset(&item, 0, sizeof(item));
                 if (clawx_buoy_parse_inbound(&ctx->buoy_hub, pkt, (size_t)n, &in) == CLAWX_BUOY_OK &&
                     in.kind == CLAWX_BUOY_MSG_ACK) {
-                    inbound_item_t item;
-                    memset(&item, 0, sizeof(item));
                     item.kind = IN_KIND_BUOY_ACK;
                     item.urgent = true;
                     item.ack_event_id = in.event_id;
                     item.ack_revision = in.revision;
+                    item.rx_mono_ms = mono_now_ms();
+                    (void)push_inbox_item(ctx, &item);
+                } else if (clawx_buoy_parse_personality_cmd(pkt, (size_t)n, &ctx->openclaw_signer, &item.personality)) {
+                    item.kind = IN_KIND_PERSONALITY;
+                    item.urgent = false;
                     item.rx_mono_ms = mono_now_ms();
                     (void)push_inbox_item(ctx, &item);
                 }
@@ -738,14 +833,16 @@ static void *io_worker_thread(void *arg) {
     try_set_thread_prio(ctx, CLAWX_PRIO_IO, "io_worker");
 
     while (!is_stopped(ctx)) {
+        static telemetry_item_t telem_batch[CLAWX_TELEM_CAP];
         outbound_job_t batch[CLAWX_OUTQ_CAP];
         clawx_engine_t eng_snap;
         size_t n = 0;
+        size_t tn = 0;
         bool sync_now = false;
         size_t i;
 
         pthread_mutex_lock(&ctx->outq_mu);
-        if (ctx->outq_count == 0 && !ctx->need_disk_sync && !is_stopped(ctx)) {
+        if (ctx->outq_count == 0 && ctx->telem_count == 0 && !ctx->need_disk_sync && !is_stopped(ctx)) {
             struct timespec ts;
             if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
                 ts.tv_sec += 1;
@@ -757,10 +854,27 @@ static void *io_worker_thread(void *arg) {
             memcpy(batch, ctx->outq, n * sizeof(batch[0]));
             ctx->outq_count = 0;
         }
+        tn = ctx->telem_count;
+        if (tn > 0) {
+            memcpy(telem_batch, ctx->telem_q, tn * sizeof(telem_batch[0]));
+            ctx->telem_count = 0;
+        }
         eng_snap = ctx->eng_snapshot;
         sync_now = ctx->need_disk_sync;
         ctx->need_disk_sync = false;
         pthread_mutex_unlock(&ctx->outq_mu);
+
+        if (tn > 0 && ctx->adapter_ip && ctx->adapter_port > 0) {
+            for (i = 0; i < tn; ++i) {
+                char fmsg[96];
+                int hrc = clawx_outbox_post_json(
+                    ctx->adapter_ip, ctx->adapter_port, "/ingest",
+                    telem_batch[i].frame, telem_batch[i].len, 300
+                );
+                snprintf(fmsg, sizeof(fmsg), "obs_fwd seq=%" PRIu32 " http=%d", telem_batch[i].seq, hrc);
+                log_slog(ctx, CLAWX_SLOG_IO, (hrc >= 200 && hrc < 300) ? SLOG2_INFO : SLOG2_WARNING, eng_snap.event_id, fmsg);
+            }
+        }
 
         for (i = 0; i < n; ++i) {
             clawx_output_t single;
@@ -986,6 +1100,10 @@ int main(int argc, char **argv) {
     ctx->outbox_signer.peer_id = getenv("CLAWX_QNX_PEER") ? getenv("CLAWX_QNX_PEER") : "qnx.orchestrator";
     ctx->outbox_signer.key_id = getenv("CLAWX_QNX_KEY_ID") ? getenv("CLAWX_QNX_KEY_ID") : "qnx-orchestrator";
     ctx->outbox_signer.secret = getenv("CLAWX_QNX_SECRET");
+
+    ctx->openclaw_signer.peer_id = getenv("CLAWX_OPENCLAW_PEER") ? getenv("CLAWX_OPENCLAW_PEER") : "adapter.openclaw";
+    ctx->openclaw_signer.key_id = getenv("CLAWX_OPENCLAW_KEY_ID") ? getenv("CLAWX_OPENCLAW_KEY_ID") : "test-openclaw-adapter";
+    ctx->openclaw_signer.secret = getenv("CLAWX_OPENCLAW_SECRET");
 
     ctx->light_cfg.peer_id = getenv("CLAWX_LIGHT_PEER") ? getenv("CLAWX_LIGHT_PEER") : "light.office.1";
     ctx->light_cfg.key_id = getenv("CLAWX_LIGHT_KEY_ID") ? getenv("CLAWX_LIGHT_KEY_ID") : "light-office";

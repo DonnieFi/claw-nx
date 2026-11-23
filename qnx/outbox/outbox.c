@@ -1135,6 +1135,20 @@ static int http_post_json_bounded(
     return code;
 }
 
+int clawx_outbox_post_json(
+    const char *adapter_ip,
+    uint16_t adapter_port,
+    const char *path,
+    const char *body,
+    size_t body_len,
+    uint32_t timeout_ms
+) {
+    if (!adapter_ip || adapter_port == 0 || !path || !body || body_len == 0) {
+        return -1;
+    }
+    return http_post_json_bounded(adapter_ip, adapter_port, path, body, body_len, timeout_ms);
+}
+
 static bool is_permanent_client_reject(int http_code) {
     /* Dead-letter permanently malformed payloads (400/404/405/413/422 etc.) so they cannot wedge
      * the head of the outbox forever, while retrying auth (401/403) and transient (408/429/5xx). */

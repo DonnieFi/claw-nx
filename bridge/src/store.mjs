@@ -589,6 +589,15 @@ export class AdapterStore {
     });
   }
 
+  _computeAgeMs(row, nowMonoMs) {
+    if (!row) {
+      return null;
+    }
+    return nowMonoMs !== null
+      ? Math.max(0, nowMonoMs - row.observed_mono_ms)
+      : Math.max(0, this.wallNowMs() - row.received_epoch_ms) + (row.pre_ingest_age_ms || 0);
+  }
+
   _evalFreshness(row, nowMonoMs) {
     if (!row) {
       return "missing";
@@ -596,10 +605,7 @@ export class AdapterStore {
     if (row.quality === "unavailable") {
       return row.location_scope === "outdoor" ? "stale" : "unavailable";
     }
-    const ageMs =
-      nowMonoMs !== null
-        ? Math.max(0, nowMonoMs - row.observed_mono_ms)
-        : Math.max(0, this.wallNowMs() - row.received_epoch_ms) + (row.pre_ingest_age_ms || 0);
+    const ageMs = this._computeAgeMs(row, nowMonoMs);
     if (ageMs > row.freshness_ttl_ms) {
       return row.location_scope === "outdoor" ? "stale" : "unavailable";
     }
@@ -615,6 +621,7 @@ export class AdapterStore {
     return devs.map((d) => {
       const s = sensors.get(d.entity_id);
       const freshness = s ? this._evalFreshness(s, nowMonoMs) : d.locality === "wan" ? "missing" : "unknown";
+      const ageMs = s ? this._computeAgeMs(s, nowMonoMs) : null;
       return {
         entity_id: d.entity_id,
         device_id: d.device_id,
@@ -624,8 +631,14 @@ export class AdapterStore {
         demo_scope: d.demo_scope,
         permission_basis: d.permission_basis,
         freshness,
+        boot_id: s ? s.boot_id : null,
+        seq: s ? s.last_seq : null,
+        age_ms: ageMs,
+        age_seconds: ageMs !== null ? Math.round(ageMs / 100) / 10 : null,
+        freshness_ttl_ms: s ? s.freshness_ttl_ms : null,
         last_readings: s ? JSON.parse(s.readings_json) : null,
         last_observed_utc: s ? s.observed_utc : null,
+        last_received_utc: s ? new Date(s.received_epoch_ms).toISOString() : null,
       };
     });
   }
@@ -635,19 +648,28 @@ export class AdapterStore {
     const indoor = [];
     const seenIndoor = new Set();
     let outdoorRow = null;
+    const ageBasis = nowMonoMs !== null ? "virtual_monotonic" : "gateway_host_wall_elapsed_plus_pre_ingest_mono";
 
     for (const r of rows) {
       const freshness = this._evalFreshness(r, nowMonoMs);
+      const ageMs = this._computeAgeMs(r, nowMonoMs);
       const item = {
         entity_id: r.entity_id,
         device_id: r.device_id,
         locality: r.locality,
+        boot_id: r.boot_id,
+        seq: r.last_seq,
         freshness,
+        freshness_ttl_ms: r.freshness_ttl_ms,
+        age_ms: ageMs,
+        age_seconds: Math.round(ageMs / 100) / 10,
+        age_basis: ageBasis,
         counts_as_cooling: false,
         readings: JSON.parse(r.readings_json),
         units: JSON.parse(r.units_json),
         observed_mono_ms: r.observed_mono_ms,
         observed_utc: r.observed_utc,
+        received_utc: new Date(r.received_epoch_ms).toISOString(),
       };
       if (r.location_scope === "outdoor") {
         outdoorRow = item;
@@ -769,6 +791,7 @@ export class AdapterStore {
 
     return {
       authority: "qnx",
+      server_utc: new Date(this.wallNowMs()).toISOString(),
       indoor_sensors: indoor,
       outdoor_context: outdoor,
       heat_classification: activeIncident ? activeIncident.classification : "none",

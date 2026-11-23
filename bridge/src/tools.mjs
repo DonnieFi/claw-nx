@@ -1,4 +1,6 @@
-import { loadKeyring } from "./auth.mjs";
+import fs from "node:fs";
+import path from "node:path";
+import { expandHome, loadKeyring } from "./auth.mjs";
 import { EscalationCoordinator, createEscalationFromEnv } from "./escalation.mjs";
 import { createAdapterServer } from "./server.mjs";
 import { AdapterStore } from "./store.mjs";
@@ -7,103 +9,251 @@ function safeParams(params) {
   return params && typeof params === "object" && !Array.isArray(params) ? params : {};
 }
 
-export function createTools(store) {
+function asAgentToolResult(value) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(value) }],
+    details: value,
+  };
+}
+
+export function createTools(storeOrGetter) {
+  const getStore = typeof storeOrGetter === "function" ? storeOrGetter : () => storeOrGetter;
+  const runWithStore = (fn) => {
+    const store = getStore();
+    if (!store) {
+      return { ok: false, error: "claw_nx_adapter_store_not_ready" };
+    }
+    return fn(store);
+  };
+
   return [
     {
       name: "clawx_device_inventory",
-      description: "List QNX-managed home devices, local_lan vs wan locality, demo scope, and live observation freshness.",
+      label: "claw-nx Device Inventory",
+      description:
+        "List QNX-managed home devices (including the office ESP8266EX DHT22 and Office Buoy), local_lan vs wan locality, sequence numbers, wall-clock age, and live freshness.",
       parameters: {
         type: "object",
+        additionalProperties: false,
         properties: {
           now_mono_ms: { type: "integer" },
         },
       },
-      execute: (params) => {
-        const p = safeParams(params);
-        return {
-          devices: store.getDeviceInventory(p.now_mono_ms ?? null),
-        };
-      },
+      execute: (params) =>
+        runWithStore((store) => {
+          const p = safeParams(params);
+          return {
+            devices: store.getDeviceInventory(p.now_mono_ms ?? null),
+          };
+        }),
     },
     {
       name: "clawx_room_state",
+      label: "claw-nx Room State",
       description:
-        "Return latest indoor readings, neighbor outdoor weather reading and freshness (fresh/stale/missing), and active room_incident vs weather vs unknown classification.",
+        "Return latest QNX-ingested indoor sensor readings (office ESP8266EX DHT22 temp/humidity, device_id, boot_id, seq, exact age_ms/age_seconds on Gateway wall clock, received_utc, freshness), outdoor weather context, and active alert state.",
       parameters: {
         type: "object",
+        additionalProperties: false,
         properties: {
           now_mono_ms: { type: "integer" },
         },
       },
-      execute: (params) => {
-        const p = safeParams(params);
-        return store.getRoomState(p.now_mono_ms ?? null);
-      },
+      execute: (params) =>
+        runWithStore((store) => {
+          const p = safeParams(params);
+          return store.getRoomState(p.now_mono_ms ?? null);
+        }),
     },
     {
       name: "clawx_event_history",
-      description: "Query deduplicated chronological sensor, alert, acknowledgment, receipt, and snapshot events.",
+      label: "claw-nx Event History",
+      description: "Query deduplicated chronological QNX sensor, alert, acknowledgment, receipt, and snapshot events from the plugin-owned SQLite log.",
       parameters: {
         type: "object",
+        additionalProperties: false,
         properties: {
           event_id: { type: "integer" },
           kind: { type: "string" },
           limit: { type: "integer" },
         },
       },
-      execute: (params) => {
-        const p = safeParams(params);
-        return {
-          events: store.getEventHistory({
-            eventId: p.event_id ?? null,
-            kind: p.kind ?? null,
-            limit: p.limit ?? 50,
-          }),
-        };
-      },
+      execute: (params) =>
+        runWithStore((store) => {
+          const p = safeParams(params);
+          return {
+            events: store.getEventHistory({
+              eventId: p.event_id ?? null,
+              kind: p.kind ?? null,
+              limit: p.limit ?? 50,
+            }),
+          };
+        }),
     },
     {
       name: "clawx_explain_room",
-      description: "Return grounded state and chronological evidence answering what happened in the room.",
+      label: "claw-nx Explain Room",
+      description:
+        "Return grounded QNX room state (including office ESP8266EX DHT22 latest values, seq, and elapsed age) plus chronological evidence answering what happened in the room.",
       parameters: {
         type: "object",
+        additionalProperties: false,
         properties: {
           now_mono_ms: { type: "integer" },
           limit: { type: "integer" },
         },
       },
-      execute: (params) => {
-        const p = safeParams(params);
-        return store.explainRoom(p.now_mono_ms ?? null, p.limit ?? 25);
-      },
+      execute: (params) =>
+        runWithStore((store) => {
+          const p = safeParams(params);
+          return store.explainRoom(p.now_mono_ms ?? null, p.limit ?? 25);
+        }),
     },
   ];
 }
 
-/* OpenClaw plugin entry point: binds plugin-owned SQLite store, registers grounded tools,
- * and optionally starts the HTTP ingest/console server when listenPort is configured. */
-export function register(api, options = {}) {
-  const cfg = { ...(api?.config ?? {}), ...options };
-  const keyring = cfg.keyring ?? (cfg.keyringPath ? loadKeyring(cfg.keyringPath) : null);
-  const store = cfg.store ?? new AdapterStore({ dbPath: cfg.dbPath ?? ":memory:", keyring });
-  const escalation =
-    cfg.escalation instanceof EscalationCoordinator
-      ? cfg.escalation
-      : cfg.escalation && typeof cfg.escalation === "object"
-        ? new EscalationCoordinator({ store, ...cfg.escalation })
-        : createEscalationFromEnv(store);
-  const tools = createTools(store);
+function wrapToolForGateway(tool) {
+  return {
+    name: tool.name,
+    label: tool.label,
+    description: tool.description,
+    parameters: tool.parameters,
+    execute(arg0, arg1) {
+      /* OpenClaw Gateway invokes execute(toolCallId: string, params: object) and expects AgentToolResult;
+       * direct callers/tests invoke execute(params) and expect the plain JSON payload. */
+      if (typeof arg0 === "string") {
+        return asAgentToolResult(tool.execute(arg1));
+      }
+      return tool.execute(arg0);
+    },
+  };
+}
 
+function buildEscalation(store, cfg, openclawContext = null) {
+  if (cfg.escalation instanceof EscalationCoordinator) {
+    return cfg.escalation;
+  }
+  if (cfg.escalation && typeof cfg.escalation === "object") {
+    return new EscalationCoordinator({ store, ...cfg.escalation, openclawContext });
+  }
+  return createEscalationFromEnv(store, process.env, openclawContext);
+}
+
+/* OpenClaw plugin entry point: binds plugin-owned SQLite store, registers grounded tools,
+ * and starts the HTTP ingest/console server via api.registerService in full Gateway mode
+ * (never binding ports during OpenClaw discovery/tool-discovery scans). */
+export function register(api, options = {}) {
+  if (api?.registrationMode && !["full", "discovery", "tool-discovery"].includes(api.registrationMode)) {
+    return {};
+  }
+
+  /* In real OpenClaw Gateways, plugin config lives on api.pluginConfig while api.config is the global Gateway config. */
+  const rawPluginCfg =
+    api?.pluginConfig && typeof api.pluginConfig === "object"
+      ? api.pluginConfig
+      : api?.config && typeof api.config === "object" && !api.config.gateway
+        ? api.config
+        : {};
+  const cfg = { ...rawPluginCfg, ...options };
+
+  const isGatewayManaged = Boolean(api && typeof api.registerService === "function");
+  const isDiscoveryOnly = Boolean(
+    api?.registrationMode && api.registrationMode !== "full"
+  );
+
+  let store = cfg.store ?? null;
+  let escalation = null;
+  let server = null;
+
+  const ensureStore = (stateDir = null) => {
+    if (store) return store;
+    const keyring = cfg.keyring ?? (cfg.keyringPath ? loadKeyring(cfg.keyringPath) : null);
+    let dbPath = cfg.dbPath;
+    if (!dbPath) {
+      if (stateDir) {
+        fs.mkdirSync(stateDir, { recursive: true });
+        dbPath = path.join(stateDir, "claw-nx-adapter.sqlite");
+      } else {
+        dbPath = ":memory:";
+      }
+    } else if (dbPath !== ":memory:") {
+      const resolved = expandHome(dbPath);
+      fs.mkdirSync(path.dirname(resolved), { recursive: true });
+      dbPath = resolved;
+    }
+    store = new AdapterStore({ dbPath, keyring });
+    return store;
+  };
+
+  const tools = createTools(() => store || (cfg.dbPath ? ensureStore(null) : null));
   if (api && typeof api.registerTool === "function") {
     for (const tool of tools) {
-      api.registerTool(tool);
+      const wrapped = wrapToolForGateway(tool);
+      api.registerTool(wrapped, { name: tool.name });
     }
   }
 
-  let server = null;
+  if (isDiscoveryOnly) {
+    return { store: null, tools, escalation: null, server: null, stop: async () => {} };
+  }
+
+  if (isGatewayManaged) {
+    api.registerService({
+      id: "claw-nx-adapter-http",
+      async start(ctx) {
+        const activeStore = ensureStore(ctx?.stateDir || null);
+        let sendDurableMessageBatch = null;
+        try {
+          const outbound = await import("openclaw/plugin-sdk/channel-outbound");
+          sendDurableMessageBatch = outbound.sendDurableMessageBatch ?? null;
+        } catch {
+          sendDurableMessageBatch = null;
+        }
+        const openclawContext = {
+          gatewayConfig: ctx?.config ?? api?.config ?? null,
+          sendDurableMessageBatch,
+          logger: ctx?.logger ?? api?.logger ?? null,
+        };
+        escalation = buildEscalation(activeStore, cfg, openclawContext);
+
+        const listenPort = Number.isInteger(cfg.listenPort) ? cfg.listenPort : 8787;
+        const listenHost = cfg.listenHost || "0.0.0.0";
+        if (cfg.startServer !== false && listenPort >= 0) {
+          server = createAdapterServer({ store: activeStore, escalation });
+          await new Promise((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(listenPort, listenHost, () => {
+              server.removeListener("error", reject);
+              resolve();
+            });
+          });
+          ctx?.logger?.info?.(
+            `claw-nx-adapter listening on http://${listenHost}:${listenPort} (db=${activeStore.dbPath})`
+          );
+        }
+      },
+      async stop() {
+        const srv = server;
+        server = null;
+        if (srv) {
+          await new Promise((r) => srv.close(r));
+        }
+        const st = store;
+        store = null;
+        if (st) {
+          st.close();
+        }
+      },
+    });
+    return { store, tools, escalation, server, stop: async () => {} };
+  }
+
+  /* Direct / unit-test invocation without Gateway service manager. */
+  const activeStore = ensureStore(null);
+  escalation = buildEscalation(activeStore, cfg, null);
   if (cfg.startServer !== false && Number.isInteger(cfg.listenPort) && cfg.listenPort >= 0) {
     const host = cfg.listenHost || "127.0.0.1";
-    server = createAdapterServer({ store, escalation });
+    server = createAdapterServer({ store: activeStore, escalation });
     server.listen(cfg.listenPort, host);
   }
 
@@ -112,8 +262,19 @@ export function register(api, options = {}) {
       await new Promise((r) => server.close(r));
       server = null;
     }
-    store.close();
+    if (store) {
+      store.close();
+      store = null;
+    }
   };
 
-  return { store, tools, escalation, server, stop };
+  return { store: activeStore, tools, escalation, server, stop };
 }
+
+export default {
+  id: "claw-nx-adapter",
+  name: "claw-nx QNX Device Adapter",
+  description:
+    "Plugin-owned SQLite projection, grounded query tools, OpenClaw-native escalations, and bounded Dex return path for QNX 8.0 home-device orchestration.",
+  register,
+};

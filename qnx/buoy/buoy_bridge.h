@@ -166,4 +166,21 @@ int clawx_buoy_poll_step(
     clawx_buoy_status_t *status_out
 );
 
+typedef struct {
+    uint32_t event_id;
+    uint32_t revision;
+    uint64_t issued_mono_ms;
+    uint64_t expires_mono_ms;
+    char     expires_utc[32];
+    char     text[168];
+} clawx_personality_req_t;
+
+/* Verifies and parses a signed OpenClaw display_personality actuator_command frame. */
+bool clawx_buoy_parse_personality_cmd(
+    const char *frame,
+    size_t frame_len,
+    const clawx_qnx_signer_t *openclaw_signer,
+    clawx_personality_req_t *out
+);
+
 #endif

@@ -31,6 +31,7 @@ typedef struct {
     char                   level[24];          /* normal, unavailable, warning_1, warning_1_escalated, warning_2 */
     char                   classification[24]; /* none, room_incident, weather, unknown */
     char                   mascot[32];         /* dex_hot_default, dex_urgent_default, dex_quip */
+    char                   text[164];          /* Bounded Dex personality line (display_personality) */
 } claw_buoy_qnx_state_t;
 
 typedef void (*claw_buoy_qnx_alert_cb_t)(const claw_buoy_qnx_state_t *state, void *user_ctx);

@@ -157,4 +157,14 @@ clawx_outbox_status_t clawx_outbox_flush_http(
     size_t *delivered_count_out
 );
 
+/* Bounded non-blocking HTTP POST helper (used by io_worker for live telemetry forwarding). */
+int clawx_outbox_post_json(
+    const char *adapter_ip,
+    uint16_t adapter_port,
+    const char *path,
+    const char *body,
+    size_t body_len,
+    uint32_t timeout_ms
+);
+
 #endif

@@ -2,8 +2,20 @@
   "id": "claw-nx-adapter",
   "name": "claw-nx QNX Device Adapter",
   "version": "1.0.0",
-  "description": "Plugin-owned SQLite projection and grounded query tools for QNX 8.0 home-device orchestration.",
+  "description": "Plugin-owned SQLite projection, grounded query tools, OpenClaw-native escalation routing, and bounded Dex return path for QNX 8.0 home-device orchestration.",
   "entry": "./src/tools.mjs",
+  "enabledByDefault": false,
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "tools": [
+      "clawx_device_inventory",
+      "clawx_room_state",
+      "clawx_event_history",
+      "clawx_explain_room"
+    ]
+  },
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -18,22 +30,33 @@
       },
       "listenHost": {
         "type": "string",
-        "default": "127.0.0.1"
+        "default": "0.0.0.0"
       },
       "listenPort": {
         "type": "integer",
         "default": 8787
       },
+      "qnxHost": {
+        "type": "string",
+        "description": "Optional QNX 8.0 host IP for bounded Dex personality return path."
+      },
+      "qnxControlPort": {
+        "type": "integer",
+        "default": 41235,
+        "description": "Optional QNX 8.0 UDP port accepting signed display_personality return frames."
+      },
       "escalation": {
         "type": "object",
         "additionalProperties": false,
-        "description": "Optional upstream Discord/Home Assistant escalation and bounded Lobster Dex personality settings.",
+        "description": "Optional OpenClaw-native Discord/Home Assistant escalation and bounded Lobster Dex personality settings.",
         "properties": {
           "liveDelivery": { "type": "boolean", "default": false },
+          "discordTarget": { "type": "string", "description": "OpenClaw Discord target (e.g. channel:<id> or user:<id>)." },
+          "discordAccount": { "type": "string", "description": "Optional OpenClaw Discord account id." },
           "discordWebhookUrl": { "type": "string" },
           "haBaseUrl": { "type": "string" },
           "haToken": { "type": "string" },
-          "haEntityId": { "type": "string", "default": "light.penny_lamp" },
+          "haEntityId": { "type": "string", "default": "light.penny_s_lamp" },
           "httpTimeoutMs": { "type": "integer", "default": 2000 },
           "enableGeneration": { "type": "boolean", "default": false },
           "personalityDeadlineMs": { "type": "integer", "default": 15000 }

@@ -547,6 +547,7 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
             const cJSON *lvl = cJSON_GetObjectItemCaseSensitive(params, "level");
             const cJSON *cls = cJSON_GetObjectItemCaseSensitive(params, "classification");
             const cJSON *mas = cJSON_GetObjectItemCaseSensitive(params, "mascot");
+            const cJSON *txt = cJSON_GetObjectItemCaseSensitive(params, "text");
             const cJSON *dl = cJSON_GetObjectItemCaseSensitive(params, "ack_deadline_mono_ms");
             uint64_t dl_u64 = 0;
             if (cJSON_IsString(lvl)) {
@@ -558,6 +559,15 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
             if (cJSON_IsString(mas)) {
                 snprintf(next_state.mascot, sizeof(next_state.mascot), "%s", mas->valuestring);
             }
+            if (cJSON_IsString(txt)) {
+                size_t ti = 0;
+                const char *src = txt->valuestring;
+                while (*src != '\0' && ti < 160 && ti + 1 < sizeof(next_state.text)) {
+                    unsigned char ch = (unsigned char)*src++;
+                    next_state.text[ti++] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : ' ';
+                }
+                next_state.text[ti] = '\0';
+            }
             if (json_u64_strict(dl, 1, UINT64_MAX, &dl_u64) && dl_u64 > issued_ms) {
                 rel_ms = dl_u64 - issued_ms;
             }
@@ -565,6 +575,9 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
         if (mapped == CLAW_BUOY_QNX_ACT_DISPLAY_ALERT && !next_state.acked) {
             next_state.ack_remaining_ms = rel_ms;
             next_state.local_ack_deadline_mono_ms = local_now_ms + rel_ms;
+        } else if (mapped == CLAW_BUOY_QNX_ACT_DISPLAY_PERSONALITY && same_event && !next_state.acked) {
+            next_state.ack_remaining_ms = s_state.ack_remaining_ms;
+            next_state.local_ack_deadline_mono_ms = s_state.local_ack_deadline_mono_ms;
         }
         s_state = next_state;
     }

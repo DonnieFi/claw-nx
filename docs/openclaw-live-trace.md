@@ -1,0 +1,120 @@
+# Live OpenClaw Gateway End-to-End Physical Sensor Trace
+
+- **Date:** 2026-11-22
+- **OpenClaw Gateway Version:** `OpenClaw 2026.11.5 (e474acd)` (`openclaw-gateway.service`, port `18789`, plugin `claw-nx-adapter` enabled at `/mnt/adata/opt/claw-nx/bridge/src/tools.mjs`)
+- **QNX Target:** QNX 8.0 x86_64 QEMU guest (`192.168.122.158`, `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT`)
+- **Physical Sensor:** ESP8266EX + DHT22 (`192.168.1.78`, `device_id=esp8266.office.1`, `entity_id=room.office.dht11`)
+- **Session / Run:** `agent=main`, `sessionId=claw-nx-live-trace-1`, `runId=ee15d805-07d0-490c-862b-258e01d06e02`
+
+## Hop-by-Hop Verification (`seq=4163`)
+
+| Hop | Component | Wall / Log Timestamp | Verified Fields |
+| --- | --- | --- | --- |
+| 1 | Physical ESP8266EX + DHT22 (`192.168.1.78` UDP -> pure UDP relay -> QNX `:41234`) | `2026-11-22T23:52:18.121Z` (host `deba`) | `device_id=esp8266.office.1`, `boot_id=esp-51c717-a2ca4c7f`, `seq=4163`, `temp_c=23`, `humidity_pct=50`, `quality=ok`, `observed_utc=1970-01-01T05:49:54Z` |
+| 2 | QNX 8.0 `clawx_daemon_x86_64` (`slog2` `obs_rx` + `obs_fwd` from `io_worker` prio `9r` -> `http://192.168.122.1:8787/ingest`) | `23:52:17.396` -> `23:52:17.400` (QNX guest clock, `-725 ms` vs host) | `obs_rx scope=indoor boot=esp-51c717-a2ca4c7f seq=4163 temp_mc=23000 q=0`, `obs_fwd seq=4163 http=200` |
+| 3 | OpenClaw plugin-owned SQLite (`~/.openclaw/state/claw-nx-adapter.sqlite`, served by `openclaw-gateway` PID `4050185`) | `received_utc=2026-11-22T23:52:18.122Z` (`+1 ms` vs Hop 1) | `events.id=2784`, `dedupe_key=obs:room.office.dht11:esp-51c717-a2ca4c7f:4163`, `device_id=esp8266.office.1`, `seq=4163`, `readings={"humidity_pct":50,"temp_c":23}` |
+| 4 | OpenClaw Gateway dynamic tool call (`clawx_room_state`) | `server_utc=2026-11-22T23:52:22.907Z` (`130 ms` call duration) | `device_id=esp8266.office.1`, `boot_id=esp-51c717-a2ca4c7f`, `seq=4163`, `temp_c=23`, `humidity_pct=50`, `age_ms=4785`, `age_seconds=4.8`, `freshness=fresh` |
+| 5 | OpenClaw conversational answer (`agent=main`) | `2026-11-22T23:52:24.627Z` | Reported `23°C`, `50% humidity`, `4.8 seconds old`, `fresh` |
+
+### Cross-Clock Age Check
+
+- **ESP8266 clock:** unsynced epoch uptime (`1970-01-01T05:49:54Z`, `observed_mono_ms=20994090`).
+- **QNX 8.0 guest clock:** ~725 ms behind host `deba` (`23:52:17.396` vs `23:52:18.121Z`).
+- **Gateway host wall elapsed:** `2026-11-22T23:52:22.907Z - 2026-11-22T23:52:18.122Z = 4.785 s` (`4785 ms`, rounded to `4.8 s` by `clawx_room_state` using `age_basis=gateway_host_wall_elapsed_plus_pre_ingest_mono`).
+- **Elapsed vs Hop 1 sensor UDP capture:** `23:52:22.907Z - 23:52:18.121Z = 4.786 s` (within `1 ms`).
+
+## Redacted Transcript
+
+**User (`gateway-owner`):**
+> What did the office ESP8266 last report, and how old is that reading?
+
+**Tool Call (`openclaw.clawx_room_state`):**
+```json
+{}
+```
+
+**Tool Result (`clawx_room_state`, redacted — no secrets/MACs):**
+```json
+{
+  "authority": "qnx",
+  "server_utc": "2026-11-22T23:52:22.907Z",
+  "indoor_sensors": [
+    {
+      "entity_id": "room.office.dht11",
+      "device_id": "esp8266.office.1",
+      "locality": "local_lan",
+      "boot_id": "esp-51c717-a2ca4c7f",
+      "seq": 4163,
+      "freshness": "fresh",
+      "freshness_ttl_ms": 30000,
+      "age_ms": 4785,
+      "age_seconds": 4.8,
+      "age_basis": "gateway_host_wall_elapsed_plus_pre_ingest_mono",
+      "counts_as_cooling": false,
+      "readings": {
+        "humidity_pct": 50,
+        "temp_c": 23
+      },
+      "units": {
+        "humidity_pct": "%RH",
+        "temp_c": "degC"
+      },
+      "observed_mono_ms": 20994090,
+      "observed_utc": "1970-01-01T05:49:54Z",
+      "received_utc": "2026-11-22T23:52:18.122Z"
+    }
+  ],
+  "outdoor_context": {
+    "entity_id": "outdoor.halifax.robieandnorth",
+    "locality": "wan",
+    "status": "missing",
+    "counts_as_cooling": false,
+    "readings": null,
+    "observed_mono_ms": null,
+    "observed_utc": null
+  },
+  "heat_classification": "none",
+  "active_incident": null,
+  "response_status": {
+    "local_receipt": null,
+    "upstream_escalation": null
+  },
+  "reconcile": {
+    "qnx_boot_id": "qnx-boot-316456989-1795377348",
+    "snapshot_seq": 1,
+    "outbox_watermark": 0
+  }
+}
+```
+
+**Assistant (`main`):**
+> The office ESP8266 last reported **23°C and 50% humidity**. The reading was **4.8 seconds old** when checked and was marked fresh.
+
+---
+
+## Narrow Bounded Dex Return Path Proof (Gap 2)
+
+- **Components:** Real OpenClaw Gateway (`OpenClaw 2026.11.5 (e474acd)`, `agent=main`, `sessionId=claw-nx-dex-return-1`), real QNX 8.0 `clawx_daemon_x86_64` (`192.168.122.158`, `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT`), and **physical Office Buoy** (`192.168.1.190:41236`, `esp-openclaw-node` preserved).
+- **Trigger caveat:** `WARNING_1` (`event_id=1, revision=1`) was triggered with 3 signed **simulated** `27.5°C` frames (`boot_id=sim-gap2-dex-2`) while `--light-backend` remained disabled so no lamp was actuated.
+
+| Stage | Timestamp (UTC) | Verified Result |
+| --- | --- | --- |
+| Immediate local alert (independent of generation) | `2026-11-23T00:20:31.107Z` -> `.121Z` (`14 ms` RTT) | QNX dispatched `display_alert` (`ev=1 rev=1`) to physical Office Buoy `192.168.1.190:41236`; Buoy returned signed `command_receipt` (`stage=applied, reason=display_alert`) before OpenClaw generation started. |
+| Real OpenClaw Dex line generation | `10,480 ms` (`11,710 ms` since trigger, within QNX `15 s` monotonic deadline) | Generated bounded ASCII line: `Lobster Dex warning: Office heat alert active at 27.5C.` |
+| Accepted narrow return (`OpenClaw -> QNX -> Physical Buoy`) | `2026-11-23T00:20:42.315Z` -> `.344Z` (`29 ms` RTT) | QNX validated HMAC, active alert, `event_id=1`, `revision=1`, and `expires_utc` (`slog2`: `personality_accepted rev=1`, `/dev/clawx`: `personality_accepted=1`); forwarded `display_personality` (`819 B`) to physical Office Buoy; Buoy displayed the line and returned signed `command_receipt` (`stage=applied, reason=display_personality`). |
+| Rejected stale revision (`req_ev=1, req_rev=99`) | `00:20:42.533` (QNX `slog2`) | QNX logged `personality_rejected req_ev=1 req_rev=99 active_ev=1 active_rev=1`; **0 packets** sent to Buoy. |
+| Rejected expired/late (`exp_utc=00:19:48Z`) | `00:20:42.833` (QNX `slog2`) | QNX logged `personality_rejected req_ev=1 req_rev=1 ... exp_utc=2026-11-23T00:19:48Z`; `/dev/clawx`: `personality_rejected=2`; **0 packets** sent to Buoy. |
+
+---
+
+## OpenClaw Escalation (Gap 1 — Connector Check, 2026-11-23)
+
+The adapter still keeps `liveDelivery: false`, so a QNX ingest does not send Discord or actuate the lamp by itself. The authorized live send was one curl to the Gateway agent, which used the connectors OpenClaw already has.
+
+- **Request:** `POST http://127.0.0.1:18789/v1/chat/completions` with model `openclaw/bernie` and session `agent:bernie:claw-nx-pxl8-connector-check`.
+- **Discord message connector:** account `bernie`, target `channel:1546554930553299055` (`#shoptalk`). `openclaw message read --message-id 1574560981177204747` returned that id from channel `1546554930553299055`, author Family Bot (`1495495922308874350`), timestamp `2026-11-23T23:03:11.841Z`, body: `claw-nx escalation check: the OpenClaw agent sent this through the Discord connector. Penny's lamp should breathe. This is a path check, not a room fault.`
+- **Home Assistant connector:** Bernie curled `POST /api/services/light/turn_on` for `light.penny_s_lamp` with `effect: "breathe"` using the existing `HOME_ASSISTANT_KEY`. HTTP 200. A follow-up state read showed the lamp on, brightness 255, `effect` null, and `breathe` present in `effect_list`. Donnie accepted the lamp result.
+- **In-process path kept for mocks:** `bridge/src/tools.mjs` and `bridge/src/escalation.mjs` can call `sendDurableMessageBatch` and the Home Assistant REST service when `liveDelivery` is on. Host tests cover that path with non-delivering mocks. It is not what sent the 2026-11-23 message.
+- **Discord channel facts (`OpenClaw 2026.11.5`):** accounts `default`, `barandek`, and `bernie`; guild `1484909525340258316`; `#shoptalk` `1546554930553299055`; `#smithy` `1484909526518992919`.
+- **Home Assistant facts:** no Home Assistant channel plugin (`skills.entries.openhue.enabled=false`). The lamp is `light.penny_s_lamp` at `http://192.168.1.178:8123`. The breathe effect is the OpenClaw escalation; QNX `ha_local` remains the immediate solid-color path.
+

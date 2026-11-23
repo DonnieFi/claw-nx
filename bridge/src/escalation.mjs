@@ -114,22 +114,26 @@ async function postJsonBounded(url, headers, bodyObj, timeoutMs) {
   }
 }
 
-export function createEscalationFromEnv(store, env = process.env) {
+export function createEscalationFromEnv(store, env = process.env, openclawContext = null) {
+  const discordTarget = env.CLAWX_DISCORD_TARGET || null;
+  const discordAccount = env.CLAWX_DISCORD_ACCOUNT || null;
   const discordWebhookUrl = env.CLAWX_DISCORD_WEBHOOK_URL || null;
   const haBaseUrl = env.CLAWX_HA_URL || null;
-  const haToken = env.CLAWX_HA_TOKEN || null;
+  const haToken = env.CLAWX_HA_TOKEN || env.HOME_ASSISTANT_KEY || null;
   const haEntityId = env.CLAWX_HA_LIGHT_ENTITY || "light.penny_s_lamp";
   const liveDelivery =
     env.CLAWX_ESCALATION_LIVE === "1" ||
-    env.CLAWX_ESCALATION_LIVE === "true" ||
-    Boolean(discordWebhookUrl || (haBaseUrl && haToken));
+    env.CLAWX_ESCALATION_LIVE === "true";
   return new EscalationCoordinator({
     store,
     liveDelivery,
+    discordTarget,
+    discordAccount,
     discordWebhookUrl,
     haBaseUrl,
     haToken,
     haEntityId,
+    openclawContext,
     enableGeneration: env.CLAWX_DEX_ENABLED === "1" || env.CLAWX_DEX_ENABLED === "true",
   });
 }
@@ -138,19 +142,24 @@ export class EscalationCoordinator {
   constructor({
     store,
     liveDelivery = false,
+    discordTarget = null,
+    discordAccount = null,
     discordWebhookUrl = null,
     haBaseUrl = null,
     haToken = null,
-    haEntityId = "light.penny_lamp",
+    haEntityId = "light.penny_s_lamp",
     httpTimeoutMs = 2000,
     enableGeneration = false,
     personalityDeadlineMs = 15000,
     generatePersonality = null,
+    openclawContext = null,
     wallNowMs = () => Date.now(),
     deliverMock = null,
   } = {}) {
     this.store = store;
     this.liveDelivery = Boolean(liveDelivery);
+    this.discordTarget = discordTarget || null;
+    this.discordAccount = discordAccount || null;
     this.discordWebhookUrl = discordWebhookUrl;
     this.haBaseUrl = haBaseUrl ? haBaseUrl.replace(/\/+$/, "") : null;
     this.haToken = haToken;
@@ -159,6 +168,7 @@ export class EscalationCoordinator {
     this.enableGeneration = Boolean(enableGeneration);
     this.personalityDeadlineMs = Math.max(500, Math.min(15000, personalityDeadlineMs));
     this.generatePersonality = typeof generatePersonality === "function" ? generatePersonality : null;
+    this.openclawContext = openclawContext || null;
     this.wallNowMs = wallNowMs;
     this.deliverMock = typeof deliverMock === "function" ? deliverMock : null;
 
@@ -256,25 +266,74 @@ export class EscalationCoordinator {
     });
 
     const discordPayload = { content: `**${copy.title}**\n${copy.message}` };
+    /* OpenClaw escalation adds Hue 'breathe' effect so it is visually & semantically
+     * distinct from QNX's immediate local ha_local solid alert state. */
     const haPayload = {
       entity_id: this.haEntityId,
       rgb_color: copy.rgbColor,
       brightness: copy.brightness,
+      effect: "breathe",
     };
 
     const outcomes = { discord: null, home_assistant: null };
 
     if (!this.liveDelivery) {
-      outcomes.discord = { mode: "mock", ok: true, payload: discordPayload };
-      outcomes.home_assistant = { mode: "mock", ok: true, entity_id: this.haEntityId, payload: haPayload };
+      outcomes.discord = {
+        mode: "mock",
+        transport: this.discordTarget ? "openclaw_channel_outbound" : "mock",
+        target: this.discordTarget || null,
+        ok: true,
+        payload: discordPayload,
+      };
+      outcomes.home_assistant = {
+        mode: "mock",
+        origin: "openclaw_escalation",
+        ok: true,
+        entity_id: this.haEntityId,
+        payload: haPayload,
+      };
       if (this.deliverMock) {
         this.deliverMock({ copy, discordPayload, haPayload, eventId: msg.event_id, revision: msg.revision });
       }
     } else {
+      const sendDiscord = async () => {
+        if (this.openclawContext?.sendDurableMessageBatch && this.discordTarget && this.openclawContext?.gatewayConfig) {
+          try {
+            const res = await this.openclawContext.sendDurableMessageBatch({
+              cfg: this.openclawContext.gatewayConfig,
+              channel: "discord",
+              to: this.discordTarget,
+              ...(this.discordAccount ? { accountId: this.discordAccount } : {}),
+              payloads: [{ text: discordPayload.content }],
+              deliveryIntentId: `claw-nx:escalation:${dedupeKey}`,
+            });
+            return {
+              transport: "openclaw_channel_outbound",
+              target: this.discordTarget,
+              ok: res?.status === "sent",
+              status: res?.status || "unknown",
+              message_ids: res?.receipt?.platformMessageIds || [],
+              error: res?.status === "sent" ? null : String(res?.reason || res?.status || "openclaw_send_failed"),
+            };
+          } catch (err) {
+            return {
+              transport: "openclaw_channel_outbound",
+              target: this.discordTarget,
+              ok: false,
+              status: 0,
+              error: sanitizeNetworkError(err),
+            };
+          }
+        }
+        if (this.discordWebhookUrl) {
+          const r = await postJsonBounded(this.discordWebhookUrl, {}, discordPayload, this.httpTimeoutMs);
+          return { transport: "direct_webhook_fallback", ...r };
+        }
+        return { transport: "none", ok: false, status: 0, error: "discord_unconfigured" };
+      };
+
       const [discordRes, haRes] = await Promise.all([
-        this.discordWebhookUrl
-          ? postJsonBounded(this.discordWebhookUrl, {}, discordPayload, this.httpTimeoutMs)
-          : Promise.resolve({ ok: false, status: 0, error: "discord_unconfigured" }),
+        sendDiscord(),
         this.haBaseUrl && this.haToken
           ? postJsonBounded(
               `${this.haBaseUrl}/api/services/light/turn_on`,
@@ -285,7 +344,7 @@ export class EscalationCoordinator {
           : Promise.resolve({ ok: false, status: 0, error: "ha_unconfigured" }),
       ]);
       outcomes.discord = { mode: "live", ...discordRes };
-      outcomes.home_assistant = { mode: "live", entity_id: this.haEntityId, ...haRes };
+      outcomes.home_assistant = { mode: "live", origin: "openclaw_escalation", entity_id: this.haEntityId, ...haRes };
     }
 
     const record = {

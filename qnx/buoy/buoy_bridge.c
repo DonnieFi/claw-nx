@@ -410,7 +410,7 @@ int clawx_buoy_format_cmd(
     char mac_hex[CLAWX_SHA256_HEX_LEN + 1];
     char cmd_id[112];
     char idem_key[128];
-    char params_json[256];
+    char params_json[448];
     char computed_exp_utc[32];
     const char *act_name = NULL;
     const char *exp_utc_use;
@@ -481,13 +481,24 @@ int clawx_buoy_format_cmd(
         break;
     case CLAWX_ACT_BUOY_PERSONALITY:
         act_name = "display_personality";
-        snprintf(
-            params_json,
-            sizeof(params_json),
-            "{\"classification\":\"%s\",\"level\":\"%s\",\"mascot\":\"dex_quip\"}",
-            class_name(action->classification),
-            level_name(action->state)
-        );
+        if (action->personality_text[0] != '\0' && is_safe_json_token(action->personality_text)) {
+            snprintf(
+                params_json,
+                sizeof(params_json),
+                "{\"classification\":\"%s\",\"level\":\"%s\",\"mascot\":\"dex_quip\",\"text\":\"%s\"}",
+                class_name(action->classification),
+                level_name(action->state),
+                action->personality_text
+            );
+        } else {
+            snprintf(
+                params_json,
+                sizeof(params_json),
+                "{\"classification\":\"%s\",\"level\":\"%s\",\"mascot\":\"dex_quip\"}",
+                class_name(action->classification),
+                level_name(action->state)
+            );
+        }
         break;
     default:
         return -1;
@@ -1104,4 +1115,82 @@ int clawx_buoy_poll_step(
         (void)clawx_buoy_dispatch_actions(sock_fd, hub, out, now_ms, utc_iso);
     }
     return 1;
+}
+
+bool clawx_buoy_parse_personality_cmd(
+    const char *frame,
+    size_t frame_len,
+    const clawx_qnx_signer_t *openclaw_signer,
+    clawx_personality_req_t *out
+) {
+    char copy[CLAWX_BUOY_MAX_MSG_BYTES + 1];
+    char version[16];
+    char kind[32];
+    char action[32];
+    char peer_id[64];
+    char key_id[64];
+    char scheme[24];
+    char raw_text[168];
+    const char *auth_obj;
+    const char *params_obj;
+    uint64_t ev_u64 = 0;
+    uint64_t rev_u64 = 0;
+    uint64_t issued_u64 = 0;
+    uint64_t expires_u64 = 0;
+    size_t i;
+    size_t dst_i = 0;
+
+    if (!frame || !openclaw_signer || !openclaw_signer->peer_id || !openclaw_signer->key_id ||
+        !openclaw_signer->secret || openclaw_signer->secret[0] == '\0' || !out ||
+        frame_len == 0 || frame_len > CLAWX_BUOY_MAX_MSG_BYTES ||
+        memchr(frame, '\0', frame_len) != NULL) {
+        return false;
+    }
+
+    memcpy(copy, frame, frame_len);
+    copy[frame_len] = '\0';
+    memset(out, 0, sizeof(*out));
+
+    auth_obj = json_find_field(copy, "auth", NULL);
+    params_obj = json_find_field(copy, "params", NULL);
+    if (!auth_obj || *auth_obj != '{' || !params_obj || *params_obj != '{') {
+        return false;
+    }
+
+    if (!extract_json_str_in(copy, "schema_version", version, sizeof(version)) || strcmp(version, "1.0.0") != 0 ||
+        !extract_json_str_in(copy, "kind", kind, sizeof(kind)) || strcmp(kind, "actuator_command") != 0 ||
+        !extract_json_str_in(copy, "action", action, sizeof(action)) || strcmp(action, "display_personality") != 0 ||
+        !extract_json_str_in(copy, "peer_id", peer_id, sizeof(peer_id)) || strcmp(peer_id, openclaw_signer->peer_id) != 0 ||
+        !extract_json_str_in(auth_obj, "key_id", key_id, sizeof(key_id)) || strcmp(key_id, openclaw_signer->key_id) != 0 ||
+        !extract_json_str_in(auth_obj, "scheme", scheme, sizeof(scheme)) || strcmp(scheme, "hmac-sha256") != 0 ||
+        !extract_json_str_in(copy, "expires_utc", out->expires_utc, sizeof(out->expires_utc)) ||
+        !extract_json_u64_in(copy, "event_id", &ev_u64) || ev_u64 == 0 || ev_u64 > UINT32_MAX ||
+        !extract_json_u64_in(copy, "revision", &rev_u64) || rev_u64 == 0 || rev_u64 > UINT32_MAX ||
+        !extract_json_u64_in(copy, "issued_mono_ms", &issued_u64) ||
+        !extract_json_u64_in(copy, "expires_mono_ms", &expires_u64) ||
+        !extract_json_str_in(params_obj, "text", raw_text, sizeof(raw_text))) {
+        return false;
+    }
+
+    if (!verify_canonical_hmac(copy, frame_len, openclaw_signer->secret)) {
+        return false;
+    }
+
+    /* Sanitize text strictly to safe single-line printable ASCII (no quotes/backslashes/control chars). */
+    for (i = 0; raw_text[i] != '\0' && dst_i < 160; ++i) {
+        unsigned char c = (unsigned char)raw_text[i];
+        if (c >= 0x20 && c <= 0x7e && c != '"' && c != '\\') {
+            out->text[dst_i++] = (char)c;
+        }
+    }
+    out->text[dst_i] = '\0';
+    if (dst_i == 0) {
+        return false;
+    }
+
+    out->event_id = (uint32_t)ev_u64;
+    out->revision = (uint32_t)rev_u64;
+    out->issued_mono_ms = issued_u64;
+    out->expires_mono_ms = expires_u64;
+    return true;
 }
