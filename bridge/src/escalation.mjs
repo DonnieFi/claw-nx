@@ -359,10 +359,9 @@ export class EscalationCoordinator {
       this._pushBounded(this.clearLog, entry);
       const prompt = [
         `QNX 8.0 deterministic room recovery cleared active incident ev=${eventId ?? 0} rev=${revision ?? 0} (trigger=${triggerKind}).`,
-        `Call Home Assistant once using your HOME_ASSISTANT_KEY:`,
-        `curl -sS -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $HOME_ASSISTANT_KEY" -H "Content-Type: application/json" -d '{"entity_id":"${this.haEntityId}"}' ${haUrl}/api/services/light/turn_off`,
+        `Use your configured Home Assistant tool or API access at ${haUrl} to call light.turn_off (POST ${haUrl}/api/services/light/turn_off) with {"entity_id":"${this.haEntityId}"}.`,
         `Do NOT send any Discord message on recovery.`,
-        `Reply in one short line with the Home Assistant HTTP status code.`,
+        `Reply in one short line with the Home Assistant result or HTTP status code.`,
       ].join("\n");
       this._trackBackground(async () => {
         const res = await this._postAgentChatCompletion(clearSessionKey, prompt);
@@ -570,8 +569,8 @@ export class EscalationCoordinator {
         `Details: ${copy.message}`,
         `Execute BOTH deterministic side effects right now (do not ask for confirmation):`,
         `1) Send one concise alert message via Discord message tool using account "${acct}" and target "${target}" reporting ${copy.title}: ${copy.message} (noting ${lampLabel} is set to breathe).`,
-        `2) Call Home Assistant using your HOME_ASSISTANT_KEY: curl -sS -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $HOME_ASSISTANT_KEY" -H "Content-Type: application/json" -d '${haBody}' ${haUrl}/api/services/light/turn_on`,
-        `Reply in one short line containing the exact Discord message_id and Home Assistant HTTP status code.`,
+        `2) Use your configured Home Assistant tool or API access at ${haUrl} to call light.turn_on (POST ${haUrl}/api/services/light/turn_on) with JSON body ${haBody}.`,
+        `Reply in one short line containing the exact Discord message_id and Home Assistant result/HTTP status code.`,
       ].join("\n");
       this._trackBackground(async () => {
         const res = await this._postAgentChatCompletion(sessionKey, prompt);
