@@ -193,7 +193,7 @@ export function renderSummaryRibbon(vm) {
   const escVal = !vm.connected
     ? "OFFLINE (QUEUED ON qnx6)"
     : esc.lampActive
-      ? `ACTIVE (${esc.lampLabel} BREATHE)`
+      ? `ACTIVE (${esc.lampLabel} FLASH 3x)`
       : agentStatus === "completed"
         ? "DISPATCHED · BERNIE OK"
         : agentStatus === "pending"
@@ -300,7 +300,7 @@ export function renderFlowchartSvg(vm) {
   const ocSub = !vm.connected
     ? "QNX + BUOY CONTINUE WITHOUT LLM"
     : esc.lampActive
-      ? `${esc.haEntityId} BREATHE · AUTO-OFF`
+      ? `${esc.haEntityId} RED FLASH 3x`
       : "WAKES ONLY ON QNX ESCALATION";
 
   const innerDex = vm.dexSvg.replace(/^<svg[^>]*>/, "").replace(/<\/svg>$/, "");

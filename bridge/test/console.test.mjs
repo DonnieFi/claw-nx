@@ -82,7 +82,7 @@ test("console projection distinguishes room_incident, weather, stale/missing out
     assert.match(flowRoom, /OPENCLAW AGENT PLANE/);
     assert.match(flowRoom, /PENNY&#39;S LAMP/);
     const ribbonRoom = renderSummaryRibbon(vmRoom);
-    assert.match(ribbonRoom, /ACTIVE \(PENNY&#39;S LAMP BREATHE\)/);
+    assert.match(ribbonRoom, /ACTIVE \(PENNY&#39;S LAMP FLASH 3x\)/);
 
     /* Active incident must NOT be masked behind unavailable/NO SIGNAL when sensors go stale. */
     assert.equal(dexMoodForState(store.getRoomState(45000), true), "room_incident");

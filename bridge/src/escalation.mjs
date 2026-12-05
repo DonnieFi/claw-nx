@@ -563,13 +563,14 @@ export class EscalationCoordinator {
       };
       this._pushBounded(this.deliveries, record);
       const haBody = JSON.stringify(haPayload);
+      const colorWord = copy.roomFault ? "red" : "amber";
       const prompt = [
         `QNX 8.0 (CLOCK_MONOTONIC deadline) deterministically triggered an upstream escalation: ev=${msg.event_id} rev=${msg.revision} level=${level} classification=${classification}.`,
         `Title: ${copy.title}`,
         `Details: ${copy.message}`,
         `Execute BOTH deterministic side effects right now (do not ask for confirmation):`,
-        `1) Send one concise alert message via Discord message tool using account "${acct}" and target "${target}" reporting ${copy.title}: ${copy.message} (noting ${lampLabel} is set to breathe).`,
-        `2) Use your configured Home Assistant tool or API access at ${haUrl} to call light.turn_on (POST ${haUrl}/api/services/light/turn_on) with JSON body ${haBody}.`,
+        `1) Send one concise alert message via Discord message tool using account "${acct}" and target "${target}" reporting ${copy.title}: ${copy.message} (noting ${lampLabel} is flashing ${colorWord} 3 times).`,
+        `2) Use your configured Home Assistant tool or API access at ${haUrl} on ${this.haEntityId}: ensure the lamp is ON, set color to ${colorWord} (${haBody}), and flash it 3 times (3 visible red/amber pulses or blink calls, ~0.8s apart), leaving the lamp ON afterward (do NOT turn it off).`,
         `Reply in one short line containing the exact Discord message_id and Home Assistant result/HTTP status code.`,
       ].join("\n");
       this._trackBackground(async () => {

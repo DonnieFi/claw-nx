@@ -205,7 +205,7 @@ test("agentModel async delegation stays within QNX 500ms budget, persists lamp a
     await envCoord.waitForPending();
     assert.equal(agentCalls.length, 1);
     assert.equal(agentCalls[0].user, "owner@example.com");
-    assert.match(agentCalls[0].body.messages[0].content, /floor lamp is set to breathe/);
+    assert.match(agentCalls[0].body.messages[0].content, /floor lamp is flashing red 3 times/);
     assert.equal(store1.getLampActiveByEscalation(), true);
   } finally {
     await envCoord.waitForPending();
