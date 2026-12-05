@@ -574,11 +574,11 @@
           "message": {
             "schema_version": "1.0.0",
             "kind": "sensor_observation",
-            "peer_id": "adapter.weather.robieandnorth",
+            "peer_id": "adapter.weather.downtown",
             "sent_mono_ms": 12050,
             "sent_utc": "2026-11-19T21:00:12Z",
-            "device_id": "weather.robieandnorth",
-            "entity_id": "outdoor.halifax.robieandnorth",
+            "device_id": "weather.downtown",
+            "entity_id": "outdoor.halifax.downtown",
             "location_scope": "outdoor",
             "locality": "wan",
             "boot_id": "wx-adapter-001",
@@ -598,7 +598,7 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-weather-adapter",
-              "mac": "4efb4131dc95c928f2eea11724aadfd0c2621245e1d76c1dbb61a62443bb62d7"
+              "mac": "818f2fabd3168de0dde689ad88e428c24104444dd1ec6394986e67d49de823b5"
             }
           }
         }
@@ -618,11 +618,11 @@
           "message": {
             "schema_version": "1.0.0",
             "kind": "sensor_observation",
-            "peer_id": "adapter.weather.robieandnorth",
+            "peer_id": "adapter.weather.downtown",
             "sent_mono_ms": 12050,
             "sent_utc": "2026-11-19T21:00:12Z",
-            "device_id": "weather.robieandnorth",
-            "entity_id": "outdoor.halifax.robieandnorth",
+            "device_id": "weather.downtown",
+            "entity_id": "outdoor.halifax.downtown",
             "location_scope": "outdoor",
             "locality": "wan",
             "boot_id": "wx-adapter-001",
@@ -642,13 +642,13 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-weather-adapter",
-              "mac": "4efb4131dc95c928f2eea11724aadfd0c2621245e1d76c1dbb61a62443bb62d7"
+              "mac": "818f2fabd3168de0dde689ad88e428c24104444dd1ec6394986e67d49de823b5"
             }
           }
         },
         {
           "op": "check_freshness",
-          "entity_id": "outdoor.halifax.robieandnorth",
+          "entity_id": "outdoor.halifax.downtown",
           "location_scope": "outdoor",
           "now_mono_ms": 612001
         }
@@ -665,7 +665,7 @@
       "steps": [
         {
           "op": "check_freshness",
-          "entity_id": "outdoor.halifax.robieandnorth",
+          "entity_id": "outdoor.halifax.downtown",
           "location_scope": "outdoor",
           "now_mono_ms": 30000
         }
@@ -687,11 +687,11 @@
           "message": {
             "schema_version": "1.0.0",
             "kind": "sensor_observation",
-            "peer_id": "adapter.weather.robieandnorth",
+            "peer_id": "adapter.weather.downtown",
             "sent_mono_ms": 12050,
             "sent_utc": "2026-11-19T21:00:12Z",
-            "device_id": "weather.robieandnorth",
-            "entity_id": "outdoor.halifax.robieandnorth",
+            "device_id": "weather.downtown",
+            "entity_id": "outdoor.halifax.downtown",
             "location_scope": "outdoor",
             "locality": "wan",
             "boot_id": "wx-adapter-001",
@@ -709,7 +709,7 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-weather-adapter",
-              "mac": "ee309fbb0cb45e00500ad9403efd5a4743e5de269f170a941f0de6b7131d29a5"
+              "mac": "f86f7f521be0334183a424848a8f869b133b73462af2b6841fd0fb9358272311"
             }
           }
         },
@@ -720,11 +720,11 @@
           "message": {
             "schema_version": "1.0.0",
             "kind": "sensor_observation",
-            "peer_id": "adapter.weather.robieandnorth",
+            "peer_id": "adapter.weather.downtown",
             "sent_mono_ms": 12050,
             "sent_utc": "2026-11-19T21:00:12Z",
-            "device_id": "weather.robieandnorth",
-            "entity_id": "outdoor.halifax.robieandnorth",
+            "device_id": "weather.downtown",
+            "entity_id": "outdoor.halifax.downtown",
             "location_scope": "outdoor",
             "locality": "wan",
             "boot_id": "wx-adapter-001",
@@ -742,7 +742,7 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-weather-adapter",
-              "mac": "ee309fbb0cb45e00500ad9403efd5a4743e5de269f170a941f0de6b7131d29a5"
+              "mac": "f86f7f521be0334183a424848a8f869b133b73462af2b6841fd0fb9358272311"
             }
           }
         }
@@ -762,11 +762,11 @@
           "message": {
             "schema_version": "1.0.0",
             "kind": "sensor_observation",
-            "peer_id": "adapter.weather.robieandnorth",
+            "peer_id": "adapter.weather.downtown",
             "sent_mono_ms": 20050,
             "sent_utc": "2026-11-19T21:00:20Z",
-            "device_id": "weather.robieandnorth",
-            "entity_id": "outdoor.halifax.robieandnorth",
+            "device_id": "weather.downtown",
+            "entity_id": "outdoor.halifax.downtown",
             "location_scope": "outdoor",
             "locality": "wan",
             "boot_id": "wx-adapter-001",
@@ -784,7 +784,7 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-weather-adapter",
-              "mac": "06b3a339ca2a242e5bc36f5c1ecc3faa4115e84903388f1faeb08c98d2d9003e"
+              "mac": "5c6ff6199855b931622695989187c9f9978741b661b43e6854d8d1895c802469"
             }
           }
         },
@@ -795,11 +795,11 @@
           "message": {
             "schema_version": "1.0.0",
             "kind": "sensor_observation",
-            "peer_id": "adapter.weather.robieandnorth",
+            "peer_id": "adapter.weather.downtown",
             "sent_mono_ms": 15050,
             "sent_utc": "2026-11-19T21:00:15Z",
-            "device_id": "weather.robieandnorth",
-            "entity_id": "outdoor.halifax.robieandnorth",
+            "device_id": "weather.downtown",
+            "entity_id": "outdoor.halifax.downtown",
             "location_scope": "outdoor",
             "locality": "wan",
             "boot_id": "wx-adapter-001",
@@ -817,7 +817,7 @@
             "auth": {
               "scheme": "hmac-sha256",
               "key_id": "test-weather-adapter",
-              "mac": "ad114194784b5fda4b88c32d800a7e8b6463815c79c62202adbf81e3d84e2e32"
+              "mac": "d16fba6fc22c3522ee45194ac2e44be362a969ada1797707a5ee15f1462e254a"
             }
           }
         }

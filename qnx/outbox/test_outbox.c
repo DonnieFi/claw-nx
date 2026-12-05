@@ -264,7 +264,7 @@ static void test_reconnect_snapshot_and_obsolete_urgent_suppression(void) {
                "127.0.0.1",
                srv.port,
                "room.office.dht11",
-               "outdoor.halifax.robieandnorth",
+               "outdoor.halifax.downtown",
                60000,
                "2026-11-21T10:30:00Z",
                500,
@@ -317,7 +317,7 @@ static void test_escalation_cmd_and_4xx_dead_letter_and_indoor_staleness(void) {
     /* 1. Snapshot dynamically detects expired indoor TTL (now=50000 - obs=10000 > 30000). */
     slen = clawx_outbox_format_snapshot(
         snap_buf, sizeof(snap_buf), &ob, &TEST_QNX, &eng,
-        "room.office.dht11", "outdoor.halifax.robieandnorth",
+        "room.office.dht11", "outdoor.halifax.downtown",
         50000, "2026-11-21T10:35:00Z"
     );
     assert(slen > 0);
@@ -365,7 +365,7 @@ static void test_escalation_cmd_and_4xx_dead_letter_and_indoor_staleness(void) {
 
     assert(clawx_outbox_flush_http(
                &ob, &TEST_QNX, &eng, "127.0.0.1", srv.port,
-               "room.office.dht11", "outdoor.halifax.robieandnorth",
+               "room.office.dht11", "outdoor.halifax.downtown",
                50100, "2026-11-21T10:35:00Z", 500, &delivered) == CLAWX_OUTBOX_OK);
 
     (void)pthread_join(tid, NULL);

@@ -738,7 +738,7 @@ export class AdapterStore {
             Math.max(0, Number(snapOut.captured_mono_ms || 0) - obsMono);
       const status = snapOut.status === "fresh" && ageMs > ttl ? "stale" : snapOut.status || "missing";
       outdoor = {
-        entity_id: snapOut.entity_id || "outdoor.halifax.robieandnorth",
+        entity_id: snapOut.entity_id || "outdoor.halifax.downtown",
         locality: snapOut.locality || "wan",
         status,
         counts_as_cooling: false,
@@ -748,7 +748,7 @@ export class AdapterStore {
       };
     } else {
       outdoor = {
-        entity_id: "outdoor.halifax.robieandnorth",
+        entity_id: "outdoor.halifax.downtown",
         locality: "wan",
         status: "missing",
         counts_as_cooling: false,

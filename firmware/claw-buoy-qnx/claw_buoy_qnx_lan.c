@@ -811,9 +811,9 @@ esp_err_t claw_buoy_qnx_send_aht20(double temp_c, double humidity_pct, bool ok) 
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* Hold s_tx_lock across seq increment and UDP send so concurrent callers preserve wire seq order. */
+    /* Hold s_tx_lock across seq selection and UDP send so concurrent callers preserve wire seq order. */
     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
-    seq = ++s_obs_seq;
+    seq = s_obs_seq + 1;
     format_utc_iso(utc, sizeof(utc), now_ms);
     if (ok && isfinite(temp_c) && isfinite(humidity_pct)) {
         long t10 = lround(temp_c * 10.0);
@@ -833,7 +833,7 @@ esp_err_t claw_buoy_qnx_send_aht20(double temp_c, double humidity_pct, bool ok) 
             sizeof(s_tx_uns),
             "{\"auth\":{\"key_id\":\"%s\",\"scheme\":\"hmac-sha256\"},"
             "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
-            "\"freshness_ttl_ms\":30000,\"kind\":\"sensor_observation\","
+            "\"freshness_ttl_ms\":45000,\"kind\":\"sensor_observation\","
             "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
             "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
             "\"peer_id\":\"%s\",\"quality\":\"ok\","
@@ -850,7 +850,7 @@ esp_err_t claw_buoy_qnx_send_aht20(double temp_c, double humidity_pct, bool ok) 
             sizeof(s_tx_uns),
             "{\"auth\":{\"key_id\":\"%s\",\"scheme\":\"hmac-sha256\"},"
             "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
-            "\"freshness_ttl_ms\":30000,\"kind\":\"sensor_observation\","
+            "\"freshness_ttl_ms\":45000,\"kind\":\"sensor_observation\","
             "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
             "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
             "\"peer_id\":\"%s\",\"quality\":\"unavailable\","
@@ -868,7 +868,7 @@ esp_err_t claw_buoy_qnx_send_aht20(double temp_c, double humidity_pct, bool ok) 
                 sizeof(s_tx_out),
                 "{\"auth\":{\"key_id\":\"%s\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
                 "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
-                "\"freshness_ttl_ms\":30000,\"kind\":\"sensor_observation\","
+                "\"freshness_ttl_ms\":45000,\"kind\":\"sensor_observation\","
                 "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
                 "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
                 "\"peer_id\":\"%s\",\"quality\":\"ok\","
@@ -885,7 +885,7 @@ esp_err_t claw_buoy_qnx_send_aht20(double temp_c, double humidity_pct, bool ok) 
                 sizeof(s_tx_out),
                 "{\"auth\":{\"key_id\":\"%s\",\"mac\":\"%s\",\"scheme\":\"hmac-sha256\"},"
                 "\"boot_id\":\"%s\",\"device_id\":\"%s\",\"entity_id\":\"%s\","
-                "\"freshness_ttl_ms\":30000,\"kind\":\"sensor_observation\","
+                "\"freshness_ttl_ms\":45000,\"kind\":\"sensor_observation\","
                 "\"locality\":\"local_lan\",\"location_scope\":\"indoor\","
                 "\"observed_mono_ms\":%" PRIu64 ",\"observed_utc\":\"%s\","
                 "\"peer_id\":\"%s\",\"quality\":\"unavailable\","
@@ -897,6 +897,14 @@ esp_err_t claw_buoy_qnx_send_aht20(double temp_c, double humidity_pct, bool ok) 
         }
         if (n_out > 0 && n_out <= CLAW_QNX_MAX_MSG_BYTES) {
             res = send_udp_qnx(s_cfg.qnx_ingress_port, s_tx_out, (size_t)n_out);
+            if (res == ESP_OK) {
+                if (seq == 1) {
+                    /* Repeat seq=1 once after ARP warm-up; receiver dedupes identical seq=1 idempotently. */
+                    vTaskDelay(pdMS_TO_TICKS(150));
+                    (void)send_udp_qnx(s_cfg.qnx_ingress_port, s_tx_out, (size_t)n_out);
+                }
+                s_obs_seq = seq;
+            }
         }
     }
     xSemaphoreGive(s_tx_lock);

@@ -49,7 +49,7 @@ All four tools query the plugin-owned SQLite projection and never invoke a model
 | Tool | Inputs | Returns |
 | --- | --- | --- |
 | `clawx_device_inventory` | `{ now_mono_ms? }` | Registered devices, `local_lan` vs `wan`, `required_for_local_control`, `demo_scope`, live freshness, latest readings |
-| `clawx_room_state` | `{ now_mono_ms? }` | Indoor sensor readings + freshness, neighbor outdoor reading (`RobieandNorth`) + freshness (`fresh`/`stale`/`missing`, `counts_as_cooling: false`), active incident & `room_incident` vs `weather` vs `unknown` label |
+| `clawx_room_state` | `{ now_mono_ms? }` | Indoor sensor readings + freshness, Downtown Halifax outdoor reading + freshness (`fresh`/`stale`/`missing`, `counts_as_cooling: false`), active incident & `room_incident` vs `weather` vs `unknown` label |
 | `clawx_event_history` | `{ event_id?, kind?, limit? }` | Deduplicated chronological observations, alerts, receipts, acknowledgments, and snapshots |
 | `clawx_explain_room` | `{ now_mono_ms?, limit? }` | Grounded state + chronological timeline answering *"What happened in that room?"* |
 

@@ -9,7 +9,7 @@ Zero-dependency Node.js (>=22.5, verified on Node 26) OpenClaw adapter with plug
 
 ## Exposed OpenClaw Tools
 - `clawx_device_inventory` — registered devices, `local_lan` vs. `wan` locality, freshness, and reachability.
-- `clawx_room_state` — latest indoor readings, outdoor reading (`RobieandNorth`) + freshness (`fresh` | `stale` | `missing`), and active incident classification (`room_incident` | `weather` | `unknown`). Missing/stale outdoor is always `unknown`, never cooling.
+- `clawx_room_state` — latest indoor readings, outdoor reading (Downtown Halifax) + freshness (`fresh` | `stale` | `missing`), and active incident classification (`room_incident` | `weather` | `unknown`). Missing/stale outdoor is always `unknown`, never cooling.
 - `clawx_event_history` — deduplicated chronological event log filterable by `event_id` or `kind`.
 - `clawx_explain_room` — grounded evidence bundle answering *"What happened in that room?"* (readings, warnings, acknowledgments, escalations, recovery, outdoor context).
 

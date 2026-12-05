@@ -19,7 +19,7 @@ test("cross-language HMAC-SHA256 verification passes on all 10 protocol/v1 fixtu
   }
 
   const spoof = loadFixture("obs_esp8266_room.json");
-  spoof.entity_id = "outdoor.halifax.robieandnorth";
+  spoof.entity_id = "outdoor.halifax.downtown";
   assert.equal(verifyMessage(signMessage(spoof, KEYRING), KEYRING).reason, "unauthorized_peer:entity_not_permitted");
 });
 

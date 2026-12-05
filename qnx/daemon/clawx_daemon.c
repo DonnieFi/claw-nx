@@ -680,6 +680,26 @@ static int dev_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
     }
 }
 
+static bool verify_buoy_sensor_obs(
+    const daemon_ctx_t *ctx,
+    const char *pkt,
+    size_t len,
+    clawx_parsed_obs_t *out
+) {
+    size_t k;
+    for (k = 0; k < ctx->buoy_hub.buoy_count; ++k) {
+        clawx_peer_auth_t bauth;
+        bauth.peer_id = ctx->buoy_hub.buoys[k].peer_id;
+        bauth.entity_id = ctx->buoy_hub.buoys[k].entity_id;
+        bauth.key_id = ctx->buoy_hub.buoys[k].key_id;
+        bauth.secret = ctx->buoy_hub.buoys[k].secret;
+        if (clawx_parse_and_verify_obs(pkt, len, &bauth, out) == CLAWX_INGRESS_OK) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Resource manager /dev/clawx _IO_WRITE: accepts bounded (<=2048 B) signed protocol/v1 JSON. */
 static int dev_io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb) {
     char buf[CLAWX_MAX_MSG_BYTES + 1];
@@ -712,6 +732,11 @@ static int dev_io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *oc
     }
     if (clawx_parse_and_verify_obs(buf, nbytes, &g_ctx->indoor_auth, &parsed) != CLAWX_INGRESS_OK &&
         clawx_parse_and_verify_obs(buf, nbytes, &g_ctx->outdoor_auth, &parsed) != CLAWX_INGRESS_OK) {
+        if (verify_buoy_sensor_obs(g_ctx, buf, nbytes, &parsed)) {
+            enqueue_telemetry_frame(g_ctx, buf, nbytes, parsed.obs.seq);
+            _IO_SET_WRITE_NBYTES(ctp, (int)nbytes);
+            return EOK;
+        }
         return EACCES;
     }
 
@@ -796,6 +821,12 @@ static void *net_ingress_thread(void *arg) {
                     item.rx_mono_ms = mono_now_ms();
                     (void)push_inbox_item(ctx, &item);
                     enqueue_telemetry_frame(ctx, pkt, (size_t)n, item.obs.obs.seq);
+                } else if (verify_buoy_sensor_obs(ctx, pkt, (size_t)n, &item.obs)) {
+                    char lmsg[160];
+                    snprintf(lmsg, sizeof(lmsg), "obs_rx scope=buoy boot=%s seq=%" PRIu32 " temp_mc=%" PRId32 " q=%d",
+                             item.obs.obs.boot_id, item.obs.obs.seq, item.obs.obs.temp_mc, (int)item.obs.obs.quality);
+                    log_slog(ctx, CLAWX_SLOG_NET, SLOG2_INFO, ctx->eng.event_id, lmsg);
+                    enqueue_telemetry_frame(ctx, pkt, (size_t)n, item.obs.obs.seq);
                 } else if (clawx_buoy_parse_personality_cmd(pkt, (size_t)n, &ctx->openclaw_signer, &item.personality)) {
                     item.kind = IN_KIND_PERSONALITY;
                     item.urgent = false;
@@ -814,6 +845,12 @@ static void *net_ingress_thread(void *arg) {
                     item.ack_revision = in.revision;
                     item.rx_mono_ms = mono_now_ms();
                     (void)push_inbox_item(ctx, &item);
+                } else if (verify_buoy_sensor_obs(ctx, pkt, (size_t)n, &item.obs)) {
+                    char lmsg[160];
+                    snprintf(lmsg, sizeof(lmsg), "obs_rx scope=buoy boot=%s seq=%" PRIu32 " temp_mc=%" PRId32 " q=%d",
+                             item.obs.obs.boot_id, item.obs.obs.seq, item.obs.obs.temp_mc, (int)item.obs.obs.quality);
+                    log_slog(ctx, CLAWX_SLOG_NET, SLOG2_INFO, ctx->eng.event_id, lmsg);
+                    enqueue_telemetry_frame(ctx, pkt, (size_t)n, item.obs.obs.seq);
                 } else if (clawx_buoy_parse_personality_cmd(pkt, (size_t)n, &ctx->openclaw_signer, &item.personality)) {
                     item.kind = IN_KIND_PERSONALITY;
                     item.urgent = false;
@@ -946,7 +983,7 @@ static void *io_worker_thread(void *arg) {
             uint32_t prev_4xx = ctx->outbox.dropped_permanent_4xx;
             uint32_t prev_sup = ctx->outbox.suppressed_obsolete_count;
             const char *in_ent = ctx->indoor_auth.entity_id ? ctx->indoor_auth.entity_id : "room.office.dht11";
-            const char *out_ent = ctx->outdoor_auth.entity_id ? ctx->outdoor_auth.entity_id : "outdoor.halifax.robieandnorth";
+            const char *out_ent = ctx->outdoor_auth.entity_id ? ctx->outdoor_auth.entity_id : "outdoor.halifax.downtown";
 
             utc_now_iso(utc, sizeof(utc));
             (void)clawx_outbox_flush_http(
@@ -1099,7 +1136,7 @@ int main(int argc, char **argv) {
     ctx->indoor_auth.secret = getenv("CLAWX_INDOOR_SECRET");
 
     ctx->outdoor_auth.peer_id = getenv("CLAWX_OUTDOOR_PEER") ? getenv("CLAWX_OUTDOOR_PEER") : "adapter.weather.halifax";
-    ctx->outdoor_auth.entity_id = getenv("CLAWX_OUTDOOR_ENTITY") ? getenv("CLAWX_OUTDOOR_ENTITY") : "outdoor.halifax.robieandnorth";
+    ctx->outdoor_auth.entity_id = getenv("CLAWX_OUTDOOR_ENTITY") ? getenv("CLAWX_OUTDOOR_ENTITY") : "outdoor.halifax.downtown";
     ctx->outdoor_auth.key_id = getenv("CLAWX_OUTDOOR_KEY_ID") ? getenv("CLAWX_OUTDOOR_KEY_ID") : "outdoor-halifax";
     ctx->outdoor_auth.secret = getenv("CLAWX_OUTDOOR_SECRET");
 

@@ -14,8 +14,10 @@ Drop-in ESP-IDF 5.4.2 C module that adds authenticated QNX 8.0 local-LAN alerts,
 2. Add `claw_buoy_qnx_lan.c` to `SRCS` in `main/CMakeLists.txt`.
 3. Add the `BUOY_QNX_*` and `BUOY_LOCAL_*` defines from `qnx_buoy_config.h.example` into your untracked `private_buoy_config.h`.
 4. In `app_main.c`, call `claw_buoy_qnx_lan_start(&qnx_cfg)` right after `claw_box_display_start(s_node)` (wiring `on_alert` to update the display banner and wake the backlight).
-5. In `claw_box_display.c`, call `claw_buoy_qnx_send_ack()` on the press-down ACK button tap when a QNX alert is active, and optionally call `claw_buoy_qnx_send_aht20(temperature, humidity, sensor_valid)` on AHT20 updates.
-6. Build & flash from `/mnt/adata/opt/trap/firmware/esp-openclaw-node/examples/esp32-node`:
+5. In `claw_box_display.c`, call `claw_buoy_qnx_send_ack()` on the press-down ACK button tap when a QNX alert is active.
+6. In `esp_openclaw_node_example_aht20_node_cmd.c`, call `claw_buoy_qnx_send_aht20(temperature, humidity, true)` right after `claw_box_display_sensor(temperature, humidity)` (and `claw_buoy_qnx_send_aht20(0.0, 0.0, false)` on read error) with a 15 s sensor poll interval (well inside the 45 s `freshness_ttl_ms`) so live AHT20 observations stream through QNX 8.0 into OpenClaw Bridge SQLite continuously alongside `esp-openclaw-node`.
+7. In `esp_openclaw_node_example_saved_session_reconnect.c`, ensure saved-session reconnect retries on all `ESP_OPENCLAW_NODE_EVENT_CONNECT_FAILED` reasons except `ESP_OPENCLAW_NODE_CONNECT_FAILURE_CANCELED` (with a 3 s retry delay) so the Buoy automatically reconnects if `openclaw-gateway.service` restarts mid-handshake.
+8. Build & flash from `/mnt/adata/opt/trap/firmware/esp-openclaw-node/examples/esp32-node`:
    ```bash
    . "$IDF_PATH/export.sh"
    idf.py -B build-claw-box -D SDKCONFIG=sdkconfig.claw-box \

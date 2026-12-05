@@ -235,7 +235,7 @@ def main() -> int:
         "sudo mkdir -p /data/home/qnxuser/clawx/pxl16_gate_state && "
         f"sudo CLAWX_INDOOR_PEER='esp8266.office.1' CLAWX_INDOOR_ENTITY='room.office.dht11' "
         f"CLAWX_INDOOR_KEY_ID='esp8266-office' CLAWX_INDOOR_SECRET='{esp_sec}' "
-        f"CLAWX_OUTDOOR_PEER='weather.robieandnorth' CLAWX_OUTDOOR_ENTITY='outdoor.halifax.robieandnorth' "
+        f"CLAWX_OUTDOOR_PEER='weather.downtown' CLAWX_OUTDOOR_ENTITY='outdoor.halifax.downtown' "
         f"CLAWX_OUTDOOR_KEY_ID='test-weather-adapter' CLAWX_OUTDOOR_SECRET='{wx_sec}' "
         f"CLAWX_BUOY_KEY_ID='test-buoy-office' CLAWX_BUOY_SECRET='{buoy_sec}' "
         f"CLAWX_QNX_PEER='qnx.orchestrator' CLAWX_QNX_KEY_ID='test-qnx-orchestrator' CLAWX_QNX_SECRET='{qnx_sec}' "

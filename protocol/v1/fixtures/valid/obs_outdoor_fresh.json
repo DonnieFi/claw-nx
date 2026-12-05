@@ -1,11 +1,11 @@
 {
   "schema_version": "1.0.0",
   "kind": "sensor_observation",
-  "peer_id": "adapter.weather.robieandnorth",
+  "peer_id": "adapter.weather.downtown",
   "sent_mono_ms": 12050,
   "sent_utc": "2026-11-19T21:00:12Z",
-  "device_id": "weather.robieandnorth",
-  "entity_id": "outdoor.halifax.robieandnorth",
+  "device_id": "weather.downtown",
+  "entity_id": "outdoor.halifax.downtown",
   "location_scope": "outdoor",
   "locality": "wan",
   "boot_id": "wx-adapter-001",
@@ -33,6 +33,6 @@
   "auth": {
     "scheme": "hmac-sha256",
     "key_id": "test-weather-adapter",
-    "mac": "d6d633ddb62bb271c1566742f997449c9ec97554ee2ebb48bf5b4e92538edf2b"
+    "mac": "84570c400285fcea69ff5ef030fb637031da373767407070911c38646d961758"
   }
 }

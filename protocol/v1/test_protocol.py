@@ -112,7 +112,7 @@ class ProtocolV1Tests(unittest.TestCase):
     def test_cross_entity_spoofing_and_malformed_manifest_rejected(self) -> None:
         obs = validator.load_json(validator.VALID_DIR / "obs_esp8266_room.json")
         spoof = copy.deepcopy(obs)
-        spoof["entity_id"] = "outdoor.halifax.robieandnorth"
+        spoof["entity_id"] = "outdoor.halifax.downtown"
         spoof = validator.sign_message(spoof, self.keyring)
         errs = validator.validate_message(spoof, self.keyring)
         self.assertIn("unauthorized_peer:entity_not_permitted", errs)

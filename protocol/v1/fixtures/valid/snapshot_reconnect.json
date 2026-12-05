@@ -34,7 +34,7 @@
     "acked": true
   },
   "outdoor_context": {
-    "entity_id": "outdoor.halifax.robieandnorth",
+    "entity_id": "outdoor.halifax.downtown",
     "locality": "wan",
     "status": "fresh",
     "temp_c": 11.2,
@@ -44,6 +44,6 @@
   "auth": {
     "scheme": "hmac-sha256",
     "key_id": "test-qnx-orchestrator",
-    "mac": "a3986e7a445299c5792f4d93e2d8cc34dd160f522856980ca715400ebbe3de76"
+    "mac": "0074be0403a00f5affe6a89850828e68aa6babc6a1bddc86998b415c303e1bbf"
   }
 }

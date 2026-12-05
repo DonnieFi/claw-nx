@@ -1,6 +1,6 @@
 # claw-nx Outdoor Weather Ingress (`claw-nx-pxl.21`)
 
-Standalone, zero-dependency, lower-priority outdoor weather ingress process for the permitted neighbor Ambient Weather station (`RobieandNorth`, Halifax North End).
+Standalone, zero-dependency, lower-priority outdoor weather ingress process for a local Ambient Weather personal weather station in Downtown Halifax.
 
 ## Design
 

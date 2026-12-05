@@ -89,7 +89,7 @@ export function buildViewModel({
   const mood = dexMoodForState(state, connected);
   const cls = formatClassification(inc ? inc.classification : state?.heat_classification);
   const outdoor = state?.outdoor_context || {
-    entity_id: "outdoor.halifax.robieandnorth",
+    entity_id: "outdoor.halifax.downtown",
     locality: "wan",
     status: "missing",
     counts_as_cooling: false,
@@ -210,7 +210,7 @@ export function renderSummaryRibbon(vm) {
       <span class="kpi-sub">${escapeHtml((dht?.freshness || "missing").toUpperCase())} · ${escapeHtml(dht?.ageLabel || "no sample")}</span>
     </div>`,
     `<div class="kpi-tile ${outTone}">
-      <span class="kpi-label">OUTDOOR CONTEXT (ROBIE &amp; NORTH)</span>
+      <span class="kpi-label">OUTDOOR CONTEXT (DOWNTOWN HALIFAX)</span>
       <span class="kpi-value">${escapeHtml(outVal)}</span>
       <span class="kpi-sub">${escapeHtml(String(out?.status || "missing").toUpperCase())} · ${escapeHtml(out?.ageLabel || "no sample")}</span>
     </div>`,
@@ -362,7 +362,7 @@ export function renderFlowchartSvg(vm) {
 
     <g transform="translate(22, 316)">
       <rect width="200" height="102" rx="6" class="${bOut}" />
-      <text x="12" y="20" class="f-tag">OUTDOOR // ROBIE&amp;NORTH</text>
+      <text x="12" y="20" class="f-tag">OUTDOOR // DOWNTOWN HALIFAX</text>
       <text x="12" y="52" class="f-val ${!outFresh || isWeather ? "f-val-warn" : ""}">${escapeHtml(outTemp)}</text>
       <text x="112" y="50" class="f-sub">[${escapeHtml(outStatus)}]</text>
       <text x="12" y="74" class="f-tag">${escapeHtml(out?.ageLabel || "no sample")} · WAN CONTEXT</text>

@@ -42,8 +42,8 @@
       "units": {}
     },
     {
-      "device_id": "weather.robieandnorth",
-      "entity_id": "outdoor.halifax.robieandnorth",
+      "device_id": "weather.downtown",
+      "entity_id": "outdoor.halifax.downtown",
       "capability": "outdoor_weather",
       "locality": "wan",
       "required_for_local_control": false,
@@ -76,6 +76,6 @@
   "auth": {
     "scheme": "hmac-sha256",
     "key_id": "test-qnx-orchestrator",
-    "mac": "8d872c80148dd6a8d7c8ee05707bcc41f0bc08a4c75152c7d1345327a9db3d6d"
+    "mac": "0a1028eca21cab2d6786e500c5bd33ed516a49d78ec1c3095bf2eb908e34dc6c"
   }
 }

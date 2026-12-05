@@ -55,6 +55,6 @@ Reference clone at `/mnt/adata/opt/qnx-src/agent-skills` with router + 6 special
   - `vtnet0`: `192.168.122.158/24`
   - Host gateway `192.168.122.1` reachable (`0.379 ms` RTT).
   - Home LAN physical Claw Buoy `192.168.1.190` reachable directly from QNX guest (`25.653 ms` RTT).
-  - External HTTPS (`rt.ambientweather.net`, `104.26.6.76:443`) reachable from QNX guest (`weather_ingress.py --once` fetched live `RobieandNorth` `15.5°C` and delivered 771-byte signed `protocol/v1` UDP packet to `clawx_daemon_x86_64`).
+  - External HTTPS (`rt.ambientweather.net`, `104.26.6.76:443`) reachable from QNX guest (`weather_ingress.py --once` fetched live Downtown Halifax `15.5°C` and delivered 771-byte signed `protocol/v1` UDP packet to `clawx_daemon_x86_64`).
 - **Resource manager privileges (`resmgr_attach`):**
   - Attaching `/dev/clawx` globally in the pathname space requires root (`sudo /data/home/qnxuser/clawx/daemon/build/clawx_daemon_x86_64`); unprivileged runs fall back to `RESMGR_FLAG_ATTACH_LOCAL`.

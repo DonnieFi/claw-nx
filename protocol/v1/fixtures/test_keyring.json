@@ -38,13 +38,13 @@
     ]
   },
   "test-weather-adapter": {
-    "peer_id": "adapter.weather.robieandnorth",
+    "peer_id": "adapter.weather.downtown",
     "secret": "test-only-fixture-key-weather-adapter-not-a-secret",
     "allowed_kinds": [
       "sensor_observation"
     ],
     "allowed_entities": [
-      "outdoor.halifax.robieandnorth"
+      "outdoor.halifax.downtown"
     ]
   },
   "test-openclaw-adapter": {

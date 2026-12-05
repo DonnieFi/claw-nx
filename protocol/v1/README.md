@@ -5,7 +5,7 @@ Transport-independent device capability and message contract for the QNX 8.0 RTO
 - **Architecture assumption:** QNX 8.0 RTOS with bounded local IPC (`MAX_MESSAGE_BYTES = 2048`). No DDS/RTPS middleware is assumed or required.
 - **Transport binding:** Intentionally deferred to device/adapter integration beads (`claw-nx-pxl.4`, `.5`, `.7`, `.15`, `.21`).
 - **Camera scope:** `camera_metadata` is a schema-only extension example and is excluded from the hackathon demo implementation.
-- **Outdoor weather provenance:** `outdoor_weather` models the neighbor Ambient Weather station `RobieandNorth` (Halifax North End), accessed only with the neighbor's permission. Runtime credentials live in a gitignored `.env` under `WEATHER_APP_KEY` and `WEATHER_STATION_KEY`; never store key values in tracked files.
+- **Outdoor weather provenance:** `outdoor_weather` models a local Ambient Weather personal weather station in Downtown Halifax. Runtime credentials live in a gitignored `.env` under `WEATHER_APP_KEY` and `WEATHER_STATION_KEY`; never store key values in tracked files.
 
 ## Local vs. WAN Dependencies
 
@@ -14,7 +14,7 @@ Transport-independent device capability and message contract for the QNX 8.0 RTO
 | `esp8266_dht11` (`room.office.dht11`) | `local_lan` | Yes | Room temperature (°C) and humidity (%RH) |
 | `claw_buoy` (`buoy.office`) | `local_lan` | Yes | AHT20 readings, direct alert display, touch ack |
 | `light_actuator` (`actuator.office.light`) | `local_lan` | Yes | Direct local visual indicator without OpenClaw |
-| `outdoor_weather` (`weather.robieandnorth`) | `wan` | No | Optional heat-vs-weather context; missing/stale never suppresses indoor rules |
+| `outdoor_weather` (`weather.downtown`) | `wan` | No | Optional heat-vs-weather context; missing/stale never suppresses indoor rules |
 | `openclaw_adapter` (`service.openclaw`) | `wan` | No | Escalations (Discord/HA), history queries, bounded personality |
 | `camera_metadata` (`ext.camera.sample`) | `local_lan` | No (`extension_only`) | Schema extension example only; excluded from demo |
 

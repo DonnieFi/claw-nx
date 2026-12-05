@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone low-priority outdoor weather ingress process for claw-nx (claw-nx-pxl.21).
 
-Fetches the permitted neighbor Ambient Weather station (RobieandNorth, Halifax North End)
+Fetches a local Ambient Weather personal weather station in Downtown Halifax
 using only the Python 3 standard library so it runs on both Linux and QNX 8.0 without pip.
 Emits signed canonical protocol/v1 sensor_observation UDP frames (<= 2048 bytes) with strict
 bounded HTTP timeouts so a stalled WAN fetch can never block indoor QNX rule evaluation.
@@ -28,10 +28,10 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_API_URL = "https://rt.ambientweather.net/v1/devices"
-DEFAULT_STATION = "RobieandNorth"
-DEFAULT_PEER_ID = "adapter.weather.robieandnorth"
-DEFAULT_DEVICE_ID = "weather.robieandnorth"
-DEFAULT_ENTITY_ID = "outdoor.halifax.robieandnorth"
+DEFAULT_STATION = ""
+DEFAULT_PEER_ID = "adapter.weather.downtown"
+DEFAULT_DEVICE_ID = "weather.downtown"
+DEFAULT_ENTITY_ID = "outdoor.halifax.downtown"
 DEFAULT_KEY_ID = "weather-adapter"
 DEFAULT_SECRET_ENV = "CLAWX_WEATHER_SECRET"
 DEFAULT_FRESHNESS_TTL_MS = 600_000
@@ -213,7 +213,7 @@ def fetch_ambient_station(
         if not isinstance(info, dict):
             continue
         name = str(info.get("name", "")).strip().lower()
-        if name == target:
+        if not target or name == target:
             last_data = dev.get("lastData")
             return last_data if isinstance(last_data, dict) else None
     return None
@@ -357,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     load_env(Path(args.env_file))
     app_key = os.environ.get("WEATHER_APP_KEY", "").strip()
     station_key = os.environ.get("WEATHER_STATION_KEY", "").strip()
+    station_name = args.station.strip() or os.environ.get("WEATHER_STATION_NAME", "").strip()
     hmac_secret = os.environ.get(args.secret_env, "").strip()
 
     if not hmac_secret:
@@ -376,13 +377,13 @@ def main(argv: list[str] | None = None) -> int:
     while True:
         last_data = None
         if app_key and station_key:
-            last_data = fetch_ambient_station(args.api_url, app_key, station_key, args.station, timeout_s)
+            last_data = fetch_ambient_station(args.api_url, app_key, station_key, station_name, timeout_s)
 
         msg, wire = agent.build_observation(last_data)
         try:
             send_udp(args.qnx_ip, args.qnx_port, wire)
             print(
-                f"[clawx-weather][INFO] station={args.station} seq={msg['seq']} "
+                f"[clawx-weather][INFO] entity={agent.entity_id} seq={msg['seq']} "
                 f"quality={msg['quality']} temp_c={msg['readings'].get('temp_c', 'n/a')} "
                 f"age_ms={msg['sent_mono_ms'] - msg['observed_mono_ms']} bytes={len(wire)}",
                 file=sys.stderr,

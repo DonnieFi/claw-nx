@@ -260,7 +260,7 @@ ssh -o BatchMode=yes qnxuser@192.168.122.158 \
 ### Key Takeaways from the Trace
 - **`pidin` confirms priority separation:** Thread 1 (`rule_dispatch`) runs at priority **`14r`** (`10r` while inheriting a priority-10 client's `MsgSend` during `_IO_READ`/`_IO_WRITE`); Thread 3 (`net_ingress`) runs at **`10r`**; Thread 2 (`io_worker`) waits on its `CLOCK_MONOTONIC` condition variable at **`9r`**.
 - **Zero blocking on the rule path:** Even while `weather_ingress.py` hung on its stalled HTTP socket (`stalled_during_entire_batch: true`), all 20 indoor observations written to `/dev/clawx` evaluated with an internal worst-case rule time of **`daemon_eval_max_us = 20 µs`** and client-side write latency **`p50 = 80.2 µs` (`max = 121.9 µs`, `0` budget misses)**.
-- **Honest missing-context classification:** When a stalled weather fetch times out (`quality=unavailable`), QNX classifies an indoor alert as `"classification": "unknown"` rather than inventing cooling or suppressing the room alert. When the live neighbor station (`RobieandNorth`, `15.5°C`) is reachable over HTTPS, a `28.5°C` indoor reading transitions to `"classification": "room_incident"`.
+- **Honest missing-context classification:** When a stalled weather fetch times out (`quality=unavailable`), QNX classifies an indoor alert as `"classification": "unknown"` rather than inventing cooling or suppressing the room alert. When the live Downtown Halifax personal weather station (`15.5°C`) is reachable over HTTPS, a `28.5°C` indoor reading transitions to `"classification": "room_incident"`.
 
 ---
 

@@ -26,7 +26,7 @@ Use stable device/entity IDs, units, observation freshness, event IDs/revisions,
 
 Demonstrate unsupported-device enablement, local response, shared acknowledgment, OpenClaw service reach and grounded history queries. Capture measured stage timings and disconnect tests. QNX scheduling does not guarantee wireless delivery bounds. This environmental demonstration cannot infer heater power from temperature, and phone Wi-Fi presence is only a contextual hint. An outdoor comparison is context for that limit. It does not prove a heater is on or off.
 
-Hardware baseline: one assembled Office Buoy (ESP32 + AHT20), five available ESP8266 boards, a planned QNX Pi, and a neighbour weather station (Ambient, station RobieandNorth) whose access is granted for this project. A second Buoy can demonstrate cross-room behavior. Confirm Pi image and networking support before committing to transport dependencies.
+Hardware baseline: one assembled Office Buoy (ESP32 + AHT20), five available ESP8266 boards, a planned QNX Pi, and a local Ambient Weather personal weather station in Downtown Halifax whose access is granted for this project. A second Buoy can demonstrate cross-room behavior. Confirm Pi image and networking support before committing to transport dependencies.
 
 ## Control tower console
 

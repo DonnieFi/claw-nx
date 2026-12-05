@@ -65,13 +65,13 @@ class _MockAmbientHandler(http.server.BaseHTTPRequestHandler):
         if self.mode == "missing":
             payload = [{"info": {"name": "SomeOtherStation"}, "lastData": {"tempf": 70.0, "humidity": 50}}]
         elif self.mode == "undated":
-            payload = [{"info": {"name": "RobieandNorth"}, "lastData": {"tempf": 52.16, "humidity": 74}}]
+            payload = [{"info": {"name": "DowntownHalifax"}, "lastData": {"tempf": 52.16, "humidity": 74}}]
         elif self.mode == "stale":
             # 25 minutes old (> 10 minute TTL)
             obs_ms = int((self.now_epoch_s - 1500) * 1000)
             payload = [
                 {
-                    "info": {"name": "RobieandNorth"},
+                    "info": {"name": "DowntownHalifax"},
                     "lastData": {
                         "dateutc": obs_ms,
                         "tempf": 52.16,  # 11.2 C
@@ -86,7 +86,7 @@ class _MockAmbientHandler(http.server.BaseHTTPRequestHandler):
             obs_ms = int((self.now_epoch_s - 15) * 1000)
             payload = [
                 {
-                    "info": {"name": "RobieandNorth"},
+                    "info": {"name": "DowntownHalifax"},
                     "lastData": {
                         "dateutc": obs_ms,
                         "tempf": 52.16,  # 11.2 C
@@ -131,7 +131,7 @@ class WeatherIngressTests(unittest.TestCase):
     def test_fresh_station_reading_matches_protocol_v1_and_c99_ingress(self) -> None:
         _MockAmbientHandler.mode = "fresh"
         last_data = wx.fetch_ambient_station(
-            self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 2.0
+            self.api_url, "dummy-app-key", "dummy-station-key", "DowntownHalifax", 2.0
         )
         self.assertIsNotNone(last_data)
 
@@ -170,9 +170,9 @@ class WeatherIngressTests(unittest.TestCase):
                 "--port",
                 str(udp_port),
                 "--peer",
-                "adapter.weather.robieandnorth",
+                "adapter.weather.downtown",
                 "--entity",
-                "outdoor.halifax.robieandnorth",
+                "outdoor.halifax.downtown",
                 "--key-id",
                 "test-weather-adapter",
                 "--secret-env",
@@ -201,7 +201,7 @@ class WeatherIngressTests(unittest.TestCase):
     def test_stale_station_reading_preserves_age_past_ttl(self) -> None:
         _MockAmbientHandler.mode = "stale"
         last_data = wx.fetch_ambient_station(
-            self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 2.0
+            self.api_url, "dummy-app-key", "dummy-station-key", "DowntownHalifax", 2.0
         )
         self.assertIsNotNone(last_data)
 
@@ -227,7 +227,7 @@ class WeatherIngressTests(unittest.TestCase):
 
         _MockAmbientHandler.mode = "missing"
         last_data = wx.fetch_ambient_station(
-            self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 2.0
+            self.api_url, "dummy-app-key", "dummy-station-key", "DowntownHalifax", 2.0
         )
         self.assertIsNone(last_data)
         msg, _ = agent.build_observation(
@@ -240,7 +240,7 @@ class WeatherIngressTests(unittest.TestCase):
         # Station with missing/invalid timestamp must NEVER fabricate fresh age_ms=0.
         _MockAmbientHandler.mode = "undated"
         undated = wx.fetch_ambient_station(
-            self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 2.0
+            self.api_url, "dummy-app-key", "dummy-station-key", "DowntownHalifax", 2.0
         )
         self.assertIsNotNone(undated)
         msg2, _ = agent.build_observation(
@@ -254,14 +254,14 @@ class WeatherIngressTests(unittest.TestCase):
         _MockAmbientHandler.mode = "redirect"
         self.assertIsNone(
             wx.fetch_ambient_station(
-                self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 2.0
+                self.api_url, "dummy-app-key", "dummy-station-key", "DowntownHalifax", 2.0
             )
         )
 
         _MockAmbientHandler.mode = "truncated"
         self.assertIsNone(
             wx.fetch_ambient_station(
-                self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 2.0
+                self.api_url, "dummy-app-key", "dummy-station-key", "DowntownHalifax", 2.0
             )
         )
 
@@ -270,7 +270,7 @@ class WeatherIngressTests(unittest.TestCase):
         _MockAmbientHandler.stall_seconds = 1.5
         t0 = time.monotonic()
         last_data = wx.fetch_ambient_station(
-            self.api_url, "dummy-app-key", "dummy-station-key", "RobieandNorth", 0.2
+            self.api_url, "dummy-app-key", "dummy-station-key", "DowntownHalifax", 0.2
         )
         elapsed = time.monotonic() - t0
         self.assertIsNone(last_data)
