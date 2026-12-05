@@ -13,7 +13,7 @@
 **Kill the AI. The room still warns you.**
 *QNX connects the devices. OpenClaw connects the possibilities.*
 
-`claw-nx` is a home-device orchestrator pairing **QNX 8.0** with **[OpenClaw](https://github.com/openclaw/openclaw)**. QNX owns deterministic local device coordination, bounded IPC (`/dev/clawx`), `CLOCK_MONOTONIC` alert deadlines, cross-Buoy acknowledgment fanout, and durable `qnx6` outbox continuity — with zero LLM calls on the rule path. OpenClaw owns grounded room-history queries, conversation, optional bounded lobster personality, and downstream service escalations (Discord `#shoptalk` + Home Assistant `light.penny_s_lamp`).
+`claw-nx` is a home-device orchestrator pairing **QNX 8.0** with **[OpenClaw](https://github.com/openclaw/openclaw)**. QNX owns deterministic local device coordination, bounded IPC (`/dev/clawx`), `CLOCK_MONOTONIC` alert deadlines, cross-Buoy acknowledgment fanout, durable `qnx6` outbox continuity, and real-time **indoor-vs-outdoor disambiguation against a live personal weather station** (Ambient Weather `RobieandNorth`, accessed with neighbor permission) — running in a separate lower-priority process so a stalled WAN fetch never delays an indoor rule, and a hot summer afternoon is classified as `weather` rather than a false room fault. OpenClaw owns grounded room-history queries, conversation, optional bounded lobster personality, and downstream service escalations (Discord `#shoptalk` + Home Assistant `light.penny_s_lamp`).
 
 [Claw Buoy](https://github.com/DonnieFi/claw-buoy) (an ESP32 touchscreen companion with an AHT20 sensor) gives that partnership a face: original Lobster **Dex** portraits that react to the house and sync acknowledgments across rooms even when OpenClaw or WAN is offline.
 
