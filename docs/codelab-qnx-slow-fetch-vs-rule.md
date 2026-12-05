@@ -14,6 +14,9 @@ feedback_link: https://github.com/DonnieFi/claw-nx/issues
 ## Overview: What You Will Build & Learn
 Duration: 3:00
 
+> [!TIP]
+> **Prerequisites:** Linux/macOS/Windows host with Docker + KVM (or QNX SDP 8.0 installed locally), `ssh`/`scp`, and `python3` (stdlib only — zero `pip` packages required). This codelab is also served **100% offline** (zero CDN dependencies) at `/codelab.html` by `bridge/src/server.mjs`.
+
 In home, robotics, and industrial edge systems, **fast local sensor rules** often share a node with **slow external context fetches** (weather APIs, cloud webhooks, or AI/LLM agents). On a general-purpose design where a single event loop polls both local sensors and external HTTPS endpoints—or where shared mutexes lack priority inheritance—a stalled WAN socket can delay a local safety or comfort deadline by seconds.
 
 In this codelab, you will build, deploy, and measure a **QNX 8.0 resource manager and priority-separated rule engine** (`/dev/clawx`) that solves this problem using native QNX microkernel primitives:

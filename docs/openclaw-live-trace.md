@@ -135,3 +135,17 @@ In the unified hackathon architecture, **QNX 8.0 never calls Home Assistant dire
 | QNX recovery (`22.5°C`) -> `normal` (`revision=3`) | `{"state":"normal","classification":"none","event_id":1,"revision":3,"eval_max_us":53}` |
 | OpenClaw `state_snapshot` -> `openclaw/bernie` lamp clear (`agent:bernie:claw-nx-clear-ev1-rev3`) | `run_id=chatcmpl_be4e7540-e4f3-4703-a48e-0ebccabbdbbe`, `http_status=200`, `ok=true`, reply: `Home Assistant HTTP status: 200` (`light.penny_s_lamp` `turn_off`). |
 
+---
+
+## Full Physical Hot-Air Dry Run (`2026-12-05` — Zero Synthetic Frames)
+
+End-to-end physical rehearsal with **zero synthetic sensor frames**: warm breath directly on the physical ESP8266EX + DHT22 alongside live `RobieandNorth` outdoor weather, live QNX 8.0 `/dev/clawx`, physical Office Buoy touch ACK, and `openclaw/bernie` (`OpenClaw 2026.12.6-beta.1`, `clearLampOnRecovery: false`).
+
+- **Physical Sensors:** ESP8266EX + DHT22 (`192.168.1.81`, `boot_id=esp-51c717-a2e9327d`) rose from `23.8°C` (`38.5% RH`) → **`30.5°C`**; live neighbor Ambient station `RobieandNorth` reported **`6.3°C`** (`95% RH`, `status="fresh"`).
+- **QNX 8.0 Target:** `clawx_daemon_x86_64` on `192.168.122.158` (`boot_id=qnx-demo-1796498324`, `--warn1-sustain-ms 5000 --ack-window-ms 15000 --recovery-sustain-ms 5000`, zero `--light-backend`, `eval_max_us=37–85 µs`).
+- **Observed Result (`event_id=3`):**
+  - QNX classified `room_incident` (`warning_2`), alerted physical Office Buoy (`192.168.1.190`), and recorded physical touchscreen ACK (`acked: true`, `revision: 2`).
+  - QNX sent signed `escalate_upstream` (`ev3 rev1`) to `http://192.168.122.1:8787/ingest`, waking `openclaw/bernie` (`session_key=agent:bernie:claw-nx-ev3-rev1`, `run_id=chatcmpl_55a1ab20-d7ad-4b98-9b92-dc7d0ed7da89`, `http_status=200`, `ok=true`):
+    - **Discord `#shoptalk`:** `message_id: 1578855037151477913`
+    - **Home Assistant `light.penny_s_lamp`:** `three flash calls and final ON command returned HTTP 200` (left ON after recovery with `clearLampOnRecovery: false`).
+
