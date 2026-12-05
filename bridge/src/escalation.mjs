@@ -114,6 +114,14 @@ async function postJsonBounded(url, headers, bodyObj, timeoutMs) {
   }
 }
 
+function formatLampLabel(entityId) {
+  if (!entityId || entityId === "light.penny_s_lamp") return "Penny's lamp";
+  return String(entityId)
+    .replace(/^light\./, "")
+    .replaceAll("_", " ")
+    .trim();
+}
+
 export function createEscalationFromEnv(store, env = process.env, openclawContext = null) {
   const discordTarget = env.CLAWX_DISCORD_TARGET || null;
   const discordAccount = env.CLAWX_DISCORD_ACCOUNT || null;
@@ -124,6 +132,10 @@ export function createEscalationFromEnv(store, env = process.env, openclawContex
   const liveDelivery =
     env.CLAWX_ESCALATION_LIVE === "1" ||
     env.CLAWX_ESCALATION_LIVE === "true";
+  const clearLampOnRecovery =
+    env.CLAWX_CLEAR_LAMP_ON_RECOVERY === undefined
+      ? true
+      : env.CLAWX_CLEAR_LAMP_ON_RECOVERY !== "0" && env.CLAWX_CLEAR_LAMP_ON_RECOVERY !== "false";
   return new EscalationCoordinator({
     store,
     liveDelivery,
@@ -133,6 +145,10 @@ export function createEscalationFromEnv(store, env = process.env, openclawContex
     haBaseUrl,
     haToken,
     haEntityId,
+    clearLampOnRecovery,
+    agentModel: env.CLAWX_AGENT_MODEL || null,
+    agentUrl: env.CLAWX_AGENT_URL || "http://127.0.0.1:18789/v1/chat/completions",
+    agentTimeoutMs: env.CLAWX_AGENT_TIMEOUT_MS ? Number(env.CLAWX_AGENT_TIMEOUT_MS) : 60000,
     openclawContext,
     enableGeneration: env.CLAWX_DEX_ENABLED === "1" || env.CLAWX_DEX_ENABLED === "true",
   });
@@ -149,6 +165,10 @@ export class EscalationCoordinator {
     haToken = null,
     haEntityId = "light.penny_s_lamp",
     httpTimeoutMs = 2000,
+    clearLampOnRecovery = true,
+    agentModel = null,
+    agentUrl = "http://127.0.0.1:18789/v1/chat/completions",
+    agentTimeoutMs = 60000,
     enableGeneration = false,
     personalityDeadlineMs = 15000,
     generatePersonality = null,
@@ -165,6 +185,10 @@ export class EscalationCoordinator {
     this.haToken = haToken;
     this.haEntityId = haEntityId;
     this.httpTimeoutMs = Math.max(100, Math.min(10000, httpTimeoutMs));
+    this.clearLampOnRecovery = clearLampOnRecovery !== false;
+    this.agentModel = agentModel ? String(agentModel).trim() : null;
+    this.agentUrl = agentUrl || "http://127.0.0.1:18789/v1/chat/completions";
+    this.agentTimeoutMs = Math.max(500, Math.min(120000, Number(agentTimeoutMs) || 60000));
     this.enableGeneration = Boolean(enableGeneration);
     this.personalityDeadlineMs = Math.max(500, Math.min(15000, personalityDeadlineMs));
     this.generatePersonality = typeof generatePersonality === "function" ? generatePersonality : null;
@@ -174,7 +198,95 @@ export class EscalationCoordinator {
 
     this.dispatchedKeys = new Set();
     this.deliveries = [];
+    this.clearLog = [];
+    this.lampActiveByEscalation =
+      typeof store?.getLampActiveByEscalation === "function" ? store.getLampActiveByEscalation() : false;
+    this.lastEscalatedEventId = null;
+    this._pendingTasks = new Set();
     this.personalityLog = [];
+  }
+
+  _setLampActive(active) {
+    this.lampActiveByEscalation = Boolean(active);
+    if (typeof this.store?.setLampActiveByEscalation === "function") {
+      this.store.setLampActiveByEscalation(this.lampActiveByEscalation);
+    }
+  }
+
+  async waitForPending() {
+    await Promise.allSettled([...this._pendingTasks]);
+  }
+
+  _trackBackground(fn) {
+    const p = Promise.resolve()
+      .then(fn)
+      .catch(() => {})
+      .finally(() => {
+        this._pendingTasks.delete(p);
+      });
+    this._pendingTasks.add(p);
+  }
+
+  _buildGatewayAgentHeaders(sessionKey) {
+    const headers = {
+      "content-type": "application/json",
+      "x-openclaw-session-key": sessionKey,
+    };
+    const gw = this.openclawContext?.gatewayConfig?.gateway;
+    if (
+      gw?.auth?.mode === "trusted-proxy" &&
+      Array.isArray(gw?.auth?.trustedProxy?.allowUsers) &&
+      gw.auth.trustedProxy.allowUsers.length > 0
+    ) {
+      const userHeader = gw.auth.trustedProxy.userHeader || "x-forwarded-user";
+      const forwardedFor =
+        (Array.isArray(gw?.trustedProxies) && gw.trustedProxies.find((ip) => ip && ip !== "127.0.0.1")) ||
+        "192.168.122.1";
+      headers[userHeader] = gw.auth.trustedProxy.allowUsers[0];
+      headers["x-forwarded-for"] = forwardedFor;
+      headers["x-forwarded-proto"] = "https";
+      headers["x-forwarded-host"] = `127.0.0.1:${Number(gw?.port) || 18789}`;
+    } else if (gw?.auth?.token || gw?.auth?.password) {
+      headers.authorization = `Bearer ${gw.auth.token || gw.auth.password}`;
+    }
+    return headers;
+  }
+
+  async _postAgentChatCompletion(sessionKey, promptText) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.agentTimeoutMs);
+    timer.unref?.();
+    try {
+      const resp = await fetch(this.agentUrl, {
+        method: "POST",
+        headers: this._buildGatewayAgentHeaders(sessionKey),
+        body: JSON.stringify({
+          model: this.agentModel,
+          messages: [{ role: "user", content: promptText }],
+        }),
+        signal: controller.signal,
+      });
+      const data = await resp.json().catch(() => null);
+      const content = data?.choices?.[0]?.message?.content;
+      const errorMsg = data?.error?.message ? sanitizeQuip(data.error.message) : null;
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        run_id: data?.id || null,
+        reply: typeof content === "string" ? sanitizeQuip(content) : null,
+        error: resp.ok ? null : (errorMsg || `http_${resp.status}`),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        run_id: null,
+        reply: null,
+        error: sanitizeNetworkError(err),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   _rememberKey(key) {
@@ -203,17 +315,129 @@ export class EscalationCoordinator {
     return false;
   }
 
+  async _clearLampOnRecovery(triggerKind, eventId = null, revision = null) {
+    this._setLampActive(false);
+    const entry = {
+      trigger: triggerKind,
+      event_id: eventId,
+      revision,
+      recorded_at_ms: this.wallNowMs(),
+      home_assistant: null,
+    };
+    if (!this.liveDelivery) {
+      entry.home_assistant = {
+        mode: "mock",
+        action: "turn_off",
+        entity_id: this.haEntityId,
+        ok: true,
+      };
+      this._pushBounded(this.clearLog, entry);
+      return { dispatched: false, cleared: true, reason: "lamp_cleared_on_recovery", record: entry };
+    }
+    if (this.agentModel) {
+      const agentSlug = this.agentModel.split("/").pop() || "bernie";
+      const clearSessionKey = `agent:${agentSlug}:claw-nx-clear-ev${eventId ?? 0}-rev${revision ?? 0}`;
+      const haUrl = this.haBaseUrl || "http://192.168.1.178:8123";
+      entry.agent = {
+        mode: "live",
+        model: this.agentModel,
+        session_key: clearSessionKey,
+        status: "pending",
+        ok: null,
+        http_status: null,
+        run_id: null,
+        reply: null,
+        error: null,
+      };
+      entry.home_assistant = {
+        mode: "delegated_to_agent",
+        action: "turn_off",
+        agent: this.agentModel,
+        entity_id: this.haEntityId,
+        ha_base_url: haUrl,
+      };
+      this._pushBounded(this.clearLog, entry);
+      const prompt = [
+        `QNX 8.0 deterministic room recovery cleared active incident ev=${eventId ?? 0} rev=${revision ?? 0} (trigger=${triggerKind}).`,
+        `Call Home Assistant once using your HOME_ASSISTANT_KEY:`,
+        `curl -sS -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $HOME_ASSISTANT_KEY" -H "Content-Type: application/json" -d '{"entity_id":"${this.haEntityId}"}' ${haUrl}/api/services/light/turn_off`,
+        `Do NOT send any Discord message on recovery.`,
+        `Reply in one short line with the Home Assistant HTTP status code.`,
+      ].join("\n");
+      this._trackBackground(async () => {
+        const res = await this._postAgentChatCompletion(clearSessionKey, prompt);
+        entry.agent.status = res.ok ? "completed" : "failed";
+        entry.agent.ok = res.ok;
+        entry.agent.http_status = res.status;
+        entry.agent.run_id = res.run_id;
+        entry.agent.reply = res.reply;
+        entry.agent.error = res.error;
+        entry.agent.completed_at_ms = this.wallNowMs();
+      });
+      return {
+        dispatched: false,
+        cleared: true,
+        mode: "agent_async",
+        reason: "lamp_clear_delegated_to_agent",
+        record: entry,
+      };
+    }
+    if (this.haBaseUrl && this.haToken) {
+      const haOff = await postJsonBounded(
+        `${this.haBaseUrl}/api/services/light/turn_off`,
+        { authorization: `Bearer ${this.haToken}` },
+        { entity_id: this.haEntityId },
+        this.httpTimeoutMs,
+      );
+      entry.home_assistant = {
+        mode: "live",
+        action: "turn_off",
+        origin: "openclaw_escalation_clear",
+        entity_id: this.haEntityId,
+        ...haOff,
+      };
+    } else {
+      entry.home_assistant = {
+        mode: "live",
+        action: "turn_off",
+        ok: false,
+        status: 0,
+        error: "ha_unconfigured",
+      };
+    }
+    this._pushBounded(this.clearLog, entry);
+    return {
+      dispatched: false,
+      cleared: Boolean(entry.home_assistant.ok),
+      reason: "lamp_cleared_on_recovery",
+      record: entry,
+    };
+  }
+
   /**
    * Evaluates a freshly ingested protocol/v1 message and dispatches upstream Discord + HA
    * escalations ONLY if accepted, non-expired, non-duplicate, and not suppressed by a snapshot.
    */
   async handleIngest(msg, ingestResult, nowMonoMs = null) {
-    if (!ingestResult || ingestResult.status !== "accepted") {
+    if (!ingestResult || (ingestResult.status !== "accepted" && ingestResult.status !== "reconciled")) {
       return { dispatched: false, reason: ingestResult?.reason || "not_accepted" };
     }
     if (msg.kind === "state_snapshot") {
+      if (this.clearLampOnRecovery && this.lampActiveByEscalation && msg.active_incident?.state === "normal") {
+        return await this._clearLampOnRecovery(
+          "state_snapshot",
+          msg.active_incident?.event_id ?? 0,
+          msg.active_incident?.revision ?? 0,
+        );
+      }
       /* Reconnect snapshots reconcile state and explicitly suppress obsolete urgent side effects. */
       return { dispatched: false, reason: "snapshot_reconciled_no_replay" };
+    }
+    if (msg.kind === "actuator_command" && msg.action === "clear_alert") {
+      if (ingestResult.status === "accepted" && this.clearLampOnRecovery && this.lampActiveByEscalation) {
+        return await this._clearLampOnRecovery("clear_alert", msg.event_id, msg.revision);
+      }
+      return { dispatched: false, reason: "non_escalation_message" };
     }
     if (!this._isEscalationCommand(msg)) {
       return { dispatched: false, reason: "non_escalation_message" };
@@ -295,6 +519,71 @@ export class EscalationCoordinator {
       if (this.deliverMock) {
         this.deliverMock({ copy, discordPayload, haPayload, eventId: msg.event_id, revision: msg.revision });
       }
+    } else if (this.agentModel) {
+      this._setLampActive(true);
+      this.lastEscalatedEventId = msg.event_id;
+      const agentSlug = this.agentModel.split("/").pop() || "bernie";
+      const sessionKey = `agent:${agentSlug}:claw-nx-ev${msg.event_id}-rev${msg.revision}`;
+      const haUrl = this.haBaseUrl || "http://192.168.1.178:8123";
+      const acct = this.discordAccount || "bernie";
+      const target = this.discordTarget || "";
+      const lampLabel = formatLampLabel(this.haEntityId);
+      const agentOutcome = {
+        mode: "live",
+        model: this.agentModel,
+        session_key: sessionKey,
+        status: "pending",
+        ok: null,
+        http_status: null,
+        run_id: null,
+        reply: null,
+        error: null,
+      };
+      const record = {
+        event_id: msg.event_id,
+        revision: msg.revision,
+        level,
+        classification,
+        room_fault: copy.roomFault,
+        recorded_at_ms: this.wallNowMs(),
+        outcomes: {
+          agent: agentOutcome,
+          discord: {
+            mode: "delegated_to_agent",
+            agent: this.agentModel,
+            account: acct,
+            target: target || null,
+          },
+          home_assistant: {
+            mode: "delegated_to_agent",
+            agent: this.agentModel,
+            entity_id: this.haEntityId,
+            ha_base_url: haUrl,
+          },
+        },
+      };
+      this._pushBounded(this.deliveries, record);
+      const haBody = JSON.stringify(haPayload);
+      const prompt = [
+        `QNX 8.0 (CLOCK_MONOTONIC deadline) deterministically triggered an upstream escalation: ev=${msg.event_id} rev=${msg.revision} level=${level} classification=${classification}.`,
+        `Title: ${copy.title}`,
+        `Details: ${copy.message}`,
+        `Execute BOTH deterministic side effects right now (do not ask for confirmation):`,
+        `1) Send one concise alert message via Discord message tool using account "${acct}" and target "${target}" reporting ${copy.title}: ${copy.message} (noting ${lampLabel} is set to breathe).`,
+        `2) Call Home Assistant using your HOME_ASSISTANT_KEY: curl -sS -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $HOME_ASSISTANT_KEY" -H "Content-Type: application/json" -d '${haBody}' ${haUrl}/api/services/light/turn_on`,
+        `Reply in one short line containing the exact Discord message_id and Home Assistant HTTP status code.`,
+      ].join("\n");
+      this._trackBackground(async () => {
+        const res = await this._postAgentChatCompletion(sessionKey, prompt);
+        agentOutcome.status = res.ok ? "completed" : "failed";
+        agentOutcome.ok = res.ok;
+        agentOutcome.http_status = res.status;
+        agentOutcome.run_id = res.run_id;
+        agentOutcome.reply = res.reply;
+        agentOutcome.error = res.error;
+        agentOutcome.completed_at_ms = this.wallNowMs();
+      });
+      return { dispatched: true, mode: "agent_async", record };
     } else {
       const sendDiscord = async () => {
         if (this.openclawContext?.sendDurableMessageBatch && this.discordTarget && this.openclawContext?.gatewayConfig) {
@@ -347,6 +636,9 @@ export class EscalationCoordinator {
       outcomes.home_assistant = { mode: "live", origin: "openclaw_escalation", entity_id: this.haEntityId, ...haRes };
     }
 
+    if (!this.liveDelivery || outcomes.home_assistant?.ok) {
+      this._setLampActive(true);
+    }
     const record = {
       event_id: msg.event_id,
       revision: msg.revision,
@@ -488,5 +780,9 @@ export class EscalationCoordinator {
 
   getDeliveries() {
     return this.deliveries.slice();
+  }
+
+  getClears() {
+    return this.clearLog.slice();
   }
 }

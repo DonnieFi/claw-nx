@@ -2,7 +2,7 @@
 
 const PALETTES = {
   calm: { shell: "#d94f3d", accent: "#4af626", eye: "#0b110d", glow: "#122618", tag: "CALM // NOMINAL" },
-  room_incident: { shell: "#ff443a", accent: "#ffb000", eye: "#0b110d", glow: "#2d110f", tag: "HOT ROOMFAULT" },
+  room_incident: { shell: "#ff443a", accent: "#ffb000", eye: "#0b110d", glow: "#2d110f", tag: "HOT ROOM FAULT" },
   weather: { shell: "#e07a2e", accent: "#fbbf24", eye: "#0b110d", glow: "#291d0c", tag: "WEATHER ADV" },
   acked: { shell: "#cc5643", accent: "#4af626", eye: "#0b110d", glow: "#102416", tag: "ACKED // HOLD" },
   unavailable: { shell: "#7d8580", accent: "#cbd5e1", eye: "#0b110d", glow: "#161a18", tag: "NO SIGNAL" },

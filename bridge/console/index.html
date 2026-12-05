@@ -3,28 +3,28 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>CLAW-NX // QNX 8.0 Logic Flow Console</title>
+    <title>CLAW-NX // QNX 8.0 Control Tower Console</title>
     <link rel="stylesheet" href="/console/styles.css" />
   </head>
   <body>
     <div class="crt-frame">
       <!-- UNIFIED DEMO HUB NAVIGATION BAR -->
       <nav class="hub-nav" aria-label="Demo hub views">
-        <span class="hub-nav-label">CLAW-NX DEMO VIEWS:</span>
-        <a href="/console/" class="hub-link active">1. Logic Flowchart Console (Live)</a>
-        <a href="/storyboard.html" class="hub-link">2. Storyboard (2:45 Demo)</a>
+        <span class="hub-nav-label">CLAW-NX DEMO HUB</span>
+        <a href="/console/" class="hub-link active">1. Control Tower (Live)</a>
+        <a href="/storyboard.html" class="hub-link">2. Storyboard (2:45)</a>
         <a href="/codelab.html" class="hub-link">3. QNX 8.0 Codelab</a>
         <a href="/qnx-tech.html" class="hub-link">4. QNX Technologies</a>
-        <a href="/fault-matrix.html" class="hub-link">5. 7-Scenario Fault Matrix</a>
-        <a href="/overview.html" class="hub-link">6. Bead Progress Graph</a>
+        <a href="/fault-matrix.html" class="hub-link">5. Fault Matrix (7/7)</a>
+        <a href="/overview.html" class="hub-link">6. Bead Graph</a>
       </nav>
 
-      <!-- COMPACT BRAND + STATUS BAR -->
+      <!-- COMPACT BRAND + AUTHORITY STATUS BAR -->
       <header class="topbar">
         <div class="brand">
           <div class="brand-badge">
             <span class="qnx-logo">QNX<span class="qnx-coral">8.0</span></span>
-            <span class="qnx-everywhere">EVERYWHERE</span>
+            <span class="qnx-everywhere">RTOS · LOCAL</span>
           </div>
           <div>
             <h1>CLAW-NX // CONTROL TOWER CONSOLE</h1>
@@ -34,16 +34,19 @@
         <div id="status-pills" class="status-pills" aria-live="polite"></div>
       </header>
 
+      <!-- TELEMETRY SUMMARY RIBBON -->
+      <section id="summary-ribbon" class="summary-ribbon" aria-label="Live telemetry summary"></section>
+
       <div id="disconnect-notice" class="notice" role="alert" hidden></div>
 
-      <!-- MAIN VISUAL LOGIC FLOWCHART (IF / AND GATES -> STATES -> OUTPUTS) -->
-      <section class="flowchart-stage" aria-label="QNX Real-Time Rule Logic Flowchart">
+      <!-- MAIN VISUAL ARCHITECTURE & LOGIC FLOWCHART -->
+      <section class="flowchart-stage" aria-label="QNX Real-Time Rule Logic and OpenClaw Escalation Flowchart">
         <div id="logic-flowchart"></div>
       </section>
 
-      <!-- COLLAPSED INSPECTOR DRAWER (keeps existing DOM IDs & raw diagnostics tucked away) -->
+      <!-- COLLAPSED INSPECTOR DRAWER -->
       <details class="inspector-drawer">
-        <summary>INSPECT RAW TELEMETRY, DEVICE RACK &amp; SLOG2 EVENT TAPE</summary>
+        <summary>INSPECT RAW TELEMETRY, DEVICE RACK, ESCALATIONS &amp; EVENT TAPE</summary>
         <div class="drawer-grid">
           <div class="drawer-box">
             <h3>ACTIVE INCIDENT KPIs</h3>
@@ -67,7 +70,6 @@
         </div>
       </details>
 
-      <!-- Hidden anchor if renderIntoDom looks for standalone dex-slot before flowchart renders -->
       <div id="dex-slot" hidden></div>
     </div>
 

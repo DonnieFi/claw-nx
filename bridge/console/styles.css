@@ -1,14 +1,17 @@
 :root {
-  --bg: #080d0a;
-  --panel: #101913;
-  --node-bg: #0c140f;
-  --border: #284232;
-  --fg: #dff7e5;
-  --muted: #6c8c76;
+  --bg: #070c09;
+  --panel: #0e1712;
+  --panel-alt: #0b120e;
+  --node-bg: #0a120d;
+  --border: #254030;
+  --border-hi: #345c44;
+  --fg: #e2f8e7;
+  --muted: #789882;
   --phosphor: #4af626;
   --amber: #ffb000;
-  --crit: #ff443a;
+  --crit: #ff4a40;
   --cyan: #38efdb;
+  --violet: #a78bfa;
   --mono: ui-monospace, "Cascadia Mono", "Liberation Mono", Menlo, Consolas, monospace;
 }
 
@@ -18,8 +21,8 @@
 
 body {
   margin: 0;
-  padding: 0.65rem 0.9rem;
-  background: radial-gradient(circle at 50% 35%, #122117 0%, #060a08 90%);
+  padding: 0.7rem 0.95rem;
+  background: radial-gradient(circle at 50% 25%, #122318 0%, #050907 90%);
   color: var(--fg);
   font-family: var(--mono);
   font-size: 13px;
@@ -33,40 +36,42 @@ body::after {
   inset: 0;
   background: repeating-linear-gradient(
     to bottom,
-    rgba(0, 0, 0, 0.14) 0px,
-    rgba(0, 0, 0, 0.14) 1px,
+    rgba(0, 0, 0, 0.12) 0px,
+    rgba(0, 0, 0, 0.12) 1px,
     transparent 2px,
     transparent 4px
   );
-  opacity: 0.4;
+  opacity: 0.32;
 }
 
 .crt-frame {
   max-width: 1460px;
   margin: 0 auto;
-  border: 2px solid var(--border);
+  border: 2px solid var(--border-hi);
+  border-radius: 6px;
   background: var(--bg);
-  padding: 0.65rem;
-  box-shadow: inset 0 0 28px rgba(74, 246, 38, 0.05);
+  padding: 0.7rem 0.8rem;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55), inset 0 0 32px rgba(74, 246, 38, 0.04);
 }
 
 .hub-nav {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem;
-  padding: 0.4rem 0.65rem;
-  background: #060a08;
+  gap: 0.4rem;
+  padding: 0.42rem 0.65rem;
+  background: #050907;
   border: 1px solid var(--border);
+  border-radius: 4px;
   margin-bottom: 0.55rem;
 }
 
 .hub-nav-label {
-  font-size: 0.72rem;
+  font-size: 0.7rem;
   font-weight: 900;
   color: var(--amber);
-  letter-spacing: 0.08em;
-  margin-right: 0.25rem;
+  letter-spacing: 0.1em;
+  margin-right: 0.35rem;
 }
 
 .hub-link {
@@ -74,8 +79,9 @@ body::after {
   text-decoration: none;
   font-size: 0.72rem;
   font-weight: 700;
-  padding: 0.22rem 0.55rem;
+  padding: 0.24rem 0.58rem;
   border: 1px solid var(--border);
+  border-radius: 3px;
   background: var(--panel);
 }
 
@@ -86,7 +92,7 @@ body::after {
 
 .hub-link.active {
   background: var(--phosphor);
-  color: #050806;
+  color: #040805;
   border-color: var(--phosphor);
   font-weight: 900;
 }
@@ -96,25 +102,28 @@ body::after {
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0.6rem;
-  padding: 0.45rem 0.75rem;
-  background: var(--panel);
-  border: 2px solid var(--border);
-  margin-bottom: 0.65rem;
+  gap: 0.65rem;
+  padding: 0.52rem 0.8rem;
+  background: linear-gradient(180deg, #111d15 0%, #0b130e 100%);
+  border: 1px solid var(--border-hi);
+  border-radius: 4px;
+  margin-bottom: 0.55rem;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  gap: 0.8rem;
 }
 
 .brand-badge {
   display: flex;
   flex-direction: column;
+  align-items: center;
   background: #050806;
   border: 2px solid var(--crit);
-  padding: 0.2rem 0.5rem;
+  border-radius: 4px;
+  padding: 0.22rem 0.55rem;
 }
 
 .qnx-logo {
@@ -131,21 +140,22 @@ body::after {
 }
 
 .qnx-everywhere {
-  font-size: 0.58rem;
+  font-size: 0.56rem;
   color: var(--amber);
-  letter-spacing: 0.14em;
+  letter-spacing: 0.12em;
   font-weight: 800;
+  margin-top: 2px;
 }
 
 .brand h1 {
   margin: 0;
-  font-size: 1rem;
+  font-size: 1.02rem;
   color: var(--phosphor);
   letter-spacing: 0.08em;
 }
 
 .brand .tagline {
-  margin: 0.1rem 0 0;
+  margin: 0.14rem 0 0;
   font-size: 0.72rem;
   color: var(--muted);
 }
@@ -157,50 +167,131 @@ body::after {
 }
 
 .pill {
-  padding: 0.2rem 0.45rem;
+  padding: 0.22rem 0.5rem;
   border: 1px solid var(--border);
-  background: #060a08;
-  font-size: 0.72rem;
+  border-radius: 3px;
+  background: #050907;
+  font-size: 0.71rem;
   font-weight: 700;
+  letter-spacing: 0.03em;
 }
 
 .pill-ok { border-color: var(--phosphor); color: var(--phosphor); }
 .pill-warn { border-color: var(--amber); color: var(--amber); }
-.pill-crit { border-color: var(--crit); color: var(--crit); }
+.pill-crit { border-color: var(--crit); color: var(--crit); background: rgba(255, 74, 64, 0.1); }
 .pill-muted { border-color: var(--muted); color: var(--muted); }
+.pill-cyan { border-color: var(--cyan); color: var(--cyan); }
+
+/* Live telemetry KPI ribbon above flowchart */
+.summary-ribbon {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 0.45rem;
+  margin-bottom: 0.55rem;
+}
+
+.kpi-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.42rem 0.65rem;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-hi);
+  border-radius: 4px;
+}
+
+.kpi-tile.tone-ok { border-left-color: var(--phosphor); }
+.kpi-tile.tone-warn { border-left-color: var(--amber); }
+.kpi-tile.tone-crit { border-left-color: var(--crit); background: rgba(255, 74, 64, 0.07); }
+.kpi-tile.tone-cyan { border-left-color: var(--cyan); }
+
+.kpi-label {
+  font-size: 0.64rem;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.kpi-value {
+  font-size: 0.84rem;
+  font-weight: 900;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-sub {
+  font-size: 0.67rem;
+  color: var(--cyan);
+}
 
 .notice {
   border: 2px solid var(--crit);
-  background: rgba(255, 68, 58, 0.16);
+  border-radius: 4px;
+  background: rgba(255, 74, 64, 0.15);
   color: #ffd7d5;
-  padding: 0.45rem 0.75rem;
-  margin-bottom: 0.65rem;
+  padding: 0.48rem 0.75rem;
+  margin-bottom: 0.55rem;
   font-weight: 700;
-  font-size: 0.78rem;
+  font-size: 0.76rem;
 }
 
 /* =====================================================================
-   FALLOUT / PLC FUNCTION-BLOCK FLOWCHART
+   SCADA / RTOS PLANE-SEPARATED ARCHITECTURE FLOWCHART
    ===================================================================== */
 .flowchart-stage {
   background: var(--panel);
-  border: 2px solid var(--border);
-  padding: 0.5rem;
+  border: 1px solid var(--border-hi);
+  border-radius: 5px;
+  padding: 0.55rem;
   overflow-x: auto;
 }
 
 .flow-svg {
   width: 100%;
   height: auto;
-  min-width: 1020px;
+  min-width: 1040px;
   display: block;
+}
+
+.plane-qnx {
+  fill: rgba(74, 246, 38, 0.025);
+  stroke: #244732;
+  stroke-width: 1.5;
+  stroke-dasharray: 6 4;
+}
+
+.plane-openclaw {
+  fill: rgba(56, 239, 219, 0.03);
+  stroke: #214e4a;
+  stroke-width: 1.5;
+  stroke-dasharray: 6 4;
+}
+
+.plane-label-qnx {
+  fill: var(--phosphor);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+}
+
+.plane-label-oc {
+  fill: var(--cyan);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
 }
 
 /* Wires */
 .wire {
   fill: none;
-  stroke: #243b2d;
-  stroke-width: 3.5;
+  stroke: #233a2c;
+  stroke-width: 3;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -211,48 +302,59 @@ body::after {
 
 .wire-on-ok {
   stroke: var(--phosphor);
-  filter: drop-shadow(0 0 5px rgba(74, 246, 38, 0.55));
+  filter: drop-shadow(0 0 4px rgba(74, 246, 38, 0.5));
 }
 
 .wire-on-warn {
   stroke: var(--amber);
-  filter: drop-shadow(0 0 5px rgba(255, 176, 0, 0.55));
+  filter: drop-shadow(0 0 4px rgba(255, 176, 0, 0.5));
 }
 
 .wire-on-crit {
   stroke: var(--crit);
-  filter: drop-shadow(0 0 6px rgba(255, 68, 58, 0.65));
+  filter: drop-shadow(0 0 5px rgba(255, 74, 64, 0.6));
+}
+
+.wire-on-cyan {
+  stroke: var(--cyan);
+  filter: drop-shadow(0 0 4px rgba(56, 239, 219, 0.45));
 }
 
 /* Nodes & Gates inside SVG */
 .f-box {
-  fill: #09100c;
+  fill: #08100b;
   stroke: #2c4a38;
-  stroke-width: 2;
+  stroke-width: 1.8;
 }
 
 .f-box-ok {
-  fill: #0b1c11;
+  fill: #0a1b10;
   stroke: var(--phosphor);
-  stroke-width: 2.5;
+  stroke-width: 2.2;
 }
 
 .f-box-warn {
-  fill: #211808;
+  fill: #1f1707;
   stroke: var(--amber);
-  stroke-width: 2.5;
+  stroke-width: 2.2;
 }
 
 .f-box-crit {
-  fill: #260d0c;
+  fill: #250d0c;
   stroke: var(--crit);
-  stroke-width: 3;
+  stroke-width: 2.8;
+}
+
+.f-box-cyan {
+  fill: #08191b;
+  stroke: var(--cyan);
+  stroke-width: 2.2;
 }
 
 .f-tag {
   fill: var(--muted);
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 800;
   letter-spacing: 0.08em;
 }
@@ -260,7 +362,7 @@ body::after {
 .f-val {
   fill: var(--phosphor);
   font-family: var(--mono);
-  font-size: 20px;
+  font-size: 19px;
   font-weight: 900;
 }
 
@@ -271,39 +373,40 @@ body::after {
 .f-sub {
   fill: var(--cyan);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 700;
 }
 
 .f-gate-title {
   fill: #ffffff;
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 900;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
 }
 
 .f-gate-cond {
   fill: var(--amber);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 700;
 }
 
 .f-col-hdr {
   fill: var(--muted);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 800;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.11em;
 }
 
 /* Collapsed Inspector Drawer */
 .inspector-drawer {
-  margin-top: 0.6rem;
+  margin-top: 0.55rem;
   border: 1px solid var(--border);
+  border-radius: 4px;
   background: var(--panel);
-  padding: 0.35rem 0.65rem;
+  padding: 0.4rem 0.65rem;
 }
 
 .inspector-drawer summary {
@@ -323,8 +426,9 @@ body::after {
 
 .drawer-box {
   border: 1px solid var(--border);
-  background: #070c09;
-  padding: 0.5rem;
+  border-radius: 4px;
+  background: #060b08;
+  padding: 0.55rem;
   font-size: 0.72rem;
 }
 
@@ -332,13 +436,62 @@ body::after {
   margin: 0 0 0.4rem;
   font-size: 0.72rem;
   color: var(--amber);
+  letter-spacing: 0.06em;
+}
+
+.incident-headline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.45rem;
+}
+
+.kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+}
+
+.kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  border-bottom: 1px dotted var(--border);
+  padding-bottom: 0.15rem;
+}
+
+.kv-label {
+  color: var(--muted);
+}
+
+.kv-value {
+  color: var(--fg);
+  font-weight: 700;
+  text-align: right;
+}
+
+.sensor-row,
+.device-row {
+  padding: 0.3rem 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.row-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.row-meta {
+  color: var(--muted);
 }
 
 .timeline {
   list-style: none;
   padding: 0;
   margin: 0;
-  max-height: 140px;
+  max-height: 180px;
   overflow-y: auto;
 }
 
@@ -347,11 +500,17 @@ body::after {
   padding: 0.25rem 0;
 }
 
+.timeline .ts {
+  color: var(--muted);
+  margin-right: 0.35rem;
+}
+
 pre {
-  margin: 0.3rem 0 0;
-  padding: 0.35rem;
+  margin: 0.35rem 0 0;
+  padding: 0.4rem;
   background: #040705;
   border: 1px solid var(--border);
+  border-radius: 3px;
   overflow-x: auto;
   font-size: 0.68rem;
 }

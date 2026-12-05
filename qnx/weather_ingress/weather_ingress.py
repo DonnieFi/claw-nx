@@ -49,6 +49,14 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_LOCAL_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
+def _opener_for_url(url: str) -> urllib.request.OpenerDirector:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return _LOCAL_HTTP_OPENER
+    return _HTTP_OPENER
 
 
 def load_env(path: Path) -> None:
@@ -172,7 +180,7 @@ def fetch_ambient_station(
 
     # Never leak keys in exception strings if URL open or body read fails.
     try:
-        with _HTTP_OPENER.open(req, timeout=timeout_s) as resp:
+        with _opener_for_url(full_url).open(req, timeout=timeout_s) as resp:
             if getattr(resp, "status", 200) != 200:
                 return None
             while True:

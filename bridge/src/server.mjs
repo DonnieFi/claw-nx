@@ -29,6 +29,141 @@ function renderHubNavHtml(activeHref) {
   return `<nav class="hub-nav" aria-label="Demo hub views"><span class="hub-nav-label">CLAW-NX DEMO VIEWS:</span>${links}</nav>`;
 }
 
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function renderInlineMarkdown(line) {
+  const tokens = [];
+  const withCode = escapeHtml(line).replace(/`([^`]+)`/g, (_, code) => {
+    const id = `\u0000C${tokens.length}\u0000`;
+    tokens.push(`<code>${code}</code>`);
+    return id;
+  });
+  let out = withCode
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+|[^)\s]+)\)/g, (_, label, href) => {
+      const safeHref = /^javascript:/i.test(href) ? "#" : href;
+      const ext = /^https?:\/\//i.test(safeHref) ? ' target="_blank" rel="noopener"' : "";
+      return `<a href="${safeHref}"${ext}>${label}</a>`;
+    })
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>");
+  for (let i = 0; i < tokens.length; i += 1) {
+    out = out.replace(`\u0000C${i}\u0000`, tokens[i]);
+  }
+  return out;
+}
+
+/* Zero-dependency server-side Markdown renderer so hub docs (/codelab.html, /storyboard.html, etc.)
+ * render cleanly 100% offline with zero CDN dependencies and zero raw script injection. */
+export function renderMarkdownToHtml(markdown) {
+  const lines = String(markdown ?? "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    const fenceMatch = line.match(/^```([\w-]*)\s*$/);
+    if (fenceMatch) {
+      const lang = escapeHtml(fenceMatch[1] || "text");
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !lines[i].startsWith("```")) {
+        codeLines.push(escapeHtml(lines[i]));
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      out.push(`<pre class="code-block" data-lang="${lang}"><code>${codeLines.join("\n")}</code></pre>`);
+      continue;
+    }
+    if (/^---+\s*$/.test(line)) {
+      out.push("<hr />");
+      i += 1;
+      continue;
+    }
+    const hMatch = line.match(/^(#{1,4})\s+(.*)$/);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      out.push(`<h${level}>${renderInlineMarkdown(hMatch[2])}</h${level}>`);
+      i += 1;
+      continue;
+    }
+    if (line.trimStart().startsWith(">")) {
+      const bq = [];
+      while (i < lines.length && lines[i].trimStart().startsWith(">")) {
+        bq.push(lines[i].trimStart().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      out.push(`<blockquote>${bq.map(renderInlineMarkdown).join("<br />")}</blockquote>`);
+      continue;
+    }
+    if (
+      line.includes("|") &&
+      i + 1 < lines.length &&
+      /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])
+    ) {
+      const splitRow = (row) =>
+        row
+          .trim()
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => c.trim());
+      const headers = splitRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        rows.push(splitRow(lines[i]));
+        i += 1;
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h)}</th>`).join("")}</tr></thead>`;
+      const tbody = `<tbody>${rows
+        .map((r) => `<tr>${r.map((c) => `<td>${renderInlineMarkdown(c)}</td>`).join("")}</tr>`)
+        .join("")}</tbody>`;
+      out.push(`<table>${thead}${tbody}</table>`);
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*[-*]\s+/, ""))}</li>`);
+        i += 1;
+      }
+      out.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+        i += 1;
+      }
+      out.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+    const para = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(#{1,4}\s+|```|---+\s*$|>\s?|\s*[-*]\s+|\s*\d+\.\s+)/.test(lines[i])
+    ) {
+      para.push(renderInlineMarkdown(lines[i]));
+      i += 1;
+    }
+    out.push(`<p>${para.join(" ")}</p>`);
+  }
+  return out.join("\n");
+}
+
 function serveHubDocPage(res, pathname) {
   if (pathname === "/overview.html") {
     const ovPath = path.join(DOCS_DIR, "overview.html");
@@ -60,17 +195,17 @@ function serveHubDocPage(res, pathname) {
   const mdPath = path.join(DOCS_DIR, tab.md);
   if (!fs.existsSync(mdPath)) return sendJson(res, 404, { error: "not_found" });
   const rawMd = fs.readFileSync(mdPath, "utf8");
-  const escapedMd = rawMd.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const renderedHtml = renderMarkdownToHtml(rawMd);
 
   const docHtml = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${tab.title}</title>
+  <title>${escapeHtml(tab.title)}</title>
   <link rel="stylesheet" href="/console/styles.css" />
   <style>
-    .doc-panel { background: var(--panel); border: 2px solid var(--border); padding: 1.25rem 1.75rem 2.5rem; line-height: 1.6; font-size: 14px; }
+    .doc-panel { background: var(--panel); border: 2px solid var(--border); padding: 1.25rem 1.75rem 2.5rem; line-height: 1.65; font-size: 14px; }
     .doc-panel h1 { color: var(--phosphor); border-bottom: 2px solid var(--border); padding-bottom: 0.45rem; font-size: 1.35rem; }
     .doc-panel h2 { color: var(--amber); border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; margin-top: 1.6rem; font-size: 1.1rem; }
     .doc-panel h3 { color: var(--cyan); margin-top: 1.1rem; font-size: 0.96rem; }
@@ -78,25 +213,20 @@ function serveHubDocPage(res, pathname) {
     .doc-panel th, .doc-panel td { border: 1px solid var(--border); padding: 0.55rem 0.7rem; text-align: left; vertical-align: top; }
     .doc-panel th { background: #0c1710; color: var(--amber); }
     .doc-panel code { background: #070c09; color: var(--amber); padding: 2px 5px; border: 1px solid var(--border); }
-    .doc-panel pre code { border: none; padding: 0; color: var(--fg); }
+    .doc-panel pre.code-block { background: #050907; border: 1px solid var(--border); padding: 0.8rem 1rem; overflow-x: auto; line-height: 1.45; }
+    .doc-panel pre.code-block code { border: none; padding: 0; background: transparent; color: var(--fg); }
     .doc-panel a { color: var(--cyan); }
-    .doc-panel blockquote { border-left: 3px solid var(--amber); margin: 0.8rem 0; padding: 0.4rem 0.9rem; background: #070c09; color: var(--fg); }
+    .doc-panel hr { border: none; border-top: 1px solid var(--border); margin: 1.4rem 0; }
+    .doc-panel blockquote { border-left: 3px solid var(--amber); margin: 0.8rem 0; padding: 0.5rem 0.9rem; background: #070c09; color: var(--fg); }
   </style>
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
 <body>
   <div class="crt-frame">
     ${renderHubNavHtml(pathname)}
     <div class="doc-panel">
-      <div id="rendered"><pre style="white-space:pre-wrap">${escapedMd}</pre></div>
+      <div id="rendered">${renderedHtml}</div>
     </div>
   </div>
-  <script>
-    const raw = ${JSON.stringify(rawMd)};
-    if (window.marked) {
-      document.getElementById("rendered").innerHTML = marked.parse(raw);
-    }
-  </script>
 </body>
 </html>`;
   const buf = Buffer.from(docHtml, "utf8");
@@ -235,14 +365,33 @@ export function createAdapterServer({ store, escalation = null }) {
       if (req.method === "POST" && url.pathname === "/ingest") {
         const msg = await readJsonBody(req);
         const result = store.ingest(msg, nowMonoMs);
-        if (escalation && result.status === "accepted") {
+        if (escalation && (result.status === "accepted" || result.status === "reconciled")) {
           result.escalation = await escalation.handleIngest(msg, result, nowMonoMs);
+        }
+        if (msg?.kind === "actuator_command" || (msg?.kind === "state_snapshot" && result.escalation?.cleared)) {
+          console.log(
+            `[claw-nx] /ingest ${msg.kind}:${msg.action || "snapshot"} status=${result.status} esc=${JSON.stringify(
+              result.escalation ? { dispatched: result.escalation.dispatched, cleared: result.escalation.cleared, mode: result.escalation.mode, reason: result.escalation.reason } : null,
+            )}`,
+          );
         }
         const code = result.status === "rejected" ? 400 : 200;
         return sendJson(res, code, result);
       }
       if (req.method === "GET" && url.pathname === "/api/escalations") {
-        return sendJson(res, 200, { deliveries: escalation ? escalation.getDeliveries() : [] });
+        return sendJson(res, 200, {
+          deliveries: escalation ? escalation.getDeliveries() : [],
+          clears: escalation ? escalation.getClears() : [],
+          config: escalation
+            ? {
+                live_delivery: escalation.liveDelivery,
+                agent_model: escalation.agentModel,
+                ha_entity_id: escalation.haEntityId,
+                discord_account: escalation.discordAccount,
+                lamp_active: escalation.lampActiveByEscalation,
+              }
+            : null,
+        });
       }
       if (req.method === "GET" && url.pathname === "/api/inventory") {
         return sendJson(res, 200, { devices: store.getDeviceInventory(nowMonoMs) });

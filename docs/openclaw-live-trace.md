@@ -116,5 +116,22 @@ The adapter still keeps `liveDelivery: false`, so a QNX ingest does not send Dis
 - **Home Assistant connector:** Bernie curled `POST /api/services/light/turn_on` for `light.penny_s_lamp` with `effect: "breathe"` using the existing `HOME_ASSISTANT_KEY`. HTTP 200. A follow-up state read showed the lamp on, brightness 255, `effect` null, and `breathe` present in `effect_list`. Donnie accepted the lamp result.
 - **In-process path kept for mocks:** `bridge/src/tools.mjs` and `bridge/src/escalation.mjs` can call `sendDurableMessageBatch` and the Home Assistant REST service when `liveDelivery` is on. Host tests cover that path with non-delivering mocks. It is not what sent the 2026-11-23 message.
 - **Discord channel facts (`OpenClaw 2026.11.5`):** accounts `default`, `barandek`, and `bernie`; guild `1484909525340258316`; `#shoptalk` `1546554930553299055`; `#smithy` `1484909526518992919`.
-- **Home Assistant facts:** no Home Assistant channel plugin (`skills.entries.openhue.enabled=false`). The lamp is `light.penny_s_lamp` at `http://192.168.1.178:8123`. The breathe effect is the OpenClaw escalation; QNX `ha_local` remains the immediate solid-color path.
+- **Home Assistant facts:** no Home Assistant channel plugin (`skills.entries.openhue.enabled=false`). The lamp is `light.penny_s_lamp` at `http://192.168.1.178:8123`. The breathe effect is the OpenClaw escalation; QNX `ha_local` remains the standalone local-LAN adapter (`claw-nx-pxl.15`).
+
+---
+
+## Unified Deterministic QNX 8.0 → OpenClaw Agent `bernie` Escalation & Recovery (`2026-11-29`)
+
+In the unified hackathon architecture, **QNX 8.0 never calls Home Assistant directly** (`--light-backend` omitted on `clawx_daemon_x86_64`). QNX deterministically evaluates sensors and `CLOCK_MONOTONIC` deadlines, drives the local Claw Buoy, and sends signed `escalate_upstream` / recovery `state_snapshot` frames to OpenClaw `claw-nx-adapter` (`http://192.168.122.1:8787/ingest`), which asynchronously wakes `openclaw/bernie` via `/v1/chat/completions` (`< 10 ms` `/ingest` response within QNX's `500 ms` HTTP bound).
+
+- **QNX Target & Config:** `clawx_daemon_x86_64` on `192.168.122.158`, `--warn1-sustain-ms 0 --ack-window-ms 3000 --recovery-sustain-ms 0`, zero `--light-backend`, `liveDelivery: true`, `clearLampOnRecovery: true`, `agentModel: "openclaw/bernie"`.
+- **Trigger caveat:** `28.5°C` indoor + `11.8°C` outdoor observations were signed synthetic test frames (`esp-bernie-e2e-*` / `wx-bernie-e2e-*`) to exercise the full QNX → OpenClaw → Bernie path.
+
+| Stage | Observed Result |
+| --- | --- |
+| QNX `WARNING_1` (`room_incident`) | `{"state":"warning_1","classification":"room_incident","event_id":1,"revision":1,"eval_max_us":41}` |
+| QNX `3 s` `CLOCK_MONOTONIC` deadline -> `escalate_upstream` | `{"state":"warning_1_escalated","classification":"room_incident","event_id":1,"revision":2,"eval_max_us":53}` |
+| OpenClaw `/ingest` -> `openclaw/bernie` escalation (`agent:bernie:claw-nx-ev1-rev2`) | `run_id=chatcmpl_639d8e28-cfbe-4b6e-9716-05246011f598`, `http_status=200`, `ok=true`, reply: `Discord message_id: 1576751192690663495 \| Home Assistant HTTP status: 200` (`#shoptalk` `1546554930553299055` + `light.penny_s_lamp` `turn_on` `effect: "breathe"`). |
+| QNX recovery (`22.5°C`) -> `normal` (`revision=3`) | `{"state":"normal","classification":"none","event_id":1,"revision":3,"eval_max_us":53}` |
+| OpenClaw `state_snapshot` -> `openclaw/bernie` lamp clear (`agent:bernie:claw-nx-clear-ev1-rev3`) | `run_id=chatcmpl_be4e7540-e4f3-4703-a48e-0ebccabbdbbe`, `http_status=200`, `ok=true`, reply: `Home Assistant HTTP status: 200` (`light.penny_s_lamp` `turn_off`). |
 

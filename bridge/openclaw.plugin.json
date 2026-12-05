@@ -58,6 +58,13 @@
           "haToken": { "type": "string" },
           "haEntityId": { "type": "string", "default": "light.penny_s_lamp" },
           "httpTimeoutMs": { "type": "integer", "default": 2000 },
+          "clearLampOnRecovery": { "type": "boolean", "default": true },
+          "agentModel": {
+            "type": "string",
+            "description": "Optional OpenClaw agent model id (e.g. openclaw/bernie) woken asynchronously on QNX escalation/recovery."
+          },
+          "agentUrl": { "type": "string", "default": "http://127.0.0.1:18789/v1/chat/completions" },
+          "agentTimeoutMs": { "type": "integer", "default": 60000 },
           "enableGeneration": { "type": "boolean", "default": false },
           "personalityDeadlineMs": { "type": "integer", "default": 15000 }
         }

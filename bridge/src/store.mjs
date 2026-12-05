@@ -134,6 +134,14 @@ export class AdapterStore {
     return this._getMeta("qnx_boot_id") || "default";
   }
 
+  getLampActiveByEscalation() {
+    return this._getMeta("lamp_active_by_escalation") === "true";
+  }
+
+  setLampActiveByEscalation(active) {
+    this._setMeta("lamp_active_by_escalation", active ? "true" : "false");
+  }
+
   hasEscalationDispatched(dedupeKey) {
     const row = this.db
       .prepare("SELECT 1 AS hit FROM escalation_dispatches WHERE dedupe_key = ?")
@@ -487,13 +495,11 @@ export class AdapterStore {
       );
 
       if (bootChanged) {
-        /* A new QNX boot resets event_id/revision numbering; advance boot generation and supersede
-         * prior-boot open incidents so an old event_id or idempotency_key cannot shadow a fresh boot. */
+        /* A new QNX boot resets event_id/revision numbering; advance boot generation and clear
+         * prior-boot incident rows so an old revision cannot shadow a fresh boot's event_id=1. */
         const nextGen = Number(this._getMeta("qnx_boot_gen") || "0") + 1;
         this._setMeta("qnx_boot_gen", nextGen);
-        this.db
-          .prepare("UPDATE incidents SET state = 'normal', classification = 'none', ack_deadline_mono_ms = NULL, ack_deadline_epoch_ms = NULL, updated_mono_ms = ?, updated_utc = ? WHERE state != 'normal'")
-          .run(msg.captured_mono_ms, msg.captured_utc);
+        this.db.prepare("DELETE FROM incidents").run();
         this.db.prepare("DELETE FROM pending_acks").run();
       }
 

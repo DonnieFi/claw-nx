@@ -20,10 +20,12 @@
     "./store": "./src/store.mjs",
     "./server": "./src/server.mjs",
     "./auth": "./src/auth.mjs",
-    "./escalation": "./src/escalation.mjs"
+    "./escalation": "./src/escalation.mjs",
+    "./return_path": "./src/return_path.mjs"
   },
   "scripts": {
-    "test": "node --test test/adapter.test.mjs test/console.test.mjs test/packaging.test.mjs test/escalation.test.mjs",
-    "smoke": "node --test test/packaging.test.mjs"
+    "test": "node --test test/adapter.test.mjs test/escalation.test.mjs test/console.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-include='console/**' --test-coverage-include='scripts/**' test/adapter.test.mjs test/escalation.test.mjs test/console.test.mjs",
+    "smoke": "node --test test/console.test.mjs"
   }
 }

@@ -34,6 +34,21 @@ export function formatFreshness(freshness, isOutdoor = false) {
   return { text: "[UNKNOWN]", tone: "muted" };
 }
 
+export function formatAgeShort(ageSeconds) {
+  if (typeof ageSeconds !== "number" || !Number.isFinite(ageSeconds) || ageSeconds < 0) {
+    return "no sample";
+  }
+  if (ageSeconds < 60) return `${ageSeconds.toFixed(1)}s ago`;
+  if (ageSeconds < 3600) return `${Math.round(ageSeconds / 60)}m ago`;
+  if (ageSeconds < 86400) return `${(ageSeconds / 3600).toFixed(1)}h ago`;
+  return `${(ageSeconds / 86400).toFixed(1)}d ago`;
+}
+
+export function formatLampLabel(entityId) {
+  if (!entityId || entityId === "light.penny_s_lamp") return "PENNY'S LAMP";
+  return String(entityId).replace(/^light\./, "").replaceAll("_", " ").toUpperCase();
+}
+
 export function formatCountdown(incident, refMonoMs = null, connected = true) {
   if (!connected) {
     return "UNKNOWN (ADAPTER DISCONNECTED)";
@@ -61,7 +76,15 @@ export function formatCountdown(incident, refMonoMs = null, connected = true) {
   return `${(remainingMs / 1000).toFixed(1)}s remaining${deadlineTag}`;
 }
 
-export function buildViewModel({ connected, state, inventory, history, refMonoMs = null, error = null }) {
+export function buildViewModel({
+  connected,
+  state,
+  inventory,
+  history,
+  escalations = null,
+  refMonoMs = null,
+  error = null,
+}) {
   const inc = state?.active_incident || null;
   const mood = dexMoodForState(state, connected);
   const cls = formatClassification(inc ? inc.classification : state?.heat_classification);
@@ -73,11 +96,17 @@ export function buildViewModel({ connected, state, inventory, history, refMonoMs
     readings: null,
   };
   const resp = state?.response_status || { local_receipt: null, upstream_escalation: null };
+  const escDeliveries = escalations?.deliveries || [];
+  const escClears = escalations?.clears || [];
+  const latestDelivery = escDeliveries.length ? escDeliveries[escDeliveries.length - 1] : null;
+  const latestClear = escClears.length ? escClears[escClears.length - 1] : null;
+  const escConfig = escalations?.config || null;
 
   return {
     connected,
     error,
     mood,
+    serverUtc: state?.server_utc || null,
     dexSvg: renderDexSvg(mood),
     statuses: {
       adapter: connected
@@ -109,16 +138,27 @@ export function buildViewModel({ connected, state, inventory, history, refMonoMs
       raw: inc,
       reconcile: state?.reconcile || null,
     },
+    escalation: {
+      agentModel: escConfig?.agent_model || "openclaw/bernie",
+      haEntityId: escConfig?.ha_entity_id || "light.penny_s_lamp",
+      lampLabel: formatLampLabel(escConfig?.ha_entity_id || "light.penny_s_lamp"),
+      lampActive: Boolean(escConfig?.lamp_active),
+      latestDelivery,
+      latestClear,
+    },
     indoorSensors: (state?.indoor_sensors || []).map((s) => ({
       ...s,
+      ageLabel: formatAgeShort(s.age_seconds),
       badge: formatFreshness(s.freshness, false),
     })),
     outdoor: {
       ...outdoor,
+      ageLabel: formatAgeShort(outdoor.age_seconds),
       badge: formatFreshness(outdoor.status, true),
     },
     devices: (inventory || []).map((d) => ({
       ...d,
+      ageLabel: formatAgeShort(d.age_seconds),
       badge: formatFreshness(d.freshness, d.locality === "wan"),
     })),
     timeline: [...(history || [])].reverse(),
@@ -134,7 +174,60 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
-function renderFlowchartSvg(vm) {
+export function renderSummaryRibbon(vm) {
+  const dht = vm.indoorSensors.find((s) => s.entity_id.includes("dht")) || vm.indoorSensors[0] || null;
+  const out = vm.outdoor;
+  const inc = vm.incident.raw;
+  const esc = vm.escalation;
+
+  const indoorVal = dht?.readings?.temp_c !== undefined ? `${dht.readings.temp_c}°C · ${dht.readings.humidity_pct ?? "--"}% RH` : "NO SAMPLE";
+  const indoorTone = !dht || dht.freshness !== "fresh" ? "tone-warn" : vm.incident.tone === "crit" ? "tone-crit" : "tone-ok";
+
+  const outVal = out?.readings?.temp_c !== undefined ? `${out.readings.temp_c}°C` : "MISSING";
+  const outTone = out?.status === "fresh" ? "tone-ok" : "tone-warn";
+
+  const incTone = vm.incident.tone === "crit" ? "tone-crit" : vm.incident.tone === "warn" ? "tone-warn" : "tone-ok";
+  const incSub = inc ? `ev=${inc.event_id} rev=${inc.revision} · ${vm.incident.ackLabel}` : "No active room alert";
+
+  const agentStatus = esc.latestDelivery?.outcomes?.agent?.status;
+  const escVal = !vm.connected
+    ? "OFFLINE (QUEUED ON qnx6)"
+    : esc.lampActive
+      ? `ACTIVE (${esc.lampLabel} BREATHE)`
+      : agentStatus === "completed"
+        ? "DISPATCHED · BERNIE OK"
+        : agentStatus === "pending"
+          ? "WAKING OPENCLAW/BERNIE..."
+          : agentStatus === "failed"
+            ? `AGENT ERROR (${esc.latestDelivery?.outcomes?.agent?.error || "ERR"})`
+            : "STANDBY (OFF RULE PATH)";
+  const escTone = !vm.connected || agentStatus === "failed" ? "tone-warn" : esc.lampActive ? "tone-crit" : "tone-cyan";
+
+  return [
+    `<div class="kpi-tile ${indoorTone}">
+      <span class="kpi-label">OFFICE SENSOR (LOCAL LAN)</span>
+      <span class="kpi-value">${escapeHtml(indoorVal)}</span>
+      <span class="kpi-sub">${escapeHtml((dht?.freshness || "missing").toUpperCase())} · ${escapeHtml(dht?.ageLabel || "no sample")}</span>
+    </div>`,
+    `<div class="kpi-tile ${outTone}">
+      <span class="kpi-label">OUTDOOR CONTEXT (ROBIE &amp; NORTH)</span>
+      <span class="kpi-value">${escapeHtml(outVal)}</span>
+      <span class="kpi-sub">${escapeHtml(String(out?.status || "missing").toUpperCase())} · ${escapeHtml(out?.ageLabel || "no sample")}</span>
+    </div>`,
+    `<div class="kpi-tile ${incTone}">
+      <span class="kpi-label">QNX /dev/clawx AUTHORITY</span>
+      <span class="kpi-value">${escapeHtml(vm.incident.stateLabel)} · ${escapeHtml(vm.incident.classification.text)}</span>
+      <span class="kpi-sub">${escapeHtml(incSub)}</span>
+    </div>`,
+    `<div class="kpi-tile ${escTone}">
+      <span class="kpi-label">OPENCLAW ESCALATION (${escapeHtml(esc.agentModel)})</span>
+      <span class="kpi-value">${escapeHtml(escVal)}</span>
+      <span class="kpi-sub">DISCORD #SHOPTALK + HA ${escapeHtml(esc.haEntityId)}</span>
+    </div>`,
+  ].join("");
+}
+
+export function renderFlowchartSvg(vm) {
   const inc = vm.incident.raw;
   const st = inc?.state || "normal";
   const cls = inc?.classification || "none";
@@ -145,10 +238,10 @@ function renderFlowchartSvg(vm) {
   const isWeather = isHot && cls === "weather";
   const isUnknownOut = isHot && cls === "unknown";
 
-  /* Sensor readings */
   const dht = vm.indoorSensors.find((s) => s.entity_id.includes("dht")) || vm.indoorSensors[0] || null;
   const buoy = vm.indoorSensors.find((s) => s.entity_id.includes("buoy")) || vm.indoorSensors[1] || null;
   const out = vm.outdoor;
+  const esc = vm.escalation;
 
   const dhtTemp = dht?.readings?.temp_c !== undefined ? `${dht.readings.temp_c}°C` : "--°C";
   const dhtHum = dht?.readings?.humidity_pct !== undefined ? `${dht.readings.humidity_pct}% RH` : "NO DATA";
@@ -162,7 +255,6 @@ function renderFlowchartSvg(vm) {
   const outStatus = String(out?.status || "missing").toUpperCase();
   const outFresh = out?.status === "fresh";
 
-  /* Short countdown for timer gate */
   const shortTimer = !vm.connected
     ? "QNX UNKNOWN"
     : !inc
@@ -171,19 +263,19 @@ function renderFlowchartSvg(vm) {
         ? "ACK CANCELLED"
         : String(vm.incident.countdown).split(" (")[0];
 
-  /* Wire classes */
-  const wIndoor = isHot ? "wire wire-on-crit" : dhtFresh || buoyFresh ? "wire wire-on-ok" : "wire";
+  /* Only highlight sensor boxes red when fresh AND hot; stale/unavailable stays clearly amber/muted. */
+  const bDht = !dhtFresh ? "f-box f-box-warn" : isHot ? "f-box f-box-crit" : "f-box f-box-ok";
+  const bBuoyIn = !buoyFresh ? "f-box f-box-warn" : isHot ? "f-box f-box-crit" : "f-box f-box-ok";
+  const bOut = !outFresh ? "f-box f-box-warn" : isWeather ? "f-box f-box-warn" : "f-box f-box-ok";
+
+  const wIndoor = isHot ? "wire wire-on-crit" : dhtFresh || buoyFresh ? "wire wire-on-ok" : "wire wire-dashed";
   const wOutdoor = outFresh ? (isWeather ? "wire wire-dashed wire-on-warn" : "wire wire-dashed wire-on-ok") : "wire wire-dashed";
   const wRoomGate = isRoomFault || isUnknownOut ? "wire wire-on-crit" : "wire";
   const wWeatherGate = isWeather ? "wire wire-on-warn" : "wire";
   const wBuoyOut = isHot ? (isAcked ? "wire wire-on-ok" : "wire wire-on-crit") : "wire wire-on-ok";
   const wAckBack = isAcked ? "wire wire-on-ok" : "wire wire-dashed";
-  const wEscOut = isEscalated ? "wire wire-on-crit" : "wire";
-
-  /* Box classes */
-  const bDht = isHot ? "f-box f-box-crit" : dhtFresh ? "f-box f-box-ok" : "f-box";
-  const bBuoyIn = isHot ? "f-box f-box-crit" : buoyFresh ? "f-box f-box-ok" : "f-box";
-  const bOut = !outFresh ? "f-box f-box-warn" : isWeather ? "f-box f-box-warn" : "f-box f-box-ok";
+  const wOutbox = !vm.connected ? "wire wire-dashed wire-on-warn" : isEscalated ? "wire wire-on-crit" : "wire wire-on-cyan";
+  const wAgent = !vm.connected ? "wire wire-dashed" : isEscalated || esc.lampActive ? "wire wire-on-crit" : "wire wire-on-cyan";
 
   const bGate1 = isHot ? "f-box f-box-crit" : "f-box f-box-ok";
   const bGateRoom = isRoomFault || isUnknownOut ? "f-box f-box-crit" : "f-box";
@@ -192,163 +284,158 @@ function renderFlowchartSvg(vm) {
 
   const bStateBox = isEscalated ? "f-box f-box-crit" : isHot ? (isAcked ? "f-box f-box-ok" : "f-box f-box-warn") : "f-box f-box-ok";
   const bActBuoy = isHot ? (isAcked ? "f-box f-box-ok" : "f-box f-box-crit") : "f-box f-box-ok";
-  const bActLamp = isHot ? "f-box f-box-crit" : "f-box";
-  const bActWan = !vm.connected ? "f-box f-box-warn" : isEscalated ? "f-box f-box-crit" : "f-box f-box-ok";
+  const bOutbox = !vm.connected ? "f-box f-box-warn" : isEscalated ? "f-box f-box-crit" : "f-box f-box-ok";
+  const bOpenClaw = !vm.connected ? "f-box f-box-warn" : isEscalated || esc.lampActive ? "f-box f-box-crit" : "f-box f-box-cyan";
 
-  /* Inner Dex SVG (strip outer <svg> tag so we can place it at x=578, y=42) */
-  const innerDex = vm.dexSvg
-    .replace(/^<svg[^>]*>/, "")
-    .replace(/<\/svg>$/, "");
+  const agentOutcome = esc.latestDelivery?.outcomes?.agent;
+  const ocHeadline = !vm.connected
+    ? "GATEWAY OFFLINE · LOCAL OK"
+    : agentOutcome?.status === "pending"
+      ? "WAKING BERNIE..."
+      : agentOutcome?.status === "failed"
+        ? `BERNIE ERR: ${String(agentOutcome.error || "FAIL").slice(0, 16)}`
+        : isEscalated || esc.lampActive
+          ? `DISCORD + ${esc.lampLabel}`
+          : "STANDBY · GROUNDED TOOLS";
+  const ocSub = !vm.connected
+    ? "QNX + BUOY CONTINUE WITHOUT LLM"
+    : esc.lampActive
+      ? `${esc.haEntityId} BREATHE · AUTO-OFF`
+      : "WAKES ONLY ON QNX ESCALATION";
+
+  const innerDex = vm.dexSvg.replace(/^<svg[^>]*>/, "").replace(/<\/svg>$/, "");
 
   return `
-  <svg class="flow-svg" viewBox="0 0 1160 470" role="img" aria-label="QNX 8.0 IF/AND Rule Flowchart">
+  <svg class="flow-svg" viewBox="0 0 1180 490" role="img" aria-label="QNX 8.0 Deterministic Plane and OpenClaw Escalation Flowchart">
+    <!-- PLANE BACKDROPS -->
+    <rect x="8" y="8" width="858" height="472" rx="8" class="plane-qnx" />
+    <text x="20" y="25" class="plane-label-qnx">QNX 8.0 DETERMINISTIC RTOS PLANE (PRIO 14r &gt; 10r &gt; 9r · ZERO LLM TOKENS · SURVIVES OUTAGES)</text>
+
+    <rect x="880" y="205" width="292" height="275" rx="8" class="plane-openclaw" />
+    <text x="894" y="224" class="plane-label-oc">OPENCLAW AGENT PLANE (ASYNC)</text>
+
     <!-- COLUMN HEADERS -->
-    <text x="20" y="22" class="f-col-hdr">1. SENSORS (PRIO 10)</text>
-    <text x="275" y="22" class="f-col-hdr">2. QNX IF / AND GATES (PRIO 14r)</text>
-    <text x="565" y="22" class="f-col-hdr">3. ACTIVE QNX STATE &amp; TIMER</text>
-    <text x="900" y="22" class="f-col-hdr">4. OUTPUTS (PRIO 9r)</text>
+    <text x="22" y="47" class="f-col-hdr">1. SENSORS (PRIO 10r)</text>
+    <text x="266" y="47" class="f-col-hdr">2. RULE GATES (PRIO 14r)</text>
+    <text x="546" y="47" class="f-col-hdr">3. /dev/clawx &amp; TIMER</text>
+    <text x="894" y="47" class="f-col-hdr">4. LOCAL BUOY &amp; UPSTREAM</text>
 
-    <!-- =========================================================
-         WIRES (DRAWN UNDER NODES)
-         ========================================================= -->
-    <!-- Sensors -> Gate 1 (IF INDOOR >= 26.5C) -->
-    <path d="M 210 85 L 245 85 L 245 110 L 275 110" class="${wIndoor}" />
-    <path d="M 210 205 L 245 205 L 245 130 L 275 130" class="${wIndoor}" />
+    <!-- WIRES -->
+    <path d="M 222 106 L 244 106 L 244 128 L 266 128" class="${wIndoor}" />
+    <path d="M 222 226 L 244 226 L 244 148 L 266 148" class="${wIndoor}" />
+    <path d="M 222 366 L 244 366 L 244 260 L 266 260" class="${wOutdoor}" />
+    <path d="M 222 366 L 244 366 L 244 378 L 266 378" class="${wOutdoor}" />
 
-    <!-- Outdoor Sensor -> AND Gates -->
-    <path d="M 210 345 L 245 345 L 245 245 L 275 245" class="${wOutdoor}" />
-    <path d="M 210 345 L 245 345 L 245 355 L 275 355" class="${wOutdoor}" />
+    <path d="M 380 176 L 380 212" class="${wIndoor}" />
+    <path d="M 380 294 L 380 330" class="${wWeatherGate}" />
 
-    <!-- Gate 1 -> AND Gate A (Room Incident) & AND Gate B (Weather) -->
-    <path d="M 385 155 L 385 195" class="${wIndoor}" />
-    <path d="M 385 275 L 385 315" class="${wWeatherGate}" />
+    <path d="M 498 252 L 522 252 L 522 150 L 546 150" class="${wRoomGate}" />
+    <path d="M 498 372 L 532 372 L 532 180 L 546 180" class="${wWeatherGate}" />
 
-    <!-- AND Gate A / B -> Central QNX State Box -->
-    <path d="M 505 235 L 535 235 L 535 135 L 565 135" class="${wRoomGate}" />
-    <path d="M 505 355 L 545 355 L 545 165 L 565 165" class="${wWeatherGate}" />
+    <path d="M 696 250 L 696 294" class="${isHot ? "wire wire-on-warn" : "wire"}" />
 
-    <!-- Central State Box -> Timer Gate -->
-    <path d="M 700 225 L 700 275" class="${isHot ? "wire wire-on-warn" : "wire"}" />
-
-    <!-- Central State Box -> Local Buoy & Penny's Lamp -->
-    <path d="M 835 115 L 868 115 L 868 85 L 900 85" class="${wBuoyOut}" />
-    <path d="M 835 145 L 868 145 L 868 215 L 900 215" class="${wBuoyOut}" />
-
+    <!-- Central State -> Local Office Buoy -->
+    <path d="M 846 124 L 894 124" class="${wBuoyOut}" />
     <!-- Buoy Touch ACK -> Feedback Loop into Timer Gate -->
-    <path d="M 1020 135 L 1020 155 L 852 155 L 852 325 L 835 325" class="${wAckBack}" />
+    <path d="M 1026 172 L 1026 190 L 858 190 L 858 344 L 846 344" class="${wAckBack}" />
 
-    <!-- Timer Gate -> qnx6 Outbox / OpenClaw / Discord -->
-    <path d="M 835 350 L 900 350" class="${wEscOut}" />
+    <!-- Timer Gate -> qnx6 Outbox -> OpenClaw / Bernie -->
+    <path d="M 846 362 L 872 362 L 872 284 L 894 284" class="${wOutbox}" />
+    <path d="M 1026 336 L 1026 368" class="${wAgent}" />
 
-    <!-- =========================================================
-         COL 1: SENSOR NODES
-         ========================================================= -->
-    <!-- Node 1: ESP8266 DHT22 -->
-    <g transform="translate(20, 40)">
-      <rect width="190" height="92" rx="6" class="${bDht}" />
+    <!-- COL 1: SENSOR NODES -->
+    <g transform="translate(22, 60)">
+      <rect width="200" height="94" rx="6" class="${bDht}" />
       <text x="12" y="20" class="f-tag">ESP8266 // DHT22</text>
-      <text x="12" y="52" class="f-val ${isHot ? "f-val-crit" : ""}">${escapeHtml(dhtTemp)}</text>
-      <text x="112" y="50" class="f-sub">${escapeHtml(dhtHum)}</text>
-      <text x="12" y="78" class="f-tag">UDP :41234 · ${escapeHtml(dht?.freshness?.toUpperCase() || "WAIT")}</text>
+      <text x="12" y="52" class="f-val ${!dhtFresh ? "f-val-warn" : isHot ? "f-val-crit" : ""}">${escapeHtml(dhtTemp)}</text>
+      <text x="116" y="50" class="f-sub">${escapeHtml(dhtHum)}</text>
+      <text x="12" y="79" class="f-tag">${escapeHtml((dht?.freshness || "WAIT").toUpperCase())} · ${escapeHtml(dht?.ageLabel || "no sample")}</text>
     </g>
 
-    <!-- Node 2: Office Buoy AHT20 -->
-    <g transform="translate(20, 160)">
-      <rect width="190" height="92" rx="6" class="${bBuoyIn}" />
+    <g transform="translate(22, 180)">
+      <rect width="200" height="94" rx="6" class="${bBuoyIn}" />
       <text x="12" y="20" class="f-tag">OFFICE BUOY // AHT20</text>
-      <text x="12" y="52" class="f-val ${isHot ? "f-val-crit" : ""}">${escapeHtml(buoyTemp)}</text>
-      <text x="112" y="50" class="f-sub">${escapeHtml(buoyHum)}</text>
-      <text x="12" y="78" class="f-tag">LOCAL LAN · ${escapeHtml(buoy?.freshness?.toUpperCase() || "READY")}</text>
+      <text x="12" y="52" class="f-val ${!buoyFresh ? "f-val-warn" : isHot ? "f-val-crit" : ""}">${escapeHtml(buoyTemp)}</text>
+      <text x="116" y="50" class="f-sub">${escapeHtml(buoyHum)}</text>
+      <text x="12" y="79" class="f-tag">${escapeHtml((buoy?.freshness || "READY").toUpperCase())} · ${escapeHtml(buoy?.ageLabel || "no sample")}</text>
     </g>
 
-    <!-- Node 3: Outdoor Weather -->
-    <g transform="translate(20, 295)">
-      <rect width="190" height="98" rx="6" class="${bOut}" />
+    <g transform="translate(22, 316)">
+      <rect width="200" height="102" rx="6" class="${bOut}" />
       <text x="12" y="20" class="f-tag">OUTDOOR // ROBIE&amp;NORTH</text>
       <text x="12" y="52" class="f-val ${!outFresh || isWeather ? "f-val-warn" : ""}">${escapeHtml(outTemp)}</text>
       <text x="112" y="50" class="f-sub">[${escapeHtml(outStatus)}]</text>
-      <text x="12" y="78" class="f-tag">NEVER COUNTS AS COOLING</text>
+      <text x="12" y="74" class="f-tag">${escapeHtml(out?.ageLabel || "no sample")} · WAN CONTEXT</text>
+      <text x="12" y="91" class="f-tag">NEVER COUNTS AS COOLING</text>
     </g>
 
-    <!-- =========================================================
-         COL 2: IF / AND LOGIC GATES
-         ========================================================= -->
-    <!-- Gate 1: IF INDOOR >= 26.5 C -->
-    <g transform="translate(275, 75)">
-      <rect width="230" height="80" rx="6" class="${bGate1}" />
-      <text x="14" y="24" class="f-gate-title">IF INDOOR &gt;= 26.5°C</text>
+    <!-- COL 2: IF / AND LOGIC GATES -->
+    <g transform="translate(266, 94)">
+      <rect width="232" height="82" rx="6" class="${bGate1}" />
+      <text x="14" y="24" class="f-gate-title">IF INDOOR &gt;= THRESHOLD</text>
       <text x="14" y="46" class="f-gate-cond">SUSTAINED (CLOCK_MONOTONIC)</text>
-      <text x="14" y="66" class="f-sub">${isHot ? "▶ TRUE (HEAT TRIGGERED)" : "▷ FALSE (NOMINAL)"}</text>
+      <text x="14" y="67" class="f-sub">${isHot ? "▶ TRUE (HEAT ACTIVE)" : "▷ FALSE (NOMINAL)"}</text>
     </g>
 
-    <!-- Gate 2A: AND OUTDOOR COOLER -> ROOM INCIDENT -->
-    <g transform="translate(275, 195)">
-      <rect width="230" height="80" rx="6" class="${bGateRoom}" />
-      <text x="14" y="24" class="f-gate-title">AND ΔT &gt;= 3.0°C (OR STALE)</text>
-      <text x="14" y="46" class="f-gate-cond">INDOOR HOT + OUTDOOR COOLER</text>
-      <text x="14" y="66" class="f-sub">${isRoomFault ? "▶ ROOM_INCIDENT" : isUnknownOut ? "▶ UNKNOWN_OUTDOOR" : "▷ STANDBY"}</text>
+    <g transform="translate(266, 212)">
+      <rect width="232" height="82" rx="6" class="${bGateRoom}" />
+      <text x="14" y="24" class="f-gate-title">AND OUTDOOR COOLER / STALE</text>
+      <text x="14" y="46" class="f-gate-cond">ΔT &gt;= MARGIN OR UNKNOWN</text>
+      <text x="14" y="67" class="f-sub">${isRoomFault ? "▶ ROOM_INCIDENT" : isUnknownOut ? "▶ UNKNOWN_OUTDOOR" : "▷ STANDBY"}</text>
     </g>
 
-    <!-- Gate 2B: AND OUTDOOR HOT -> WEATHER -->
-    <g transform="translate(275, 315)">
-      <rect width="230" height="80" rx="6" class="${bGateWeather}" />
-      <text x="14" y="24" class="f-gate-title">AND OUTDOOR HOT (&lt;3°C)</text>
-      <text x="14" y="46" class="f-gate-cond">BOTH ELEVATED (SUMMER DAY)</text>
-      <text x="14" y="66" class="f-sub">${isWeather ? "▶ WEATHER (NOT ROOM FAULT)" : "▷ STANDBY"}</text>
+    <g transform="translate(266, 330)">
+      <rect width="232" height="82" rx="6" class="${bGateWeather}" />
+      <text x="14" y="24" class="f-gate-title">AND OUTDOOR ALSO HOT</text>
+      <text x="14" y="46" class="f-gate-cond">BOTH ELEVATED (HEATWAVE)</text>
+      <text x="14" y="67" class="f-sub">${isWeather ? "▶ WEATHER (NOT FAULT)" : "▷ STANDBY"}</text>
     </g>
 
-    <!-- =========================================================
-         COL 3: CENTRAL QNX STATE + ANGRY CLAW DEX + TIMER GATE
-         ========================================================= -->
-    <!-- Central State + Angry Claw Dex -->
-    <g transform="translate(565, 40)">
-      <rect width="270" height="185" rx="8" class="${bStateBox}" />
-      <!-- Embedded Lobster Dex SVG -->
-      <g transform="translate(10, 18) scale(1.18)">
+    <!-- COL 3: CENTRAL QNX STATE + LOBSTER DEX + TIMER GATE -->
+    <g transform="translate(546, 60)">
+      <rect width="300" height="190" rx="8" class="${bStateBox}" />
+      <g transform="translate(10, 22) scale(1.2)">
         ${innerDex}
       </g>
-      <text x="156" y="34" class="f-tag">/dev/clawx STATE</text>
-      <text x="156" y="60" class="f-gate-title">${escapeHtml(vm.incident.stateLabel)}</text>
-      <text x="156" y="88" class="f-tag">CLASSIFICATION</text>
-      <text x="156" y="108" class="f-gate-cond">${escapeHtml(cls.toUpperCase())}</text>
-      <text x="156" y="136" class="f-tag">QNX KERNEL EVAL</text>
-      <text x="156" y="156" class="f-sub">35 µs · 0 LLM TOKENS</text>
+      <text x="164" y="34" class="f-tag">/dev/clawx STATE</text>
+      <text x="164" y="58" class="f-gate-title">${escapeHtml(vm.incident.stateLabel)}</text>
+      <text x="164" y="86" class="f-tag">CLASSIFICATION</text>
+      <text x="164" y="106" class="f-gate-cond">${escapeHtml(cls.toUpperCase())}</text>
+      <text x="164" y="134" class="f-tag">AUTHORITY</text>
+      <text x="164" y="154" class="f-sub">QNX 8.0 · 0 LLM CALLS</text>
+      <text x="164" y="174" class="f-tag">${inc ? `EV #${escapeHtml(inc.event_id)} · REV ${escapeHtml(inc.revision)}` : "WATCHING SENSORS"}</text>
     </g>
 
-    <!-- Gate 3: AND NOT ACKED WITHIN 15s DEADLINE -->
-    <g transform="translate(565, 275)">
-      <rect width="270" height="120" rx="6" class="${bGateTimer}" />
+    <g transform="translate(546, 294)">
+      <rect width="300" height="124" rx="6" class="${bGateTimer}" />
       <text x="14" y="24" class="f-gate-title">AND NOT ACKED &lt; DEADLINE</text>
-      <text x="14" y="46" class="f-gate-cond">SIGEV_PULSE_PRIO_INHERIT</text>
-      <text x="14" y="80" class="f-val ${isEscalated ? "f-val-crit" : isAcked ? "" : "f-val-warn"}">${escapeHtml(shortTimer)}</text>
-      <text x="14" y="104" class="f-sub">${isAcked ? "✓ TOUCH ACK CANCELLED TIMER" : isEscalated ? "▶ DEADLINE EXPIRED -> ESCALATE" : "WAITING FOR BUOY TOUCH ACK"}</text>
+      <text x="14" y="46" class="f-gate-cond">CLOCK_MONOTONIC + SIGEV_PULSE</text>
+      <text x="14" y="82" class="f-val ${isEscalated ? "f-val-crit" : isAcked ? "" : "f-val-warn"}">${escapeHtml(shortTimer)}</text>
+      <text x="14" y="106" class="f-sub">${isAcked ? "✓ TOUCH ACK CANCELLED TIMER" : isEscalated ? "▶ EXPIRED -&gt; ESCALATE_UPSTREAM" : "TAP BUOY TO ACKNOWLEDGE"}</text>
     </g>
 
-    <!-- =========================================================
-         COL 4: OUTPUT ACTUATOR & ESCALATION NODES
-         ========================================================= -->
-    <!-- Output 1: Office Claw Buoy Alert + Touch ACK -->
-    <g transform="translate(900, 40)">
-      <rect width="240" height="95" rx="6" class="${bActBuoy}" />
-      <text x="12" y="20" class="f-tag">LOCAL // CLAW BUOY (ESP32)</text>
+    <!-- COL 4: LOCAL BUOY + qnx6 OUTBOX + OPENCLAW BERNIE -->
+    <g transform="translate(894, 60)">
+      <rect width="264" height="112" rx="6" class="${bActBuoy}" />
+      <text x="12" y="20" class="f-tag">LOCAL LAN // OFFICE BUOY (ESP32)</text>
       <text x="12" y="48" class="f-gate-title">${isAcked ? "ACKED BY TOUCH ✓" : isHot ? "ALERTING ON SCREEN !" : "IDLE // READY"}</text>
-      <text x="12" y="72" class="f-sub">${isAcked ? "◀ SENT ACK PULSE TO QNX" : "TAP SCREEN TO ACKNOWLEDGE"}</text>
+      <text x="12" y="72" class="f-sub">${isAcked ? "◀ SIGNED ACK SENT TO QNX" : "QNX UDP · WORKS WITHOUT WAN"}</text>
+      <text x="12" y="95" class="f-tag">OPENCLAW NODE PRESERVED</text>
     </g>
 
-    <!-- Output 2: Penny's Lamp Local Actuator -->
-    <g transform="translate(900, 170)">
-      <rect width="240" height="95" rx="6" class="${bActLamp}" />
-      <text x="12" y="20" class="f-tag">LOCAL // PENNY'S LAMP</text>
-      <text x="12" y="48" class="f-gate-title">${isHot ? (isWeather ? "AMBER (WEATHER)" : "RED-ORANGE (FAULT)") : "OFF // NOMINAL"}</text>
-      <text x="12" y="72" class="f-sub">WORKS WITH OPENCLAW STOPPED</text>
+    <g transform="translate(894, 240)">
+      <rect width="264" height="96" rx="6" class="${bOutbox}" />
+      <text x="12" y="20" class="f-tag">DURABLE // qnx6 OUTBOX -&gt; /ingest</text>
+      <text x="12" y="48" class="f-gate-title">${!vm.connected ? "BUFFERING ON qnx6" : isEscalated ? "ESCALATE_UPSTREAM SENT" : "SYNCED · SEQ " + escapeHtml(vm.incident.reconcile?.snapshot_seq ?? 0)}</text>
+      <text x="12" y="74" class="f-sub">OUTBOX WATERMARK: ${escapeHtml(vm.incident.reconcile?.outbox_watermark ?? 0)}</text>
     </g>
 
-    <!-- Output 3: qnx6 Outbox -> OpenClaw & Discord -->
-    <g transform="translate(900, 300)">
-      <rect width="240" height="95" rx="6" class="${bActWan}" />
-      <text x="12" y="20" class="f-tag">WAN // qnx6 OUTBOX -&gt; OPENCLAW</text>
-      <text x="12" y="48" class="f-gate-title">${!vm.connected ? "ISOLATED (QUEUING ON qnx6)" : isEscalated ? "DISCORD + HA ESCALATED" : "SYNCED (SEQ " + escapeHtml(vm.incident.reconcile?.outbox_watermark ?? 0) + ")"}</text>
-      <text x="12" y="72" class="f-sub">${!vm.connected ? "QNX LOCAL LOOP UNAFFECTED" : "BOUNDED 15s DEX QUIP"}</text>
+    <g transform="translate(894, 368)">
+      <rect width="264" height="98" rx="6" class="${bOpenClaw}" />
+      <text x="12" y="20" class="f-tag">OPENCLAW // ${escapeHtml(esc.agentModel.toUpperCase())}</text>
+      <text x="12" y="48" class="f-gate-title">${escapeHtml(ocHeadline)}</text>
+      <text x="12" y="72" class="f-sub">${escapeHtml(ocSub)}</text>
+      <text x="12" y="89" class="f-tag">BOUNDED 15s DEX QUIP · SQLITE Q&amp;A</text>
     </g>
   </svg>`;
 }
@@ -358,6 +445,11 @@ function renderIntoDom(vm) {
   pillsEl.innerHTML = [vm.statuses.adapter, vm.statuses.qnx, vm.statuses.openclaw]
     .map((p) => `<span class="pill pill-${p.tone}">${escapeHtml(p.text)}</span>`)
     .join("");
+
+  const ribbonEl = document.getElementById("summary-ribbon");
+  if (ribbonEl) {
+    ribbonEl.innerHTML = renderSummaryRibbon(vm);
+  }
 
   const noticeEl = document.getElementById("disconnect-notice");
   if (!vm.connected) {
@@ -385,11 +477,12 @@ function renderIntoDom(vm) {
     `<div class="kv"><span class="kv-label">Classification Basis</span><span class="kv-value">${escapeHtml(vm.incident.classification.detail)}</span></div>`,
     `<div class="kv"><span class="kv-label">Local Response</span><span class="kv-value">${escapeHtml(vm.incident.localResponse)}</span></div>`,
     `<div class="kv"><span class="kv-label">Upstream Response</span><span class="kv-value">${escapeHtml(vm.incident.upstreamResponse)}</span></div>`,
+    `<div class="kv"><span class="kv-label">Escalation Agent / Lamp</span><span class="kv-value">${escapeHtml(vm.escalation.agentModel)} · ${escapeHtml(vm.escalation.haEntityId)}</span></div>`,
     `<div class="kv"><span class="kv-label">Reconcile Watermark</span><span class="kv-value">seq ${escapeHtml(vm.incident.reconcile?.snapshot_seq ?? 0)} / outbox ${escapeHtml(vm.incident.reconcile?.outbox_watermark ?? 0)}</span></div>`,
   ].join("");
 
   document.getElementById("incident-raw").textContent = JSON.stringify(
-    { active_incident: vm.incident.raw, reconcile: vm.incident.reconcile },
+    { active_incident: vm.incident.raw, reconcile: vm.incident.reconcile, escalation: vm.escalation },
     null,
     2
   );
@@ -401,7 +494,7 @@ function renderIntoDom(vm) {
           (s) => `
           <div class="sensor-row">
             <div class="row-head">
-              <span>${escapeHtml(s.entity_id)} (${escapeHtml(s.readings?.temp_c ?? "--")} °C)</span>
+              <span>${escapeHtml(s.entity_id)} (${escapeHtml(s.readings?.temp_c ?? "--")} °C · ${escapeHtml(s.ageLabel)})</span>
               <span class="pill pill-${s.badge.tone}">${escapeHtml(s.badge.text)}</span>
             </div>
           </div>`
@@ -413,7 +506,7 @@ function renderIntoDom(vm) {
   document.getElementById("outdoor-panel").innerHTML = `
     <div class="sensor-row">
       <div class="row-head">
-        <span>${escapeHtml(out.entity_id)} (${escapeHtml(out.readings?.temp_c ?? "--")} °C)</span>
+        <span>${escapeHtml(out.entity_id)} (${escapeHtml(out.readings?.temp_c ?? "--")} °C · ${escapeHtml(out.ageLabel)})</span>
         <span class="pill pill-${out.badge.tone}">${escapeHtml(out.badge.text)}</span>
       </div>
     </div>`;
@@ -448,7 +541,7 @@ function renderIntoDom(vm) {
 }
 
 export function startConsoleApp({ pollMs = 2000 } = {}) {
-  let lastData = { state: null, inventory: [], history: [] };
+  let lastData = { state: null, inventory: [], history: [], escalations: null };
   const params = new URLSearchParams(window.location.search);
   const rawNow = params.get("now_mono_ms");
   const refMonoMs = rawNow && /^\d+$/.test(rawNow) ? Number(rawNow) : null;
@@ -456,16 +549,22 @@ export function startConsoleApp({ pollMs = 2000 } = {}) {
   async function refresh() {
     const suffix = refMonoMs !== null ? `?now_mono_ms=${refMonoMs}` : "";
     try {
-      const [sRes, iRes, hRes] = await Promise.all([
+      const [sRes, iRes, hRes, eRes] = await Promise.all([
         fetch(`/api/state${suffix}`, { signal: AbortSignal.timeout(2500) }),
         fetch(`/api/inventory${suffix}`, { signal: AbortSignal.timeout(2500) }),
         fetch(`/api/history?limit=40`, { signal: AbortSignal.timeout(2500) }),
+        fetch(`/api/escalations`, { signal: AbortSignal.timeout(2500) }),
       ]);
       if (!sRes.ok || !iRes.ok || !hRes.ok) {
         throw new Error(`HTTP ${sRes.status}/${iRes.status}/${hRes.status}`);
       }
-      const [state, inv, hist] = await Promise.all([sRes.json(), iRes.json(), hRes.json()]);
-      lastData = { state, inventory: inv.devices || [], history: hist.events || [] };
+      const [state, inv, hist, esc] = await Promise.all([
+        sRes.json(),
+        iRes.json(),
+        hRes.json(),
+        eRes.ok ? eRes.json() : Promise.resolve(null),
+      ]);
+      lastData = { state, inventory: inv.devices || [], history: hist.events || [], escalations: esc };
       renderIntoDom(buildViewModel({ connected: true, ...lastData, refMonoMs }));
     } catch (err) {
       renderIntoDom(

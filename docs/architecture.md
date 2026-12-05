@@ -1,6 +1,6 @@
 # claw-nx architecture
 
-Status: proposed architecture, not a description of implemented QNX code. The README is the product overview.
+Status: architectural contract implemented across `protocol/v1/`, `engine/`, `qnx/`, `firmware/`, and `bridge/`. See [README.md](../README.md), [docs/openclaw-live-trace.md](openclaw-live-trace.md), and [docs/fault-matrix-report.md](fault-matrix-report.md) for verified target measurements.
 
 ## Ownership
 

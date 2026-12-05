@@ -60,5 +60,5 @@ See [bridge/examples/second-device/README.md](../examples/second-device/README.m
 ## Running Clean-Host Smoke, Replay & Outage Tests
 
 ```bash
-node --test bridge/test/adapter.test.mjs bridge/test/console.test.mjs bridge/test/packaging.test.mjs
+npm --prefix bridge test
 ```

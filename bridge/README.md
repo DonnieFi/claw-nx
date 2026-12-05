@@ -25,6 +25,6 @@ Zero-dependency Node.js (>=22.5, verified on Node 26) OpenClaw adapter with plug
 ## Running Tests & Standalone Server
 
 ```bash
-node --test bridge/test/adapter.test.mjs bridge/test/console.test.mjs bridge/test/packaging.test.mjs
+npm --prefix bridge test
 CLAWX_DB_PATH=/tmp/clawx-adapter.sqlite node bridge/src/server.mjs
 ```

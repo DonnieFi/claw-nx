@@ -53,7 +53,7 @@ OpenClaw + QNX 8.0 for a home lab. QNX owns local device coordination, rule eval
 deadlines; OpenClaw owns language, memory and external services. QNX is not Linux — read the docs
 below before writing platform code, and prefer a command you ran over a pattern you remember.
 
-**Status (2026-11-20): Core contracts (`protocol/v1/`), pure C99 rule engine (`engine/`), OpenClaw SQLite adapter + Control Tower Console + clean-host package (`bridge/`), and storyboard (`docs/storyboard.md`) are implemented and host-tested; QNX 8.0 QEMU guest is booted headless (`192.168.122.158`, awaiting SSH key) while the QNX IPC runtime (`claw-nx-pxl.13`), durable outbox (`.14`), and physical device integrations (`.4`, `.5`, `.15`, `.21`) remain to be built.** Do not describe planned behaviour as implemented, and do not close a bead whose acceptance criteria need a running target.
+**Status (2026-11-29): Core contracts (`protocol/v1/`), pure C99 rule engine (`engine/`), QNX 8.0 QEMU runtime (`/dev/clawx` resmgr daemon `qnx/daemon/`, `qnx6` durable outbox `qnx/outbox/`, adapters `qnx/ingress/`, `qnx/buoy/`, `qnx/light/`, `qnx/weather_ingress/`, 7-scenario fault matrix `qnx/harness/`), physical device slice (ESP8266EX + DHT22 `.4`, Office Claw Buoy `.5`, standalone `ha_local` `.15`, local slice gate `.16`), QNX bonus docs (`.22`, `.23`), live OpenClaw `2026.11.5` plugin/trace/Dex return path + unified deterministic QNX → `openclaw/bernie` Discord/HA escalation & recovery (`bridge/`, `.7`, `.8`, `.11`, `.17`, `17/17` tests), and storyboard (`docs/storyboard.md`, `.19`, `.27`) are implemented and verified (`25` leaf beads closed). Only the final demo video + reproducible bundle (`claw-nx-pxl.9`) and reviewed Devpost submission (`claw-nx-pxl.20`) remain open.** Do not describe planned behaviour as implemented, and do not close a bead whose acceptance criteria need a running target, finished video, or submission receipt.
 
 ### Documentation map
 
@@ -106,7 +106,12 @@ cd qnx/qemu && ./qnx doctor   # host prerequisites
 ./qnx boot                    # mkqnximage --run
 python3 -m unittest discover -s protocol/v1 -v
 make -C engine test
-node --test bridge/test/adapter.test.mjs bridge/test/console.test.mjs bridge/test/packaging.test.mjs
+make -C qnx/ingress test
+make -C qnx/buoy test
+make -C qnx/light test
+make -C qnx/outbox test
+python3 -m unittest discover -s qnx/weather_ingress -v
+npm --prefix bridge test
 ```
 
 Run the host test suites above (and any QNX target checks once available) before closing a bead.

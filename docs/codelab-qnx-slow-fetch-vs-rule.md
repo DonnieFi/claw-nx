@@ -107,7 +107,7 @@ ctx->dpp = dispatch_create_channel(chid, DISPATCH_FLAG_NOLOCK);
 ```
 
 ### B. Priority-Inherited Mutexes Across Threads (`14r > 10r > 9r`)
-Because `net_ingress` (`prio 10`) and `io_worker` (`prio 9`) share bounded rings with `rule_dispatch` (`prio 14`), both mutexes enable `PTHREAD_PRIO_INHERIT` ([qnx/daemon/clawx_daemon.c](../qnx/daemon/clawx_daemon.c#L248-L258)) so a medium-priority thread can never cause unbounded priority inversion:
+Because `net_ingress` (`prio 10`) and `io_worker` (`prio 9`) share bounded rings with `rule_dispatch` (`prio 14`), both mutexes enable `PTHREAD_PRIO_INHERIT` ([qnx/daemon/clawx_daemon.c](../qnx/daemon/clawx_daemon.c#L280-L290)) so a medium-priority thread can never cause unbounded priority inversion:
 
 ```c
 static int init_pi_mutex(pthread_mutex_t *mu) {

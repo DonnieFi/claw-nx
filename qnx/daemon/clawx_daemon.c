@@ -886,6 +886,12 @@ static void *io_worker_thread(void *arg) {
             if (ctx->buoy_fd >= 0 && ctx->buoy_hub.buoy_count > 0) {
                 (void)clawx_buoy_dispatch_actions(ctx->buoy_fd, &ctx->buoy_hub, &single, batch[i].now_ms, batch[i].utc_iso);
             }
+            if (batch[i].action.kind == CLAWX_ACT_BUOY_ALERT ||
+                batch[i].action.kind == CLAWX_ACT_BUOY_ACK_SYNC ||
+                batch[i].action.kind == CLAWX_ACT_BUOY_CLEAR ||
+                batch[i].action.kind == CLAWX_ACT_BUOY_UNAVAILABLE) {
+                ctx->outbox.need_reconnect_snapshot = true;
+            }
             if (batch[i].action.kind == CLAWX_ACT_LOCAL_ACTUATOR && ctx->light_enabled) {
                 char cmd_id[64];
                 char rcpt[CLAWX_LIGHT_MAX_MSG_BYTES + 1];
