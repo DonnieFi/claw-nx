@@ -11,6 +11,32 @@
 
 ---
 
+## December 11 readiness rehearsal — isolate the local response
+
+The original matrix tested a quick HTTP 503. That **missed a slow, still-connected gateway**. In the new scenario 3, a mock server holds a telemetry POST open for up to 250 ms. Only after the server signals that it is waiting does the harness inject heat, wait for a matching display command, send a signed ACK and look for both `sync_ack` and QNX's ACK bit. The harness releases HTTP afterward. Each UDP wait is capped at 100 ms.
+
+| QNX 8.0 x86_64 QEMU · synthetic inputs and loopback | Local probe while HTTP waits | ACK → sync_ack max (15 regular cycles) | Over 15 ms |
+| --- | --- | ---: | ---: |
+| Shared worker, fixed dispatch priority | No alert in 100 ms | 20.204 ms | 9/15 |
+| Separate LAN output, first run | Alert + ACK in 0.865 ms | 0.2504 ms | 0/15 |
+| Separate LAN output, repeat | Alert + ACK in 0.827 ms | 0.2222 ms | 0/15 |
+
+The [repeat evidence](rehearsal-2026-12-11.json) shows 7/7 functional scenarios. The four stage maxima were 3.4445 ms (125 client writes), 0.5883 ms (15 display sends), 0.2222 ms (15 ACK fanouts) and 29.8455 ms (15 upstream deliveries). No measured misses in this run. Not worst-case bounds or a new physical test. [Reproduce below](#3-reproducing-this-report-on-qnx-80).
+
+### Unattended readiness check, December 11
+
+A [further matrix run](rehearsal-2026-12-11-final.json) passed all seven scenarios on the x86_64 QEMU guest. The held-HTTP alert and ACK probe took 0.949 ms. The shared-worker comparison already used fixed dispatch priority, so it isolates the effect of separating LAN delivery. Fixed priority independently keeps the dispatcher at 14r after client IPC.
+
+In a separate run with default 15-second timers, the adapter port was closed when a synthetic 28.5 °C reading triggered event 1. A simulated Buoy received `display_alert`, returned a signed ACK and received `sync_ack`. The daemon still showed event 1 revision 2 acknowledged after its deadline. The returning HTTP receiver captured the acknowledged snapshot. A 21.5 °C reading led to normal at revision 3. The next heat cycle reached event 2 revision 2, `warning_1_escalated`. The bridge accepted the captured signed frames in an isolated SQLite store.
+
+A second run linked the guest to a dedicated OpenClaw gateway via loopback SSH forwarding. The installed adapter served all six pages before shutdown. With that gateway stopped, QNX sent the display command and synchronized a simulated tap. After the original deadline, restarting the gateway returned event 1 revision 2 with `acked=true` and no remaining timer through `clawx_room_state`. After cooling and reheating, `clawx_event_history` still showed the original acknowledgment and 4.5 °C outdoor sample. Only event 2 escalated, with exactly one mock delivery. This test used synthetic inputs and disabled live side effects.
+
+The production gateway stayed up throughout. A separate test replayed the signed QNX escalation through the readiness coordinator with a test label and a dedicated agent session. OpenClaw reported one Discord message ID. It reported HTTP 502 on the first Home Assistant pulse and on the read-only follow-up. The gateway's HTTP 200 establishes agent completion only. Lamp state and three flashes remain unverified. No additional notification or pulse retry was requested after the uncertain result.
+
+The outdoor station separately returned 1.2 °C and 95% humidity at 22:44 UTC. The outage scenario used a synthetic 4.5 °C outdoor sample. On the lab LAN, a separate 65-second passive check observed five Office Buoy packets (sequences 5224–5228) and no DHT22 packets. A second listen verified Buoy sequences 5253 and 5254 against the configured keyring. This run does not establish physical sensor-to-screen delivery or touch ACK on this build.
+
+**Historical baseline follows.** The original measurements below predate the separate LAN sender and the HTTP hold probe.
+
 ## 1. Stage Latency Distributions (Measured on QNX 8.0.0 `x86_64`)
 
 Following the stage-separation discipline in [docs/qnx-guide.md](qnx-guide.md) (never collapsing detection, display fanout, acknowledgment, and upstream service delivery into a single end-to-end number), latencies are measured independently per stage across real daemon transitions:
@@ -62,9 +88,11 @@ Measured via [qnx/harness/verify_physical_slice.py](../qnx/harness/verify_physic
 
 ## 3. Reproducing This Report on QNX 8.0
 
+Use a dedicated idle QNX Quickstart VM with Python 3, key-based SSH and the lab's noninteractive sudo already configured. The host needs Bash, Docker Compose, the running SDP container and its existing license. See [codelab setup](codelab-qnx-slow-fetch-vs-rule.md). Substitute your guest address. No live hardware or service credentials are needed.
+
 ```bash
-scp -o BatchMode=yes qnx/harness/run_fault_matrix_qnx.py \
-  qnxuser@192.168.122.158:/data/home/qnxuser/clawx/run_fault_matrix_qnx.py
-ssh -o BatchMode=yes qnxuser@192.168.122.158 \
-  'python3 -u /data/home/qnxuser/clawx/run_fault_matrix_qnx.py'
+scripts/qnx-rehearsal.sh qnxuser@192.168.122.158 > report.json
+python3 -c 'import json; d=json.load(open("report.json")); print(d["all_passed"], d["all_within_budgets"], d["scenarios"][2], d["post_load_threads"])'
 ```
+
+The script prints fresh SDP and guest directories on stderr. It refuses an existing `/dev/clawx`. A functional failure returns nonzero; inspect timing budgets separately. Synthetic sustain delays are zero and the ACK window is 5 s. Do not run against an occupied or production guest.

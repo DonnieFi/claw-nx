@@ -576,6 +576,11 @@ export class AdapterStore {
         }
       }
 
+      // Preserve what QNX reported at reconnect, even after the live projection clears.
+      const outdoor = msg.outdoor_context;
+      const temperature = outdoor.status === "fresh" && Number.isFinite(outdoor.temp_c)
+        ? ` ${outdoor.temp_c} °C` : "";
+      const ack = inc.state === "normal" ? "" : `, acked=${inc.acked}`;
       this._insertEvent({
         dedupeKey: `snap:${msg.qnx_boot_id}:${msg.snapshot_seq}`,
         kind: msg.kind,
@@ -583,7 +588,7 @@ export class AdapterStore {
         revision: inc?.revision ?? null,
         monoMs: msg.captured_mono_ms,
         utc: msg.captured_utc,
-        summary: `reconciled snapshot seq ${msg.snapshot_seq} (watermark ${msg.outbox_watermark}, suppress_obsolete_urgent=${msg.suppress_obsolete_urgent})`,
+        summary: `reconciled snapshot seq ${msg.snapshot_seq} (watermark ${msg.outbox_watermark}, suppress_obsolete_urgent=${msg.suppress_obsolete_urgent}): ${inc.state}${ack}, outdoor at capture=${outdoor.status}${temperature}`,
         payload: msg,
       });
 
@@ -829,9 +834,10 @@ export class AdapterStore {
     params.push(Math.max(1, Math.min(200, Number(limit) || 50)));
     return this.db
       .prepare(
-        `SELECT id, kind, entity_id, event_id, revision, mono_ms, utc, summary FROM events ${where} ORDER BY mono_ms ASC, id ASC LIMIT ?`
+        `SELECT id, kind, entity_id, event_id, revision, mono_ms, utc, summary FROM events ${where} ORDER BY id DESC LIMIT ?`
       )
-      .all(...params);
+      .all(...params)
+      .reverse(); // Ingest order survives QNX reboots; monotonic timestamps do not.
   }
 
   explainRoom(nowMonoMs = null, limit = 25) {

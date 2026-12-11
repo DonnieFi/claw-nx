@@ -9,7 +9,8 @@ Native QNX 8.0 resource manager and real-time rule orchestrator wiring `engine/`
 - **Priority separation & inversion guard (`PTHREAD_PRIO_INHERIT` + `CLOCK_MONOTONIC` condvar):**
   - `rule_dispatch` thread (`prio 14`): runs `dispatch_block` / `dispatch_handler` ONLY — zero socket or disk calls.
   - `net_ingress` thread (`prio 10`): owns `io-sock` UDP sockets (`--sensor-port`, `--buoy-port`), verifies HMAC-SHA256, pushes into bounded `inbox[32]` ring with drop-oldest non-urgent overload policy, and notifies rule thread via `MsgSendPulse`.
-  - `io_worker` thread (`prio 9`): drains bounded `outq[32]` ring for Buoy UDP fanout (`--buoy`), bounded local light HTTP (`--light-backend hue|ha_local`), signed `protocol/v1` `command_receipt` and `actuator_command` (`escalate_upstream`) enqueuing, atomic `qnx6` checkpoint/outbox `fsync`, and OpenClaw adapter HTTP reconciliation (`--adapter-ip`, `--adapter-port`).
+  - `local_fanout` thread (`prio 10`): drains its own 32-job queue for nonblocking Buoy UDP sends. The rule channel uses `_NTO_CHF_FIXED_PRIORITY` to avoid inheriting a slower client’s priority.
+  - `io_worker` thread (`prio 9`): drains bounded `outq[32]` for bounded local light HTTP (`--light-backend hue|ha_local`), signed `protocol/v1` `command_receipt` and `actuator_command` (`escalate_upstream`) enqueuing, atomic `qnx6` checkpoint/outbox `fsync`, and OpenClaw adapter HTTP reconciliation (`--adapter-ip`, `--adapter-port`).
 - **Structured logging:** Logs to `slog2` buffer `clawx_daemon` (`rule`) with `event_id` correlation.
 
 ## Cross-build (QNX SDP 8.0)

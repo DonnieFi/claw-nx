@@ -1,0 +1,224 @@
+{
+  "scope": "Selected harness fields, QNX 8.0 x86_64 QEMU, synthetic sensors + loopback UDP + mock HTTP. A failed probe duration is wait time, not delivery latency.",
+  "runs": [
+    {
+      "configuration": "shared worker",
+      "generated_utc": "2026-12-11T22:14:52Z",
+      "stage_latencies": {
+        "stage1_detection_and_rule_eval": {
+          "samples": 125,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 10000.0,
+          "budget_misses": 0,
+          "min_us": 88.7,
+          "p50_us": 324.5,
+          "p95_us": 3861.2,
+          "p99_us": 4293.5,
+          "max_us": 4680.6,
+          "mean_us": 1063.8
+        },
+        "stage2_local_buoy_udp_fanout": {
+          "samples": 15,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 15000.0,
+          "budget_misses": 0,
+          "min_us": 498.8,
+          "p50_us": 10717.9,
+          "p95_us": 13011.5,
+          "p99_us": 13011.5,
+          "max_us": 13011.5,
+          "mean_us": 10517.0
+        },
+        "stage3_buoy_ack_to_sync_ack_fanout": {
+          "samples": 15,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 15000.0,
+          "budget_misses": 9,
+          "min_us": 13106.7,
+          "p50_us": 16158.9,
+          "p95_us": 20204.1,
+          "p99_us": 20204.1,
+          "max_us": 20204.1,
+          "mean_us": 15739.6
+        },
+        "stage4_outbox_qnx6_sync_and_http_ingest": {
+          "samples": 15,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 50000.0,
+          "budget_misses": 0,
+          "min_us": 24294.2,
+          "p50_us": 28680.6,
+          "p95_us": 32313.1,
+          "p99_us": 32313.1,
+          "max_us": 32313.1,
+          "mean_us": 28238.2
+        }
+      },
+      "scenario_results": {
+        "1_cpu_and_qnx6_io_load": true,
+        "2_stalled_outdoor_weather_fetch": true,
+        "3_adapter_crash_and_reconnect": false,
+        "4_wan_loss_isolation": true,
+        "5_device_lan_loss_bounded_retry": true,
+        "6_sensor_silence_and_reconnect": true,
+        "7_daemon_qnx6_restart_and_selftest": true
+      },
+      "stall_probe": {
+        "local_alert_and_ack_during_http_stall": false,
+        "local_probe_elapsed_ms": 101.416
+      },
+      "all_passed": false,
+      "all_within_budgets": false
+    },
+    {
+      "configuration": "split worker",
+      "generated_utc": "2026-12-11T22:15:41Z",
+      "stage_latencies": {
+        "stage1_detection_and_rule_eval": {
+          "samples": 125,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 10000.0,
+          "budget_misses": 0,
+          "min_us": 68.1,
+          "p50_us": 296.3,
+          "p95_us": 2872.5,
+          "p99_us": 3688.4,
+          "max_us": 4110.9,
+          "mean_us": 925.8
+        },
+        "stage2_local_buoy_udp_fanout": {
+          "samples": 15,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 15000.0,
+          "budget_misses": 0,
+          "min_us": 370.4,
+          "p50_us": 494.4,
+          "p95_us": 610.3,
+          "p99_us": 610.3,
+          "max_us": 610.3,
+          "mean_us": 492.7
+        },
+        "stage3_buoy_ack_to_sync_ack_fanout": {
+          "samples": 15,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 15000.0,
+          "budget_misses": 0,
+          "min_us": 134.6,
+          "p50_us": 167.4,
+          "p95_us": 250.4,
+          "p99_us": 250.4,
+          "max_us": 250.4,
+          "mean_us": 173.8
+        },
+        "stage4_outbox_qnx6_sync_and_http_ingest": {
+          "samples": 15,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 50000.0,
+          "budget_misses": 0,
+          "min_us": 23765.4,
+          "p50_us": 25711.5,
+          "p95_us": 31092.7,
+          "p99_us": 31092.7,
+          "max_us": 31092.7,
+          "mean_us": 25894.5
+        }
+      },
+      "scenario_results": {
+        "1_cpu_and_qnx6_io_load": true,
+        "2_stalled_outdoor_weather_fetch": true,
+        "3_adapter_crash_and_reconnect": true,
+        "4_wan_loss_isolation": true,
+        "5_device_lan_loss_bounded_retry": true,
+        "6_sensor_silence_and_reconnect": true,
+        "7_daemon_qnx6_restart_and_selftest": true
+      },
+      "stall_probe": {
+        "local_alert_and_ack_during_http_stall": true,
+        "local_probe_elapsed_ms": 0.865
+      },
+      "all_passed": true,
+      "all_within_budgets": true
+    },
+    {
+      "configuration": "split worker with hold-expiry guard",
+      "generated_utc": "2026-12-11T22:16:21Z",
+      "stage_latencies": {
+        "stage1_detection_and_rule_eval": {
+          "samples": 125,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 10000.0,
+          "budget_misses": 0,
+          "min_us": 90.9,
+          "p50_us": 323.3,
+          "p95_us": 2354.1,
+          "p99_us": 2666.6,
+          "max_us": 3444.5,
+          "mean_us": 869.4
+        },
+        "stage2_local_buoy_udp_fanout": {
+          "samples": 15,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 15000.0,
+          "budget_misses": 0,
+          "min_us": 370.1,
+          "p50_us": 466.0,
+          "p95_us": 588.3,
+          "p99_us": 588.3,
+          "max_us": 588.3,
+          "mean_us": 479.4
+        },
+        "stage3_buoy_ack_to_sync_ack_fanout": {
+          "samples": 15,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 15000.0,
+          "budget_misses": 0,
+          "min_us": 122.9,
+          "p50_us": 162.8,
+          "p95_us": 222.2,
+          "p99_us": 222.2,
+          "max_us": 222.2,
+          "mean_us": 167.1
+        },
+        "stage4_outbox_qnx6_sync_and_http_ingest": {
+          "samples": 15,
+          "clock": "CLOCK_MONOTONIC",
+          "unit": "us",
+          "budget_us": 50000.0,
+          "budget_misses": 0,
+          "min_us": 22024.9,
+          "p50_us": 23753.7,
+          "p95_us": 29845.5,
+          "p99_us": 29845.5,
+          "max_us": 29845.5,
+          "mean_us": 24032.1
+        }
+      },
+      "scenario_results": {
+        "1_cpu_and_qnx6_io_load": true,
+        "2_stalled_outdoor_weather_fetch": true,
+        "3_adapter_crash_and_reconnect": true,
+        "4_wan_loss_isolation": true,
+        "5_device_lan_loss_bounded_retry": true,
+        "6_sensor_silence_and_reconnect": true,
+        "7_daemon_qnx6_restart_and_selftest": true
+      },
+      "stall_probe": {
+        "local_alert_and_ack_during_http_stall": true,
+        "local_probe_elapsed_ms": 0.827
+      },
+      "all_passed": true,
+      "all_within_budgets": true
+    }
+  ]
+}

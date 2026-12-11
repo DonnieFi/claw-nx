@@ -49,7 +49,13 @@ export function installPlugin({ targetDir }) {
       copyFiltered(src, path.join(dest, rel));
     }
   }
-  return { installedDir: dest, entries: [...RUNTIME_ENTRIES] };
+  // Ship only the offline pages linked from the console, never the entire docs tree.
+  const pages = ["overview.html", "storyboard.md", "codelab-qnx-slow-fetch-vs-rule.md",
+    "qnx-technologies.md", "fault-matrix-report.md"];
+  for (const page of pages) {
+    copyFiltered(path.resolve(BRIDGE_ROOT, "../docs", page), path.join(dest, "hub-docs", page));
+  }
+  return { installedDir: dest, entries: [...RUNTIME_ENTRIES, "hub-docs"] };
 }
 
 export function uninstallPlugin({ targetDir, dbPath = null }) {

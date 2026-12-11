@@ -82,7 +82,7 @@ test("console projection distinguishes room_incident, weather, stale/missing out
     assert.match(flowRoom, /OPENCLAW AGENT PLANE/);
     assert.match(flowRoom, /PENNY&#39;S LAMP/);
     const ribbonRoom = renderSummaryRibbon(vmRoom);
-    assert.match(ribbonRoom, /ACTIVE \(PENNY&#39;S LAMP FLASH 3x\)/);
+    assert.match(ribbonRoom, /LAMP REQUEST RECORDED/);
 
     /* Active incident must NOT be masked behind unavailable/NO SIGNAL when sensors go stale. */
     assert.equal(dexMoodForState(store.getRoomState(45000), true), "room_incident");
@@ -183,6 +183,11 @@ test("clean-host install, secrets exclusion, second-device extension, replay/out
 
     const srv1 = await listenLocal(installedServerMod.createAdapterServer({ store }));
     try {
+      for (const page of ["overview", "storyboard", "codelab", "qnx-tech", "fault-matrix"]) {
+        const response = await fetch(`${srv1.base}/${page}.html`);
+        assert.equal(response.status, 200, page);
+        assert.match(await response.text(), /class="hub-nav"/);
+      }
       for (const msg of [manifestMsg, officeObs, kitchenObs]) {
         assert.equal((await (await postJson(`${srv1.base}/ingest?now_mono_ms=16000`, msg)).json()).status, "accepted");
       }
@@ -212,4 +217,18 @@ test("clean-host install, secrets exclusion, second-device extension, replay/out
   } finally {
     fs.rmSync(hostRoot, { recursive: true, force: true });
   }
+});
+
+test("missing, stale or Buoy-only data never proves the office rule input is nominal", () => {
+  const buoy = { entity_id: "buoy.office", freshness: "fresh", readings: { temp_c: 22 } };
+  const dht = { entity_id: "room.office.dht11", freshness: "unavailable" };
+  for (const indoor_sensors of [[], [buoy], [dht], [buoy, dht]]) {
+    const vm = buildViewModel({ connected: true, state: { indoor_sensors } });
+    assert.equal(vm.mood, "unavailable");
+    assert.match(vm.incident.stateLabel, /UNKNOWN/);
+    assert.doesNotMatch(renderFlowchartSvg(vm), /NOMINAL|WATCHING SENSORS|SYNCED|IDLE \/\/ READY/);
+    assert.doesNotMatch(renderSummaryRibbon(vm), /22°C|NORMAL/);
+  }
+  const vm = buildViewModel({ connected: false, state: { indoor_sensors: [buoy] } });
+  assert.doesNotMatch(renderFlowchartSvg(vm) + renderSummaryRibbon(vm), /LOCAL OK|BUFFERING ON|QUEUED ON|NOMINAL|SYNCED/);
 });

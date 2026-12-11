@@ -1,0 +1,211 @@
+{
+  "generated_utc": "2026-12-11T22:36:17Z",
+  "post_load_threads": [
+    "pid tid name                         prio STATE          Blocked                     ",
+    " 2912285   1 on/build/clawx_daemon_x86_64  14r RECEIVE        1                           ",
+    " 2912285   2 on/build/clawx_daemon_x86_64   9r CONDVAR        (0x50f85b919c)              ",
+    " 2912285   3 on/build/clawx_daemon_x86_64  10r CONDVAR        (0x50f85bb1b0)              ",
+    " 2912285   4 on/build/clawx_daemon_x86_64  10r SIGWAITINFO"
+  ],
+  "target": {
+    "uname": "QNX qnxqemu 8.0.0 2026/06/05-16:26:03EDT x86pc x86_64",
+    "cpu_info": "CPU:X86_64 Release:8.0.0  FreeMem:3812MB/4095MB BootTime:Dec 11 22:10:37 UTC 2026",
+    "filesystem": "/dev/hd0t179 on /data type qnx6",
+    "target_caveat": "QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT",
+    "wireless_caveat": "LOCAL_WIFI_UDP_IS_BEST_EFFORT_NOT_HARD_REAL_TIME",
+    "zero_llm_calls_on_rule_path": true
+  },
+  "pidin_threads": [
+    "pid tid name                         prio STATE          Blocked                     ",
+    " 2912285   1 on/build/clawx_daemon_x86_64  14r RECEIVE        1                           ",
+    " 2912285   2 on/build/clawx_daemon_x86_64   9r CONDVAR        (0x50f85b919c)              ",
+    " 2912285   3 on/build/clawx_daemon_x86_64  10r CONDVAR        (0x50f85bb1b0)              ",
+    " 2912285   4 on/build/clawx_daemon_x86_64  10r SIGWAITINFO"
+  ],
+  "stage_latencies": {
+    "stage1_detection_and_rule_eval": {
+      "samples": 125,
+      "clock": "CLOCK_MONOTONIC",
+      "unit": "us",
+      "budget_us": 10000.0,
+      "budget_misses": 0,
+      "min_us": 89.8,
+      "p50_us": 327.5,
+      "p95_us": 3258.5,
+      "p99_us": 3665.0,
+      "max_us": 4107.7,
+      "mean_us": 1031.2
+    },
+    "stage2_local_buoy_udp_fanout": {
+      "samples": 15,
+      "clock": "CLOCK_MONOTONIC",
+      "unit": "us",
+      "budget_us": 15000.0,
+      "budget_misses": 0,
+      "min_us": 395.1,
+      "p50_us": 479.4,
+      "p95_us": 588.4,
+      "p99_us": 588.4,
+      "max_us": 588.4,
+      "mean_us": 478.8
+    },
+    "stage3_buoy_ack_to_sync_ack_fanout": {
+      "samples": 15,
+      "clock": "CLOCK_MONOTONIC",
+      "unit": "us",
+      "budget_us": 15000.0,
+      "budget_misses": 0,
+      "min_us": 139.4,
+      "p50_us": 191.1,
+      "p95_us": 335.2,
+      "p99_us": 335.2,
+      "max_us": 335.2,
+      "mean_us": 198.5
+    },
+    "stage4_outbox_qnx6_sync_and_http_ingest": {
+      "samples": 15,
+      "clock": "CLOCK_MONOTONIC",
+      "unit": "us",
+      "budget_us": 50000.0,
+      "budget_misses": 0,
+      "min_us": 25859.5,
+      "p50_us": 28662.2,
+      "p95_us": 35762.7,
+      "p99_us": 35762.7,
+      "max_us": 35762.7,
+      "mean_us": 29286.3
+    }
+  },
+  "scenarios": [
+    {
+      "id": "1_cpu_and_qnx6_io_load",
+      "name": "CPU + qnx6 fsync I/O contention (2 worker threads, 50 signed observations)",
+      "passed": true,
+      "samples": 50,
+      "daemon_eval_max_us": 37,
+      "client_write_latency": {
+        "samples": 50,
+        "clock": "CLOCK_MONOTONIC",
+        "unit": "us",
+        "budget_us": 10000.0,
+        "budget_misses": 0,
+        "min_us": 122.5,
+        "p50_us": 1674.8,
+        "p95_us": 3552.5,
+        "p99_us": 4107.7,
+        "max_us": 4107.7,
+        "mean_us": 1765.9
+      },
+      "zero_llm_calls": true
+    },
+    {
+      "id": "2_stalled_outdoor_weather_fetch",
+      "name": "Stalled outdoor weather HTTP fetch (3.0s hung socket) while 20 indoor observations evaluate",
+      "passed": true,
+      "samples": 20,
+      "stalled_during_entire_batch": true,
+      "daemon_eval_max_us": 37,
+      "client_write_latency": {
+        "samples": 20,
+        "clock": "CLOCK_MONOTONIC",
+        "unit": "us",
+        "budget_us": 10000.0,
+        "budget_misses": 0,
+        "min_us": 156.3,
+        "p50_us": 1097.8,
+        "p95_us": 3190.0,
+        "p99_us": 3652.5,
+        "max_us": 3652.5,
+        "mean_us": 1541.9
+      },
+      "zero_llm_calls": true
+    },
+    {
+      "id": "3_adapter_crash_and_reconnect",
+      "name": "OpenClaw adapter HTTP 503 outage & live reconnect state_snapshot + obsolete-urgent suppression",
+      "local_alert_and_ack_during_http_stall": true,
+      "local_probe_elapsed_ms": 0.949,
+      "passed": true,
+      "samples": 10,
+      "live_503_observed": true,
+      "live_reconnect_snapshot_received": true,
+      "outage_event_id": 17,
+      "client_write_during_outage": {
+        "samples": 10,
+        "clock": "CLOCK_MONOTONIC",
+        "unit": "us",
+        "budget_us": 10000.0,
+        "budget_misses": 0,
+        "min_us": 100.7,
+        "p50_us": 131.6,
+        "p95_us": 1064.4,
+        "p99_us": 1064.4,
+        "max_us": 1064.4,
+        "mean_us": 239.4
+      },
+      "qnx6_outbox_fault_suites": "qnx/outbox: all 4 durable outbox & reconciliation test suites passed"
+    },
+    {
+      "id": "4_wan_loss_isolation",
+      "name": "WAN loss on outdoor weather fetch (connection refused -> signed quality=unavailable UDP frame ingested by daemon)",
+      "passed": true,
+      "wan_fallback_elapsed_ms": 248.8,
+      "eval_count_delta": 1,
+      "weather_stderr": "[clawx-weather][INFO] entity=outdoor.halifax.downtown seq=1 quality=unavailable temp_c=n/a age_ms=0 bytes=570",
+      "daemon_state_after_wan_loss": "normal"
+    },
+    {
+      "id": "5_device_lan_loss_bounded_retry",
+      "name": "Local LAN light actuator unreachable (bounded timeout + 1 retry -> signed rejected command_receipt)",
+      "passed": true,
+      "elapsed_ms": 125.4,
+      "receipt_stage": "rejected",
+      "receipt_reason": "bridge_unreachable"
+    },
+    {
+      "id": "6_sensor_silence_and_reconnect",
+      "name": "Indoor sensor silence past TTL -> state=unavailable (no false cooling) -> reconnect -> state=normal",
+      "passed": true,
+      "trace_lines": [
+        "[clawx-ingress][INFO] event_id=0 listening udp=127.0.0.1:15512 peer=sensor.office.dht11 entity=room.office.dht11 key_id=indoor-office",
+        "[clawx-ingress][INFO] event_id=0 obs boot=esp-silence-1 seq=1 temp_mc=25100 hum_mpct=41500 state=normal",
+        "[clawx-ingress][WARN] event_id=0 action=4 state=unavailable rev=0 drop=0",
+        "[clawx-ingress][INFO] event_id=0 obs boot=esp-silence-1 seq=2 temp_mc=25100 hum_mpct=41500 state=normal",
+        "[clawx-ingress][INFO] event_id=0 action=3 state=normal rev=0 drop=0"
+      ]
+    },
+    {
+      "id": "7_daemon_qnx6_restart_and_selftest",
+      "name": "Live daemon kill/restart qnx6 state.bin recovery + /dev/clawx overload burst (36 outdoor + 1 indoor) & CLOCK_MONOTONIC timer escalation",
+      "passed": true,
+      "restored_state_from_qnx6": {
+        "state": "warning_1",
+        "classification": "unknown",
+        "event_id": 18,
+        "revision": 1,
+        "acked": false,
+        "eval_count": 0,
+        "eval_max_us": 0,
+        "dropped_inbound": 0,
+        "dropped_outbound": 0,
+        "stale_pulse_drops": 0,
+        "personality_accepted": 0,
+        "personality_rejected": 0
+      },
+      "selftest_output": [
+        "os=QNX 8.0.0 2026/06/05-16:26:03EDT x86pc",
+        "resmgr_path=/dev/clawx",
+        "final_state=warning_1_escalated",
+        "final_classification=room_incident",
+        "eval_count=33",
+        "eval_max_us=195",
+        "timer_fires=1",
+        "dropped_inbound=5",
+        "target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT",
+        "OK: QNX 8.0 /dev/clawx IPC rule daemon selftest passed"
+      ]
+    }
+  ],
+  "all_passed": true,
+  "all_within_budgets": true
+}

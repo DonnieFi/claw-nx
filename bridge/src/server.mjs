@@ -11,7 +11,8 @@ import { createTools } from "./tools.mjs";
 const MAX_BODY_BYTES = 8192;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONSOLE_DIR = fs.realpathSync(path.resolve(HERE, "../console"));
-const DOCS_DIR = path.resolve(HERE, "../../docs");
+const BUNDLED_DOCS = path.resolve(HERE, "../hub-docs");
+const DOCS_DIR = fs.existsSync(BUNDLED_DOCS) ? BUNDLED_DOCS : path.resolve(HERE, "../../docs");
 
 const HUB_TABS = [
   { href: "/console/", label: "1. Logic Flowchart Console (Live)" },

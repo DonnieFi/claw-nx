@@ -446,6 +446,19 @@ body::after {
   margin-bottom: 0.45rem;
 }
 
+.incident-headline > .pill:first-child,
+#incident-kpis > .kv:first-child .kv-value {
+  font-size: clamp(1rem, 1.35vw, 1.4rem);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#incident-kpis > .kv:first-child {
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+
 .kv-list {
   display: flex;
   flex-direction: column;

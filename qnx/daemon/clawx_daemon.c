@@ -39,7 +39,7 @@
 #define CLAWX_SLOG_NET         20U
 #define CLAWX_SLOG_IO          30U
 
-/* Priority separation: rule/timer thread > network ingress > disk/HTTP I/O worker. */
+/* Priority separation: rule/timer thread > LAN ingress and fanout > disk/HTTP I/O worker. */
 #define CLAWX_PRIO_RULE        14
 #define CLAWX_PRIO_NET         10
 #define CLAWX_PRIO_IO          9
@@ -122,6 +122,9 @@ typedef struct {
     pthread_cond_t         outq_cv;
     outbound_job_t         outq[CLAWX_OUTQ_CAP];
     size_t                 outq_count;
+    pthread_cond_t         local_cv;
+    outbound_job_t         local_q[CLAWX_OUTQ_CAP];
+    size_t                 local_count;
     telemetry_item_t       telem_q[CLAWX_TELEM_CAP];
     size_t                 telem_count;
     uint32_t               dropped_outbound;
@@ -378,27 +381,37 @@ static void publish_engine_snapshot(daemon_ctx_t *ctx, bool request_sync) {
     pthread_mutex_unlock(&ctx->outq_mu);
 }
 
-static void enqueue_outbound_job(daemon_ctx_t *ctx, const clawx_action_t *act, uint64_t now_ms, const char *utc) {
-    pthread_mutex_lock(&ctx->outq_mu);
-    if (ctx->outq_count >= CLAWX_OUTQ_CAP) {
+/* Caller holds outq_mu. Neither consumer holds it across any I/O. */
+static void push_job(daemon_ctx_t *ctx, outbound_job_t *queue, size_t *count, const outbound_job_t *job) {
+    if (*count == CLAWX_OUTQ_CAP) {
         size_t victim = 0;
-        size_t i;
-        for (i = 0; i < ctx->outq_count; ++i) {
-            if (!ctx->outq[i].action.urgent) {
-                victim = i;
-                break;
-            }
+        while (victim < *count && queue[victim].action.urgent) {
+            ++victim;
         }
-        if (victim + 1 < ctx->outq_count) {
-            memmove(&ctx->outq[victim], &ctx->outq[victim + 1], (ctx->outq_count - victim - 1) * sizeof(ctx->outq[0]));
-        }
-        ctx->outq_count--;
         ctx->dropped_outbound++;
+        if (victim == *count) {
+            if (!job->action.urgent) {
+                return;
+            }
+            victim = 0;
+        }
+        --*count;
+        if (victim < *count) {
+            memmove(queue + victim, queue + victim + 1, (*count - victim) * sizeof(*queue));
+        }
     }
-    ctx->outq[ctx->outq_count].action = *act;
-    ctx->outq[ctx->outq_count].now_ms = now_ms;
-    snprintf(ctx->outq[ctx->outq_count].utc_iso, sizeof(ctx->outq[0].utc_iso), "%s", utc);
-    ctx->outq_count++;
+    queue[(*count)++] = *job;
+}
+
+static void enqueue_outbound_job(daemon_ctx_t *ctx, const clawx_action_t *act, uint64_t now_ms, const char *utc) {
+    outbound_job_t job = { .action = *act, .now_ms = now_ms };
+    snprintf(job.utc_iso, sizeof(job.utc_iso), "%s", utc);
+    pthread_mutex_lock(&ctx->outq_mu);
+    if (ctx->buoy_fd >= 0 && ctx->buoy_hub.buoy_count && clawx_is_buoy_action(act->kind)) {
+        push_job(ctx, ctx->local_q, &ctx->local_count, &job);
+        pthread_cond_signal(&ctx->local_cv);
+    }
+    push_job(ctx, ctx->outq, &ctx->outq_count, &job);
     ctx->eng_snapshot = ctx->eng;
     ctx->snap_timer_fires = ctx->timer_fires;
     ctx->need_disk_sync = true;
@@ -863,7 +876,34 @@ static void *net_ingress_thread(void *arg) {
     return NULL;
 }
 
-/* Lowest-priority I/O worker: executes Buoy UDP fanout, local light HTTP, disk fsync, adapter push. */
+/* A slow upstream POST or qnx6 fsync must never serialize local UDP. */
+static void *local_fanout_thread(void *arg) {
+    daemon_ctx_t *ctx = (daemon_ctx_t *)arg;
+    outbound_job_t batch[CLAWX_OUTQ_CAP];
+    try_set_thread_prio(ctx, CLAWX_PRIO_NET, "local_fanout");
+    for (;;) {
+        size_t i, n;
+        pthread_mutex_lock(&ctx->outq_mu);
+        while (!ctx->local_count && !is_stopped(ctx)) {
+            pthread_cond_wait(&ctx->local_cv, &ctx->outq_mu);
+        }
+        n = ctx->local_count;
+        memcpy(batch, ctx->local_q, n * sizeof(batch[0]));
+        ctx->local_count = 0;
+        pthread_mutex_unlock(&ctx->outq_mu);
+        if (!n) {
+            return NULL;
+        }
+        for (i = 0; i < n; ++i) {
+            clawx_output_t single = { .count = 1 };
+            single.items[0] = batch[i].action;
+            (void)clawx_buoy_dispatch_actions(ctx->buoy_fd, &ctx->buoy_hub, &single,
+                                               batch[i].now_ms, batch[i].utc_iso);
+        }
+    }
+}
+
+/* Lowest-priority worker: optional light HTTP, disk sync and adapter push. */
 static void *io_worker_thread(void *arg) {
     daemon_ctx_t *ctx = (daemon_ctx_t *)arg;
 
@@ -914,15 +954,7 @@ static void *io_worker_thread(void *arg) {
         }
 
         for (i = 0; i < n; ++i) {
-            clawx_output_t single;
             uint32_t wire_rev = (batch[i].action.revision > 0) ? batch[i].action.revision : 1U;
-            memset(&single, 0, sizeof(single));
-            single.items[0] = batch[i].action;
-            single.count = 1;
-
-            if (ctx->buoy_fd >= 0 && ctx->buoy_hub.buoy_count > 0) {
-                (void)clawx_buoy_dispatch_actions(ctx->buoy_fd, &ctx->buoy_hub, &single, batch[i].now_ms, batch[i].utc_iso);
-            }
             if (batch[i].action.kind == CLAWX_ACT_BUOY_ALERT ||
                 batch[i].action.kind == CLAWX_ACT_BUOY_ACK_SYNC ||
                 batch[i].action.kind == CLAWX_ACT_BUOY_CLEAR ||
@@ -1101,7 +1133,7 @@ int main(int argc, char **argv) {
     dispatch_context_t *ctp;
     struct sigaction sa;
     struct utsname uts;
-    pthread_t net_tid, io_tid, self_tid;
+    pthread_t net_tid, io_tid, self_tid, local_tid;
     const char *state_dir = CLAWX_DEFAULT_STATEDIR;
     const char *boot_id_arg = getenv("CLAWX_BOOT_ID");
     const char *bind_ip = "0.0.0.0";
@@ -1127,6 +1159,9 @@ int main(int argc, char **argv) {
     (void)init_pi_mutex(&ctx->inbox_mu);
     (void)init_pi_mutex(&ctx->outq_mu);
     (void)init_mono_cond(&ctx->outq_cv);
+    if (init_mono_cond(&ctx->local_cv) != 0) {
+        return 1;
+    }
     clawx_light_state_init(&ctx->light_st);
 
     /* Default peer/key identities (secrets loaded exclusively from environment variables). */
@@ -1344,7 +1379,8 @@ int main(int argc, char **argv) {
     }
     ctx->eng_snapshot = ctx->eng;
 
-    chid = ChannelCreate(_NTO_CHF_UNBLOCK | _NTO_CHF_DISCONNECT);
+    /* Keep rule dispatch at its configured priority even after low-priority client IPC. */
+    chid = ChannelCreate(_NTO_CHF_FIXED_PRIORITY | _NTO_CHF_UNBLOCK | _NTO_CHF_DISCONNECT);
     if (chid == -1) {
         perror("ChannelCreate");
         return 1;
@@ -1414,6 +1450,10 @@ int main(int argc, char **argv) {
             return 1;
         }
     } else {
+        if (pthread_create(&local_tid, NULL, local_fanout_thread, ctx) != 0) {
+            perror("pthread_create(local_fanout)");
+            return 1;
+        }
         if (pthread_create(&net_tid, NULL, net_ingress_thread, ctx) != 0) {
             perror("pthread_create(net_ingress)");
             return 1;
@@ -1439,6 +1479,7 @@ int main(int argc, char **argv) {
 
     request_stop(ctx);
     pthread_mutex_lock(&ctx->outq_mu);
+    pthread_cond_signal(&ctx->local_cv);
     pthread_cond_signal(&ctx->outq_cv);
     pthread_mutex_unlock(&ctx->outq_mu);
 
@@ -1446,6 +1487,7 @@ int main(int argc, char **argv) {
         (void)pthread_join(self_tid, NULL);
     } else {
         (void)pthread_join(net_tid, NULL);
+        (void)pthread_join(local_tid, NULL);
     }
     (void)pthread_join(io_tid, NULL);
 

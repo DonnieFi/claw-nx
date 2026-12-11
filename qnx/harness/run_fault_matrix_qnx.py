@@ -30,19 +30,20 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-BASE = Path("/data/home/qnxuser/clawx")
+BASE = Path(__file__).resolve().parents[1]
 DAEMON_BIN = BASE / "daemon/build/clawx_daemon_x86_64"
 INGRESS_BIN = BASE / "ingress/build/clawx_sensor_ingress_x86_64"
 BUOY_BIN = BASE / "buoy/build/clawx_buoy_coord_x86_64"
 LIGHT_BIN = BASE / "light/build/clawx_light_adapter_x86_64"
 OUTBOX_TEST_BIN = BASE / "outbox/build/test_outbox_x86_64"
-WEATHER_PY = BASE / "weather_ingress.py"
-WORK_DIR = BASE / "fault_matrix_work"
+WEATHER_PY = BASE / "weather_ingress/weather_ingress.py"
+
 
 INDOOR_SECRET = "fault-matrix-qnx-indoor-secret-key"
 OUTDOOR_SECRET = "fault-matrix-qnx-outdoor-secret-key"
@@ -181,14 +182,11 @@ def daemon_env() -> dict[str, str]:
     return env
 
 
-def stop_daemons() -> None:
-    for name in ("clawx_daemon_x86_64", "clawx_sensor_ingress_x86_64"):
-        subprocess.run(
-            ["sudo", "slay", "-f", name],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+def stop_daemon(proc: subprocess.Popen[bytes]) -> None:
+    # Signal only our sudo child; sudo forwards TERM to the command.
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait(timeout=3)
 
 
 def read_dev_clawx() -> dict[str, Any]:
@@ -207,11 +205,10 @@ def write_dev_clawx(frame: bytes) -> float:
 
 
 def main() -> int:
-    stop_daemons()
-    subprocess.run(["sudo", "rm", "-rf", str(WORK_DIR)], check=True)
-    subprocess.run(["sudo", "mkdir", "-p", str(WORK_DIR)], check=True)
-    subprocess.run(["sudo", "chown", "-R", "qnxuser:qnxuser", str(WORK_DIR)], check=True)
-    subprocess.run(["sudo", "chmod", "0777", str(WORK_DIR)], check=True)
+    if Path("/dev/clawx").exists():
+        raise SystemExit("Refusing to run alongside an existing /dev/clawx")
+    work_dir = Path(tempfile.mkdtemp(prefix="matrix-", dir=BASE))
+    print(f"Matrix evidence: {work_dir}", file=sys.stderr)
 
     uname_out = subprocess.check_output(["uname", "-a"], text=True).strip()
     pidin_info = subprocess.check_output(["pidin", "info"], text=True).strip().splitlines()[0]
@@ -261,6 +258,11 @@ def main() -> int:
     adapter_online = True
     adapter_503_count = 0
 
+    hold_ingest = threading.Event()
+    ingest_blocked = threading.Event()
+    release_ingest = threading.Event()
+    hold_expired = threading.Event()
+
     class _MockAdapterHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -270,6 +272,10 @@ def main() -> int:
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
             t_rx = mono_ns()
+            if self.path == "/ingest" and hold_ingest.is_set():
+                ingest_blocked.set()
+                if not release_ingest.wait(timeout=0.25):
+                    hold_expired.set()
             if self.path == "/ingest" and not adapter_online:
                 with http_cv:
                     adapter_503_count += 1
@@ -325,13 +331,14 @@ def main() -> int:
 
     threading.Thread(target=accept_stalled, daemon=True).start()
 
-    state_dir = WORK_DIR / "daemon_state"
+    state_dir = work_dir / "daemon_state"
     state_dir.mkdir(parents=True, exist_ok=True)
     env = daemon_env()
 
     def start_daemon(boot_id: str, extra_args: list[str] | None = None) -> subprocess.Popen[bytes]:
         cmd = [
-            "sudo", "-E", str(DAEMON_BIN),
+            "sudo", "-n", "-E", str(DAEMON_BIN),
+            "--bind-ip", "127.0.0.1",
             "--state-dir", str(state_dir),
             "--boot-id", boot_id,
             "--sensor-port", "15510",
@@ -351,8 +358,19 @@ def main() -> int:
         if extra_args:
             cmd.extend(extra_args)
         p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        time.sleep(0.5)
-        subprocess.run(["sudo", "chmod", "0666", "/dev/clawx"], check=True)
+        try:
+            for _ in range(50):
+                if p.poll() is not None:
+                    raise RuntimeError(p.communicate()[1].decode(errors="replace"))
+                if Path("/dev/clawx").exists():
+                    break
+                time.sleep(0.05)
+            else:
+                raise TimeoutError("daemon did not attach /dev/clawx")
+            subprocess.run(["sudo", "-n", "chown", str(os.getuid()), "/dev/clawx"], check=True)
+        except BaseException:
+            stop_daemon(p)
+            raise
         return p
 
     detection_write_us: list[float] = []
@@ -373,7 +391,7 @@ def main() -> int:
         load_stop = False
 
         def cpu_and_disk_load(worker_idx: int) -> None:
-            scratch = WORK_DIR / f"io_churn_{worker_idx}.bin"
+            scratch = work_dir / f"io_churn_{worker_idx}.bin"
             payload = os.urandom(32768)
             h = b"clawx"
             while not load_stop:
@@ -462,7 +480,7 @@ def main() -> int:
             st_w1 = read_dev_clawx()
             ev_id = st_w1["event_id"]
 
-            # Measure real Stage 2: daemon rule_dispatch -> io_worker -> Buoy UDP display_alert packet on :15520
+            # Measure real Stage 2: daemon rule_dispatch -> local_fanout -> Buoy UDP display_alert packet on :15520
             got_alert = wait_for_buoy_action(b_idx, "display_alert", ev_id, timeout_s=2.0)
             assert got_alert is not None, f"missing Buoy display_alert for event_id={ev_id}"
             t_alert_rx, _ = got_alert
@@ -501,7 +519,35 @@ def main() -> int:
             seq_counter += 1
             detection_write_us.append(dt_rec)
             assert read_dev_clawx()["state"] == "normal"
-        ack_tx.close()
+        # Prove that an in-flight HTTP request cannot serialize local alert and ACK.
+        hold_ingest.set()
+        write_dev_clawx(build_indoor_obs(seq_counter, 24.0))
+        seq_counter += 1
+        if not ingest_blocked.wait(timeout=2):
+            raise RuntimeError("mock adapter did not receive telemetry")
+        try:
+            with buoy_cv:
+                start_idx = len(buoy_rx)
+            started = time.monotonic()
+            write_dev_clawx(build_indoor_obs(seq_counter, 28.5))
+            seq_counter += 1
+            warning = read_dev_clawx()
+            event = warning["event_id"]
+            alert = wait_for_buoy_action(start_idx, "display_alert", event, timeout_s=0.1)
+            sync = None
+            if alert:
+                ack = build_buoy_ack(ack_seq + 1, event_id=event, revision=warning["revision"], boot_id=buoy_boot)
+                ack_tx.sendto(ack, ("127.0.0.1", 15511))
+                sync = wait_for_buoy_action(start_idx, "sync_ack", event, timeout_s=0.1)
+            local_ms = (time.monotonic() - started) * 1000
+            local_ok = bool(alert and sync and read_dev_clawx()["acked"] and local_ms < 200
+                            and not hold_expired.is_set())
+        finally:
+            hold_ingest.clear()
+            release_ingest.set()
+            ack_tx.close()
+        write_dev_clawx(build_indoor_obs(seq_counter, 24.0))
+        seq_counter += 1
 
         # ------------------------------------------------------------------
         # Scenario 4: OpenClaw Adapter Crash (HTTP 503) & Reconnect state_snapshot
@@ -541,13 +587,15 @@ def main() -> int:
         )
         outbox_rc = subprocess.run(
             [str(OUTBOX_TEST_BIN)],
-            env={**env, "TMPDIR": str(WORK_DIR)},
+            env={**env, "TMPDIR": str(work_dir)},
             capture_output=True, text=True, check=True,
         )
         scenarios.append({
             "id": "3_adapter_crash_and_reconnect",
             "name": "OpenClaw adapter HTTP 503 outage & live reconnect state_snapshot + obsolete-urgent suppression",
-            "passed": saw_live_503 and got_reconn_snap is not None and outbox_rc.returncode == 0,
+            "local_alert_and_ack_during_http_stall": local_ok,
+            "local_probe_elapsed_ms": round(local_ms, 3),
+            "passed": local_ok and saw_live_503 and got_reconn_snap is not None and outbox_rc.returncode == 0,
             "samples": 10,
             "live_503_observed": saw_live_503,
             "live_reconnect_snapshot_received": got_reconn_snap is not None,
@@ -625,9 +673,11 @@ def main() -> int:
         write_dev_clawx(build_indoor_obs(seq_counter, 28.6))
         seq_counter += 1
         st_before_kill = read_dev_clawx()
+        post_load_threads = subprocess.check_output(
+            ["sudo", "pidin", "-p", "clawx_daemon_x86_64"], text=True
+        ).strip().splitlines()
         time.sleep(0.3)
-        stop_daemons()
-        p.wait(timeout=3)
+        stop_daemon(p)
 
         p = start_daemon("qnx-matrix-boot-2")
         st_after_restart = read_dev_clawx()
@@ -635,14 +685,13 @@ def main() -> int:
             st_after_restart["state"] == "warning_1"
             and st_after_restart["event_id"] == st_before_kill["event_id"]
         )
-        stop_daemons()
-        p.wait(timeout=3)
+        stop_daemon(p)
 
         # Sensor silence past TTL -> unavailable -> reconnect recovery
         ing_p = subprocess.Popen(
             [
                 str(INGRESS_BIN),
-                "--port", "15512",
+                "--bind", "127.0.0.1", "--port", "15512",
                 "--peer", "sensor.office.dht11",
                 "--entity", "room.office.dht11",
                 "--key-id", "indoor-office",
@@ -684,12 +733,13 @@ def main() -> int:
 
     finally:
         buoy_stop = True
-        stop_daemons()
+        stop_daemon(p)
         adapter_srv.shutdown()
         stall_srv.close()
 
     report = {
         "generated_utc": utc_iso(),
+        "post_load_threads": post_load_threads,
         "target": {
             "uname": uname_out,
             "cpu_info": pidin_info,
@@ -708,6 +758,10 @@ def main() -> int:
         "scenarios": scenarios,
         "all_passed": all(s["passed"] for s in scenarios),
     }
+    # A functional pass is not a latency guarantee. Expose both independently.
+    report["all_within_budgets"] = all(
+        stage["budget_misses"] == 0 for stage in report["stage_latencies"].values()
+    )
     print(json.dumps(report, indent=2))
     return 0 if report["all_passed"] else 1
 

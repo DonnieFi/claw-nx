@@ -1,18 +1,16 @@
 #pragma once
+// Copy to examples/esp32-node/private_buoy_config.h in the prepared tree.
+// Replace the documentation address and set two distinct shared secrets.
+// Empty secrets disable the LAN overlay. Never distribute a configured image.
+#define BUOY_QNX_IP "192.0.2.10"
+#define BUOY_QNX_PORT 41235
+#define BUOY_LOCAL_PORT 41236
 
-// Copy these overrides into /mnt/adata/opt/trap/firmware/esp-openclaw-node/examples/esp32-node/private_buoy_config.h
-// (gitignored in the Claw Buoy repo). Never commit real HMAC secrets.
+#define BUOY_QNX_PEER_ID "buoy.office.1"
+#define BUOY_QNX_ENTITY_ID "buoy.office"
+#define BUOY_QNX_KEY_ID "buoy-office"
+#define BUOY_QNX_HMAC_SECRET ""
 
-#define BUOY_QNX_TARGET_IP        "192.168.122.158"
-#define BUOY_QNX_COORD_PORT       41235
-#define BUOY_QNX_INGRESS_PORT     41234
-#define BUOY_QNX_LISTEN_PORT      41236
-
-#define BUOY_QNX_PEER_ID          "qnx.orchestrator"
-#define BUOY_QNX_KEY_ID           "qnx-orchestrator"
-#define BUOY_QNX_HMAC_SECRET      "replace-with-qnx-orchestrator-hmac-secret"
-
-#define BUOY_LOCAL_PEER_ID        "buoy.office.1"
-#define BUOY_LOCAL_ENTITY_ID      "buoy.office"
-#define BUOY_LOCAL_KEY_ID         "buoy-office"
-#define BUOY_LOCAL_HMAC_SECRET    "replace-with-buoy-office-hmac-secret"
+#define BUOY_QNX_ORCH_PEER_ID "qnx.orchestrator"
+#define BUOY_QNX_ORCH_KEY_ID "qnx-orchestrator"
+#define BUOY_QNX_ORCH_HMAC_SECRET ""

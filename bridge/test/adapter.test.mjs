@@ -143,12 +143,16 @@ test("HTTP validation, adapter outage, SQLite restart, and snapshot reconciliati
 
     const clearSnap = loadFixture("snapshot_reconnect.json");
     clearSnap.snapshot_seq = 5;
+    clearSnap.outdoor_context.status = "stale";
     clearSnap.captured_mono_ms = 60000;
     clearSnap.active_incident = { event_id: 0, revision: 1, state: "normal", classification: "none", acked: false };
     await postJson(`${srv2.base}/ingest?now_mono_ms=60000`, signMessage(clearSnap, KEYRING));
     const cleared = await (await fetch(`${srv2.base}/api/state?now_mono_ms=60000`)).json();
     assert.equal(cleared.active_incident, null);
     assert.equal(cleared.heat_classification, "none");
+    const snapshots = store2.getEventHistory({ kind: "state_snapshot" });
+    assert.match(snapshots.at(-2).summary, /warning_1, acked=true, outdoor at capture=fresh 11\.2 °C/);
+    assert.match(snapshots.at(-1).summary, /normal, outdoor at capture=stale$/);
   } finally {
     await srv2.close();
     store2.close();
@@ -249,5 +253,20 @@ test("OpenClaw plugin lifecycle (direct, discovery, full registerService, AgentT
     assert.equal(await resolveOpenClawSendDurableMessageBatch(["/nonexistent/openclaw.mjs"]), null);
   } finally {
     fs.rmSync(fakeRoot, { recursive: true, force: true });
+  }
+});
+
+test("limited history and explanations keep the latest ingest window in order", () => {
+  const store = new AdapterStore({ keyring: KEYRING });
+  try {
+    store.ingest(loadFixture("obs_esp8266_room.json"), 10050);
+    store.ingest(loadFixture("obs_outdoor_fresh.json"), 12050);
+    store.ingest(loadFixture("cmd_buoy_warning1.json"), 25005);
+    const events = store.getEventHistory();
+    assert.ok(events.length >= 3);
+    assert.deepEqual(store.explainRoom(30000, 2).timeline, events.slice(-2));
+    assert.deepEqual(store.getEventHistory({ kind: "sensor_observation", limit: 1 }), events.slice(1, 2));
+  } finally {
+    store.close();
   }
 });

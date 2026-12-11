@@ -1,0 +1,1174 @@
+diff --git a/firmware/esp-openclaw-node/SNAPSHOT.md b/firmware/esp-openclaw-node/SNAPSHOT.md
+index 81b201d..add3e6c 100644
+--- a/firmware/esp-openclaw-node/SNAPSHOT.md
++++ b/firmware/esp-openclaw-node/SNAPSHOT.md
+@@ -4,6 +4,18 @@ Firmware-focused snapshot of [openclaw/esp-openclaw-node](https://github.com/ope
+
+ Included directories: `components/esp-openclaw-node`, `components/esp-openclaw-node-provisioning`, `examples/esp32-node`, the upstream `certificates/` trusted-root bundle, and the `scripts/idf_srp_salt.py` / `patches/esp-idf/security2-srp-salt-width.patch` pair referenced by the ESP32-S3 Security2 build guard. Build caches, managed components and generated `sdkconfig` files are not included; `dependencies.lock` records the resolved component versions.
+
++## Targeted receive and reconnect backports (2026-12-09)
++
++Backported [#256](https://github.com/openclaw/esp-openclaw-node/pull/256)
++(`fa79b3037db5c3783ccf6d518660f2642b37ab61`) and
++[#274](https://github.com/openclaw/esp-openclaw-node/pull/274)
++(`98e1379bc09dd7b9d3c9b071c862d21df7f319c1`) with their host regressions.
++The rest of the snapshot stays at the baseline above. The receiver now reports
++allocation failures accurately and preserves terminal events under worker-queue
++pressure. Neither backport reduces the buffer needed to assemble a message.
++The Buoy app separately requests a compact welcome message from compatible
++Gateways; see the [upgrade notes](../../docs/openclaw-integration.md#compact-gateway-handshake).
++
+ ## Upstream refresh (2026-11-07)
+
+ Imported all changes affecting the included node/provisioning/example sources
+diff --git a/firmware/esp-openclaw-node/components/esp-openclaw-node/CMakeLists.txt b/firmware/esp-openclaw-node/components/esp-openclaw-node/CMakeLists.txt
+index 27bc193..d349229 100644
+--- a/firmware/esp-openclaw-node/components/esp-openclaw-node/CMakeLists.txt
++++ b/firmware/esp-openclaw-node/components/esp-openclaw-node/CMakeLists.txt
+@@ -11,6 +11,7 @@ set(esp_openclaw_node_component_args
+         "src/esp_openclaw_node_runtime.c"
+     INCLUDE_DIRS "include"
+     PRIV_INCLUDE_DIRS "private_include"
++    PRIV_REQUIRES heap
+     REQUIRES
+         espressif__cjson
+         esp_app_format
+diff --git a/firmware/esp-openclaw-node/components/esp-openclaw-node/private_include/esp_openclaw_node_internal.h b/firmware/esp-openclaw-node/components/esp-openclaw-node/private_include/esp_openclaw_node_internal.h
+index ba198d1..c7c018b 100644
+--- a/firmware/esp-openclaw-node/components/esp-openclaw-node/private_include/esp_openclaw_node_internal.h
++++ b/firmware/esp-openclaw-node/components/esp-openclaw-node/private_include/esp_openclaw_node_internal.h
+@@ -180,6 +180,10 @@ struct esp_openclaw_node {
+     uint32_t next_transport_id;
+     uint32_t active_transport_id;
+     uint32_t fatal_transport_id;
++    uint32_t disconnected_transport_id;
++    esp_err_t disconnected_transport_err;
++    /* Remains latched after the worker consumes the pending fatal event. */
++    uint32_t failed_receive_transport_id;
+     esp_err_t fatal_transport_err;
+     bool transport_connected; /* True after the active websocket transport reports CONNECTED. */
+     bool client_started; /* True after client_start() succeeds; cleanup should stop before destroy. */
+diff --git a/firmware/esp-openclaw-node/components/esp-openclaw-node/src/esp_openclaw_node_runtime.c b/firmware/esp-openclaw-node/components/esp-openclaw-node/src/esp_openclaw_node_runtime.c
+index 7d426e1..f1e1c8d 100644
+--- a/firmware/esp-openclaw-node/components/esp-openclaw-node/src/esp_openclaw_node_runtime.c
++++ b/firmware/esp-openclaw-node/components/esp-openclaw-node/src/esp_openclaw_node_runtime.c
+@@ -173,6 +173,18 @@ void esp_openclaw_node_enqueue_work_message_from_callback(
+         return;
+     }
+     if (esp_openclaw_node_enqueue_work_message(node, message) != ESP_OK) {
++        if (message->type == ESP_OPENCLAW_NODE_WORK_MSG_WS_DISCONNECTED) {
++            esp_openclaw_node_lock_state(node);
++            if (esp_openclaw_node_should_accept_callback_transport_id_locked(
++                    node, message->transport_id) &&
++                node->disconnected_transport_id != message->transport_id) {
++                /* A full data queue must not lose the event that enables reconnect. */
++                node->disconnected_transport_id = message->transport_id;
++                node->disconnected_transport_err = message->local_err;
++            }
++            esp_openclaw_node_unlock_state(node);
++            return;
++        }
+         ESP_LOGW(
+             ESP_OPENCLAW_NODE_TAG,
+             "dropping websocket work item due to full queue");
+@@ -567,22 +579,36 @@ static bool process_work_message(
+     return true;
+ }
+
++static void process_pending_transport_events(esp_openclaw_node_handle_t node)
++{
++    esp_openclaw_node_work_message_t fatal = {0};
++    esp_openclaw_node_work_message_t disconnected = {0};
++    esp_openclaw_node_lock_state(node);
++    fatal.transport_id = node->fatal_transport_id;
++    fatal.local_err = node->fatal_transport_err;
++    node->fatal_transport_id = 0;
++    node->fatal_transport_err = ESP_OK;
++    disconnected.transport_id = node->disconnected_transport_id;
++    disconnected.local_err = node->disconnected_transport_err;
++    node->disconnected_transport_id = 0;
++    node->disconnected_transport_err = ESP_OK;
++    esp_openclaw_node_unlock_state(node);
++    if (fatal.transport_id != 0) {
++        fatal.type = ESP_OPENCLAW_NODE_WORK_MSG_WS_FATAL;
++        (void)process_work_message(node, &fatal);
++    }
++    if (disconnected.transport_id != 0) {
++        disconnected.type = ESP_OPENCLAW_NODE_WORK_MSG_WS_DISCONNECTED;
++        (void)process_work_message(node, &disconnected);
++    }
++}
++
+ void esp_openclaw_node_task(void *arg)
+ {
+     esp_openclaw_node_handle_t node = (esp_openclaw_node_handle_t)arg;
+
+     for (;;) {
+-        esp_openclaw_node_work_message_t fatal = {0};
+-        esp_openclaw_node_lock_state(node);
+-        fatal.transport_id = node->fatal_transport_id;
+-        fatal.local_err = node->fatal_transport_err;
+-        node->fatal_transport_id = 0;
+-        node->fatal_transport_err = ESP_OK;
+-        esp_openclaw_node_unlock_state(node);
+-        if (fatal.transport_id != 0) {
+-            fatal.type = ESP_OPENCLAW_NODE_WORK_MSG_WS_FATAL;
+-            (void)process_work_message(node, &fatal);
+-        }
++        process_pending_transport_events(node);
+         esp_openclaw_node_work_message_t message = {0};
+         if (xQueueReceive(node->work_queue, &message, ESP_OPENCLAW_NODE_TASK_POLL_TICKS) != pdTRUE) {
+             (void)esp_openclaw_node_cancel_active_connect_if_requested(node);
+@@ -591,6 +617,7 @@ void esp_openclaw_node_task(void *arg)
+         }
+
+         do {
++            process_pending_transport_events(node);
+             bool keep_running = process_work_message(node, &message);
+             esp_openclaw_node_free_work_message_payload(&message);
+             if (!keep_running) {
+diff --git a/firmware/esp-openclaw-node/components/esp-openclaw-node/src/esp_openclaw_node_transport.c b/firmware/esp-openclaw-node/components/esp-openclaw-node/src/esp_openclaw_node_transport.c
+index 8d9265d..62d1c7f 100644
+--- a/firmware/esp-openclaw-node/components/esp-openclaw-node/src/esp_openclaw_node_transport.c
++++ b/firmware/esp-openclaw-node/components/esp-openclaw-node/src/esp_openclaw_node_transport.c
+@@ -16,6 +16,7 @@
+ #endif
+ #include "esp_check.h"
+ #include "esp_log.h"
++#include "esp_heap_caps.h"
+
+ __attribute__((weak)) void esp_openclaw_node_transport_start_begin(const char *role)
+ {
+@@ -37,24 +38,42 @@ static void websocket_event_handler(
+ static void enqueue_fatal_message_error(
+     esp_openclaw_node_handle_t node,
+     uint32_t transport_id,
++    esp_err_t error,
+     const char *reason)
+ {
+-    ESP_LOGE(ESP_OPENCLAW_NODE_TAG, "%s", reason);
++    bool publish = false;
+     esp_openclaw_node_lock_state(node);
+     if (esp_openclaw_node_should_accept_callback_transport_id_locked(
+-            node, transport_id)) {
++            node, transport_id) && node->failed_receive_transport_id != transport_id) {
++        node->failed_receive_transport_id = transport_id;
+         node->fatal_transport_id = transport_id;
+-        node->fatal_transport_err = ESP_ERR_INVALID_SIZE;
++        node->fatal_transport_err = error;
++        publish = true;
+     }
+     esp_openclaw_node_unlock_state(node);
++    if (!publish) return;
++    ESP_LOGE(ESP_OPENCLAW_NODE_TAG, "%s", reason);
+     esp_openclaw_node_work_message_t message = {
+         .type = ESP_OPENCLAW_NODE_WORK_MSG_WS_FATAL,
+         .transport_id = transport_id,
+-        .local_err = ESP_ERR_INVALID_SIZE,
++        .local_err = error,
+     };
+     esp_openclaw_node_enqueue_work_message_from_callback(node, &message);
+ }
+
++static void log_receive_failure(esp_openclaw_node_handle_t node,
++    const esp_websocket_event_data_t *data, size_t requested, esp_err_t error)
++{
++    multi_heap_info_t heap;
++    heap_caps_get_info(&heap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    ESP_LOGE(ESP_OPENCLAW_NODE_TAG,
++        "receive_diag transport=%" PRIu32 " error=%d opcode=%d fin=%d bytes=%d payload=%d offset=%d started=%d assembled=%zu frame=%zu received=%zu requested=%zu limit=%u internal_free=%zu internal_largest=%zu",
++        node->active_transport_id, error, data->op_code, data->fin, data->data_len,
++        data->payload_len, data->payload_offset, node->rx_message_started,
++        node->rx_buffer_len, node->rx_frame_len, node->rx_frame_received, requested,
++        (unsigned)ESP_OPENCLAW_NODE_MAX_INBOUND_MESSAGE_SIZE, heap.total_free_bytes, heap.largest_free_block);
++}
++
+ bool esp_openclaw_node_should_accept_callback_transport_id_locked(
+     esp_openclaw_node_handle_t node,
+     uint32_t transport_id)
+@@ -83,6 +102,9 @@ static void clear_active_transport_fields_locked(esp_openclaw_node_handle_t node
+     node->transport_connected = false;
+     node->client_started = false;
+     node->active_transport_id = 0;
++    node->failed_receive_transport_id = 0;
++    node->disconnected_transport_id = 0;
++    node->disconnected_transport_err = ESP_OK;
+     esp_openclaw_node_clear_session_wait_state_locked(node);
+     esp_openclaw_node_clear_connect_source_struct(&node->active_connect_source);
+ }
+@@ -218,6 +240,9 @@ esp_err_t esp_openclaw_node_start_transport_for_active_source(
+     node->transport_ctx = transport_ctx;
+     node->transport_gateway_uri = gateway_uri_copy;
+     node->active_transport_id = transport_id;
++    node->failed_receive_transport_id = 0;
++    node->disconnected_transport_id = 0;
++    node->disconnected_transport_err = ESP_OK;
+     node->ws = ws;
+     node->client_started = false;
+     node->transport_connected = false;
+@@ -370,6 +395,7 @@ static void websocket_event_handler(
+             enqueue_fatal_message_error(
+                 node,
+                 transport_ctx->transport_id,
++                ESP_ERR_INVALID_SIZE,
+                 "websocket delivered a data event without metadata");
+             break;
+         }
+@@ -398,6 +424,7 @@ static void websocket_event_handler(
+                 enqueue_fatal_message_error(
+                     node,
+                     transport_ctx->transport_id,
++                    ESP_ERR_INVALID_SIZE,
+                     "non-continuation data frame interrupted a fragmented text message");
+                 break;
+             }
+@@ -411,16 +438,18 @@ static void websocket_event_handler(
+         esp_openclaw_node_lock_state(node);
+         if (!esp_openclaw_node_should_accept_callback_transport_id_locked(
+                 node,
+-                transport_ctx->transport_id)) {
++                transport_ctx->transport_id) || node->failed_receive_transport_id == transport_ctx->transport_id) {
+             esp_openclaw_node_unlock_state(node);
+             break;
+         }
+
+         bool malformed = false;
+         bool oversized = false;
+-        if (data->payload_offset == 0) {
++        if (data->payload_offset == 0 && node->rx_frame_len == 0) {
+             /* payload_offset is per frame in esp_websocket_client. A TEXT
+-             * frame begins a message and each CONTINUATION frame extends it. */
++             * frame begins a message and each CONTINUATION frame extends it.
++             * An empty first notification leaves offset zero on the next
++             * notification; the active frame then uses validation below. */
+             if (node->rx_frame_received != 0 || data->payload_len < 0 ||
+                 data->data_len < 0) {
+                 malformed = true;
+@@ -444,9 +473,11 @@ static void websocket_event_handler(
+                 size_t capacity = node->rx_buffer_len + (size_t)data->payload_len + 1U;
+                 char *grown = realloc(node->rx_buffer, capacity);
+                 if (grown == NULL) {
++                    log_receive_failure(node, data, capacity, ESP_ERR_NO_MEM);
+                     esp_openclaw_node_clear_data_buffer_locked(node);
+                     esp_openclaw_node_unlock_state(node);
+-                    ESP_LOGE(ESP_OPENCLAW_NODE_TAG, "failed growing inbound message buffer");
++                    enqueue_fatal_message_error(node, transport_ctx->transport_id,
++                        ESP_ERR_NO_MEM, "failed growing inbound message buffer");
+                     break;
+                 }
+                 node->rx_buffer = grown;
+@@ -472,11 +503,13 @@ static void websocket_event_handler(
+         }
+
+         if (malformed || oversized) {
++            log_receive_failure(node, data, 0, ESP_ERR_INVALID_SIZE);
+             esp_openclaw_node_clear_data_buffer_locked(node);
+             esp_openclaw_node_unlock_state(node);
+             enqueue_fatal_message_error(
+                 node,
+                 transport_ctx->transport_id,
++                ESP_ERR_INVALID_SIZE,
+                 oversized
+                     ? "assembled inbound websocket message exceeds configured limit"
+                     : "malformed websocket continuation ordering");
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/main/app_main.c b/firmware/esp-openclaw-node/examples/esp32-node/main/app_main.c
+index f5f061c..92c34e5 100644
+--- a/firmware/esp-openclaw-node/examples/esp32-node/main/app_main.c
++++ b/firmware/esp-openclaw-node/examples/esp32-node/main/app_main.c
+@@ -90,6 +90,10 @@ void app_main(void)
+     node_config.event_cb = handle_node_event;
+     node_config.event_user_ctx = &s_saved_session_reconnect;
+     ESP_ERROR_CHECK(esp_openclaw_node_create(&node_config, &s_node));
++    /* The Buoy does not use hello-ok's cached health or full presence roster.
++     * Request the smaller reply before background reconnect can start. */
++    ESP_ERROR_CHECK(esp_openclaw_node_register_capability(s_node, "hello-health-on-demand"));
++    ESP_ERROR_CHECK(esp_openclaw_node_register_capability(s_node, "hello-presence-self"));
+     ESP_ERROR_CHECK(esp_openclaw_node_example_register_node_commands(s_node));
+     ESP_ERROR_CHECK(esp_openclaw_node_example_repl_start(s_node));
+     err = claw_box_display_start(s_node);
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/main/buoy_ui_rules.h b/firmware/esp-openclaw-node/examples/esp32-node/main/buoy_ui_rules.h
+index 407a133..22e0d2e 100644
+--- a/firmware/esp-openclaw-node/examples/esp32-node/main/buoy_ui_rules.h
++++ b/firmware/esp-openclaw-node/examples/esp32-node/main/buoy_ui_rules.h
+@@ -73,6 +73,13 @@ static inline bool buoy_agenda_expired(bool clock_valid, const char *date, const
+ {
+     return !clock_valid || !date[0] || strcmp(date,today)!=0;
+ }
++/* Morning push owns freshness. Screen navigation only fetches a missing day.
++ * Cache unavailable results too: page presses must not hammer a failed source. */
++static inline bool buoy_agenda_needs_fetch(bool clock_valid, const char *date,
++    const char *today, int64_t updated, const char *text)
++{
++    return buoy_agenda_expired(clock_valid,date,today) || updated<=0 || !text[0];
++}
+ static inline bool buoy_valid_date(const char *date)
+ {
+     if(strlen(date)!=10||date[4]!='-'||date[7]!='-')return false;
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.c b/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.c
+index 9eccbde..9d1a0a5 100644
+--- a/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.c
++++ b/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.c
+@@ -231,6 +231,13 @@ static void action_result(esp_openclaw_node_handle_t node,
+     dirty = true;
+     xSemaphoreGive(lock);
+ }
++/* Caller holds lock. POSIX localtime uses the configured household timezone. */
++static bool agenda_needs_fetch(void)
++{
++    time_t now=time(NULL);struct tm local;char today[11]={0};
++    localtime_r(&now,&local);strftime(today,sizeof(today),"%Y-%m-%d",&local);
++    return buoy_agenda_needs_fetch(now>1700000000,agenda_date,today,agenda_updated,agenda_text);
++}
+ static void request_action(int action)
+ {
+     int64_t now = esp_timer_get_time();
+@@ -238,6 +245,10 @@ static void request_action(int action)
+     if (touch_test || !touch_calibrated || calibration_stage || action < 1 || action > 4 || (last_request_us[action] && now-last_request_us[action] < 15000000)) {
+         xSemaphoreGive(lock);return;
+     }
++    if(action==4 && !agenda_needs_fetch()){
++        snprintf(action_status,sizeof(action_status),"Using today's saved agenda");dirty=true;
++        xSemaphoreGive(lock);return;
++    }
+     if(action<=2 && ping_test_mode){
+         snprintf(action_status,sizeof(action_status),"TEST: %s - no message sent",action_names[action-1]);dirty=true;
+         xSemaphoreGive(lock);return;
+@@ -566,7 +577,7 @@ static void ui_task(void *arg)
+                 strftime(date,sizeof(date),"%Y-%m-%d",&t);
+                 const char *text=which?weather_text:agenda_text;
+                 bool expired=!which&&buoy_agenda_expired(time_valid,agenda_date,date);
+-                bool old=buoy_content_stale(now,which?weather_updated:agenda_updated,which?10800:3600);
++                bool old=which?buoy_content_stale(now,weather_updated,10800):agenda_needs_fetch();
+                 bool offline=which?weather_offline:agenda_offline;
+                 if(expired)text="No agenda for today. Refresh required.";
+                 time_t updated=which?weather_updated:agenda_updated;struct tm observed;
+@@ -721,7 +732,7 @@ static esp_err_t state_command(esp_openclaw_node_handle_t node,void *ctx,const c
+     (void)node;(void)ctx;(void)json;(void)len;(void)error;
+     cJSON *p=cJSON_CreateObject();if(!p)return ESP_ERR_NO_MEM;
+     xSemaphoreTake(lock,portMAX_DELAY);
+-    cJSON_AddStringToObject(p,"firmwareRelease","claw-buoy-v9-upstream-touch");
++    cJSON_AddStringToObject(p,"firmwareRelease","claw-buoy-v10-agenda-cache");
+     cJSON_AddStringToObject(p,"uiTheme","warm-terminal");
+     cJSON_AddBoolToObject(p,"touchTest",touch_test);cJSON_AddBoolToObject(p,"calibrationAffine",affine_valid);
+     cJSON_AddNumberToObject(p,"calX2",cal_x2);cJSON_AddNumberToObject(p,"calY2",cal_y2);
+@@ -740,7 +751,8 @@ static esp_err_t state_command(esp_openclaw_node_handle_t node,void *ctx,const c
+     cJSON_AddStringToObject(p,"agendaDate",agenda_date);
+     char today[11];time_t now=time(NULL);struct tm t;localtime_r(&now,&t);strftime(today,sizeof(today),"%Y-%m-%d",&t);
+     cJSON_AddBoolToObject(p,"agendaExpired",buoy_agenda_expired(now>1700000000,agenda_date,today));
+-    cJSON_AddBoolToObject(p,"agendaStale",buoy_content_stale(now,agenda_updated,3600));
++    cJSON_AddBoolToObject(p,"agendaStale",agenda_needs_fetch());
++    cJSON_AddBoolToObject(p,"agendaFetchNeeded",agenda_needs_fetch());
+     cJSON_AddBoolToObject(p,"weatherStale",buoy_content_stale(now,weather_updated,10800));
+     cJSON_AddBoolToObject(p,"agendaOffline",agenda_offline);cJSON_AddBoolToObject(p,"weatherOffline",weather_offline);
+     cJSON_AddNumberToObject(p,"contentPage",content_page[overlay==1?1:0]+1);cJSON_AddNumberToObject(p,"contentPages",content_pages[overlay==1?1:0]);
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/tests/agenda_dispatch_regression.py b/firmware/esp-openclaw-node/examples/esp32-node/tests/agenda_dispatch_regression.py
+new file mode 100644
+index 0000000..4318c40
+--- /dev/null
++++ b/firmware/esp-openclaw-node/examples/esp32-node/tests/agenda_dispatch_regression.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""Compile the production pre-dispatch path with no-network host stubs."""
++from pathlib import Path
++import subprocess
++import tempfile
++root=Path(__file__).resolve().parents[1]
++source=(root/'main/claw_box_display.c').read_text()
++start=source.index('static bool agenda_needs_fetch(void)')
++end=source.index('    const char *messages[]',start)
++# Stop at JSON/event construction; reaching here counts a dispatch, never sends it.
++production=source[start:end]+'    ++requests;\n}\n'
++harness=r'''
++#define _POSIX_C_SOURCE 200809L
++#include "buoy_ui_rules.h"
++#include <assert.h>
++#include <time.h>
++static int lock, calibration_stage, requests;
++static bool touch_test, touch_calibrated=true, ping_test_mode, dirty;
++static int64_t last_request_us[5], ticks;
++static time_t agenda_updated;
++static char agenda_date[11], agenda_text[1025], action_status[64];
++static const char *action_names[]={"Dad","Mom","Weather","Today"};
++#define portMAX_DELAY 0
++#define xSemaphoreTake(a,b) ((void)(a),(void)(b))
++#define xSemaphoreGive(a) ((void)(a))
++static int64_t esp_timer_get_time(void){return ticks+=20000000;}
++'''
++tests=r'''
++int main(void){
++    time_t now=time(NULL);struct tm local;localtime_r(&now,&local);
++    strftime(agenda_date,sizeof(agenda_date),"%Y-%m-%d",&local);
++    agenda_updated=now-7200;strcpy(agenda_text,"Saved morning agenda");
++    for(int i=0;i<20;++i)request_action(4);
++    assert(requests==0);assert(!strcmp(action_status,"Using today's saved agenda"));
++    strcpy(agenda_text,"Calendar unavailable");request_action(4);assert(requests==0);
++    request_action(3);assert(requests==1); /* Weather remains explicit fetch. */
++    request_action(1);request_action(2);assert(requests==3); /* Ping routes untouched. */
++    agenda_date[0]=0;request_action(4);assert(requests==4);
++    strftime(agenda_date,sizeof(agenda_date),"%Y-%m-%d",&local);
++    agenda_updated=0;request_action(4);assert(requests==5);
++    agenda_updated=now;agenda_text[0]=0;request_action(4);assert(requests==6);
++    strcpy(agenda_text,"Old agenda");strcpy(agenda_date,"2020-01-01");request_action(4);assert(requests==7);
++    puts("PASS: actual pre-dispatch guard suppresses repeated Today fetches; missing cache fetches; Weather/Ping unchanged (stubbed, no network)");
++}
++'''
++with tempfile.TemporaryDirectory() as d:
++    p=Path(d);(p/'test.c').write_text(harness+production+tests)
++    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(root/'main'),str(p/'test.c'),'-o',str(p/'test')],check=True)
++    subprocess.run([str(p/'test')],check=True)
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/tests/ui_regression.c b/firmware/esp-openclaw-node/examples/esp32-node/tests/ui_regression.c
+index e3562a9..205416e 100644
+--- a/firmware/esp-openclaw-node/examples/esp32-node/tests/ui_regression.c
++++ b/firmware/esp-openclaw-node/examples/esp32-node/tests/ui_regression.c
+@@ -52,6 +52,17 @@ static void affine_and_press_tests(void)
+     puts("PASS: affine skew/reversed axes/midpoint/degenerate fit; press-down target boundaries; 44px toggle");
+ }
+ int main(void){
++    /* Screen-open cache policy: same local day, not an hourly TTL.
++       A dated unavailable result is cached too, avoiding repeated failed fetches. */
++    assert(!buoy_agenda_needs_fetch(true,"2026-11-12","2026-11-12",1794484551,"No events"));
++    assert(!buoy_agenda_needs_fetch(true,"2026-11-12","2026-11-12",1794484551,"Calendar unavailable"));
++    assert(buoy_agenda_needs_fetch(true,"2026-11-11","2026-11-12",1794484551,"Old agenda"));
++    assert(buoy_agenda_needs_fetch(true,"2026-12-31","2027-01-01",1794484551,"Old agenda"));
++    assert(buoy_agenda_needs_fetch(false,"2026-11-12","2026-11-12",1794484551,"Agenda"));
++    assert(buoy_agenda_needs_fetch(true,"","2026-11-12",1794484551,"Agenda"));
++    assert(buoy_agenda_needs_fetch(true,"2026-11-12","2026-11-12",0,"Agenda"));
++    assert(buoy_agenda_needs_fetch(true,"2026-11-12","2026-11-12",1794484551,""));
++    puts("PASS: same-day agenda cache; missing/date-rollover/unsynced fallback");
+     affine_and_press_tests();
+     char t[40],h[24];buoy_format_sensor(t,sizeof(t),h,sizeof(h),21.3,57.4,false);
+     assert(!strcmp(t,"21.3 C")&&!strcmp(h,"57% RH"));
+diff --git a/firmware/esp-openclaw-node/scripts/tests/fixtures/test_node_connect_timeout.c b/firmware/esp-openclaw-node/scripts/tests/fixtures/test_node_connect_timeout.c
+new file mode 100644
+index 0000000..a124a39
+--- /dev/null
++++ b/firmware/esp-openclaw-node/scripts/tests/fixtures/test_node_connect_timeout.c
+@@ -0,0 +1,237 @@
++#define _POSIX_C_SOURCE 200809L
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++typedef uint64_t esp_openclaw_node_connect_attempt_id_t;
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef int esp_err_t;
++typedef void *esp_websocket_client_handle_t;
++enum {
++    ESP_OK, ESP_FAIL, ESP_ERR_INVALID_STATE, ESP_ERR_NO_MEM, ESP_ERR_TIMEOUT,
++    ESP_OPENCLAW_NODE_INTERNAL_IDLE, ESP_OPENCLAW_NODE_INTERNAL_CONNECTING,
++    ESP_OPENCLAW_NODE_INTERNAL_READY, ESP_OPENCLAW_NODE_INTERNAL_DESTROYING,
++    ESP_OPENCLAW_NODE_INTERNAL_CLOSED,
++    ESP_OPENCLAW_NODE_CONNECT_SOURCE_KIND_NONE,
++    ESP_OPENCLAW_NODE_CONNECT_SOURCE_KIND_SAVED_SESSION,
++    ESP_OPENCLAW_NODE_CONNECT_SOURCE_KIND_BOOTSTRAP_TOKEN,
++    ESP_OPENCLAW_NODE_CONNECT_SOURCE_KIND_DEVICE_TOKEN,
++    ESP_OPENCLAW_NODE_CONNECT_SOURCE_KIND_SHARED_TOKEN,
++    ESP_OPENCLAW_NODE_CONNECT_SOURCE_KIND_PASSWORD,
++    ESP_OPENCLAW_NODE_CONNECT_SOURCE_KIND_NO_AUTH,
++    ESP_OPENCLAW_NODE_CONNECT_FAILURE_CANCELED,
++    ESP_OPENCLAW_NODE_CONNECT_FAILURE_TRANSPORT_START_FAILED,
++    ESP_OPENCLAW_NODE_DISCONNECTED_REASON_REQUESTED,
++    ESP_OPENCLAW_NODE_WORK_MSG_WS_FATAL,
++    ESP_OPENCLAW_NODE_WORK_MSG_WS_DISCONNECTED,
++    ESP_OPENCLAW_NODE_CONNECT_ATTEMPT_CONNECTING,
++    ESP_OPENCLAW_NODE_CONNECT_ATTEMPT_QUEUED,
++    ESP_OPENCLAW_NODE_CONNECT_ATTEMPT_FAILED,
++};
++typedef int esp_openclaw_node_internal_state_t;
++typedef struct { int kind; const char *gateway_uri; } source_t;
++typedef struct node *esp_openclaw_node_handle_t;
++typedef struct { esp_openclaw_node_handle_t node; uint32_t transport_id; } esp_openclaw_node_transport_event_ctx_t;
++typedef struct {
++    const char *uri, *cert_pem, *cert_common_name;
++    bool disable_auto_reconnect, keep_alive_enable, skip_cert_common_name_check;
++    int network_timeout_ms, ping_interval_sec, pingpong_timeout_sec;
++    int keep_alive_idle, keep_alive_interval, keep_alive_count;
++    int task_prio, task_stack, buffer_size, cert_len;
++    void *user_context;
++} esp_websocket_client_config_t;
++typedef void (*handler_t)(void *, int, int32_t, void *);
++typedef struct {
++    esp_websocket_client_handle_t (*client_init)(const esp_websocket_client_config_t *);
++    esp_err_t (*register_events)(void *, int, handler_t, void *);
++    esp_err_t (*client_start)(void *);
++} ops_t;
++struct node {
++    int state;
++    uint64_t active_connect_attempt_id;
++    bool (*connect_authorize)(void *);
++    void *connect_authorize_context;
++    struct { uint64_t id; int state, failure_reason; esp_err_t local_err; bool cancel_requested; } connect_attempt;
++    int64_t connect_started_ms;
++    source_t active_connect_source;
++    struct { const char *gateway_uri; } persisted_session;
++    struct { const char *tls_cert_pem, *tls_common_name, *role; int tls_cert_len;
++        bool use_cert_bundle, skip_cert_common_name_check; } config;
++    const ops_t *websocket_client_ops;
++    uint32_t next_transport_id, active_transport_id, fatal_transport_id, failed_receive_transport_id, disconnected_transport_id;
++    esp_err_t fatal_transport_err, disconnected_transport_err;
++    esp_openclaw_node_transport_event_ctx_t *transport_ctx;
++    char *transport_gateway_uri;
++    void *ws, *work_queue;
++    bool client_started, transport_connected, connect_request_pending;
++    char pending_connect_id[32];
++};
++typedef struct { int type, local_err; uint32_t transport_id; uint64_t connect_attempt_id; source_t connect_source; } esp_openclaw_node_work_message_t;
++#include "timeout_constant.inc"
++#define ESP_OPENCLAW_NODE_TASK_POLL_TICKS 250
++#define ESP_OPENCLAW_NODE_WS_PING_INTERVAL_SEC 10
++#define ESP_OPENCLAW_NODE_WS_PINGPONG_TIMEOUT_SEC 10
++#define ESP_OPENCLAW_NODE_TRANSPORT_TASK_PRIORITY 5
++#define ESP_OPENCLAW_NODE_TRANSPORT_TASK_STACK_SIZE 8192
++#define ESP_OPENCLAW_NODE_TRANSPORT_BUFFER_SIZE 2048
++#define ESP_OPENCLAW_NODE_TAG "test"
++#define WEBSOCKET_EVENT_ANY 0
++#define pdTRUE 1
++#define ESP_LOGI(...) ((void)0)
++#define ESP_LOGW(...) ((void)0)
++#define ESP_RETURN_ON_ERROR(expr, ...) do { int err_ = (expr); if (err_) return err_; } while (0)
++
++static int64_t now_ms, initial_ms;
++static int starts, stops, failures, receives, messages, expired_messages;
++static bool busy, ready, destroying, revoke_during_init, destroy_during_init, authority_live;
++static esp_openclaw_node_handle_t initializing_node;
++static bool authorize_connect(void *context)
++{ assert(context == &authority_live); return authority_live; }
++static int fake_client;
++static void esp_openclaw_node_lock_state(esp_openclaw_node_handle_t node) { (void)node; }
++static void esp_openclaw_node_unlock_state(esp_openclaw_node_handle_t node) { (void)node; }
++static int64_t esp_timer_get_time(void) { return now_ms * 1000; }
++static const char *esp_openclaw_node_trimmed_or_null(const char *text) { return text; }
++static char *esp_openclaw_node_duplicate_string(const char *text) { return strdup(text); }
++static esp_err_t esp_openclaw_node_validate_tls_preflight(const void *config, const char *uri)
++{ (void)config; assert(strncmp(uri, "ws://", 5) == 0); return ESP_OK; }
++static void websocket_event_handler(void *ctx, int base, int32_t event, void *data)
++{ (void)ctx; (void)base; (void)event; (void)data; }
++static void esp_openclaw_node_transport_start_begin(const char *role) { (void)role; }
++static void esp_openclaw_node_transport_start_end(const char *role, esp_err_t err)
++{ (void)role; assert(err == ESP_OK); }
++#include "cancel_predicates.inc"
++#include "production_0.inc"
++static void esp_openclaw_node_cleanup_transport_instance(esp_openclaw_node_handle_t node, bool stop)
++{
++    if (stop && node->client_started) stops++;
++    free(node->transport_ctx);
++    free(node->transport_gateway_uri);
++    node->transport_ctx = NULL;
++    node->transport_gateway_uri = NULL;
++    node->ws = NULL;
++    node->active_transport_id = 0;
++    node->client_started = false;
++    esp_openclaw_node_clear_session_wait_state_locked(node);
++}
++static void esp_openclaw_node_complete_connect_failed(esp_openclaw_node_handle_t node,
++    int reason, int error, const char *detail, bool stop)
++{
++    assert(node->state == ESP_OPENCLAW_NODE_INTERNAL_CONNECTING);
++    assert(reason == ESP_OPENCLAW_NODE_CONNECT_FAILURE_TRANSPORT_START_FAILED);
++    assert(error == ESP_ERR_TIMEOUT && detail == NULL && stop);
++    assert(now_ms - initial_ms >= ESP_OPENCLAW_NODE_CONNECT_TIMEOUT_MS);
++    esp_openclaw_node_cleanup_transport_instance(node, stop);
++    node->state = ESP_OPENCLAW_NODE_INTERNAL_IDLE;
++    failures++;
++}
++static void esp_openclaw_node_complete_disconnected(esp_openclaw_node_handle_t node,
++    int reason, int error, bool stop)
++{ (void)node; (void)reason; (void)error; (void)stop; assert(false); }
++static void esp_openclaw_node_clear_pending_control_locked(esp_openclaw_node_handle_t node) { (void)node; }
++static void esp_openclaw_node_move_connect_source_struct(source_t *dst, source_t *src)
++{ *dst = *src; memset(src, 0, sizeof(*src)); }
++static bool esp_openclaw_node_state_is_connecting(int state)
++{ return state == ESP_OPENCLAW_NODE_INTERNAL_CONNECTING; }
++static void *client_init(const esp_websocket_client_config_t *config)
++{ assert(strcmp(config->uri, "ws://synthetic.example/ws") == 0); return &fake_client; }
++static int register_events(void *ws, int event, handler_t callback, void *ctx)
++{ assert(ws == &fake_client && event == WEBSOCKET_EVENT_ANY && callback && ctx);
++    if (revoke_during_init) authority_live = false;
++    if (destroy_during_init) initializing_node->state = ESP_OPENCLAW_NODE_INTERNAL_DESTROYING;
++    return ESP_OK; }
++static int client_start(void *ws) { assert(ws == &fake_client); starts++; return ESP_OK; }
++static void esp_openclaw_node_clear_connect_source_struct(source_t *source) { memset(source, 0, sizeof(*source)); }
++static void esp_openclaw_node_emit_connect_failed(esp_openclaw_node_handle_t node, int reason, esp_err_t err, const char *detail)
++{ (void)node; (void)reason; (void)err; (void)detail; assert(false); }
++#include "production_1.inc"
++#include "production_2.inc"
++#include "production_3.inc"
++
++static int xQueueReceive(void *queue, esp_openclaw_node_work_message_t *message, int wait)
++{
++    (void)queue;
++    receives++;
++    if (receives == 1) {
++        message->type = 1;
++        message->connect_source = (source_t){ESP_OPENCLAW_NODE_CONNECT_SOURCE_KIND_NO_AUTH, "ws://synthetic.example/ws"};
++        return pdTRUE;
++    }
++    now_ms += wait ? wait : 100;
++    if (now_ms - initial_ms > ESP_OPENCLAW_NODE_CONNECT_TIMEOUT_MS + 1000) {
++        message->type = 3;
++        return pdTRUE;
++    }
++    if (!busy && wait == 0) return 0;
++    if (!busy) return 0;
++    message->type = 2;
++    return pdTRUE;
++}
++static bool process_work_message(esp_openclaw_node_handle_t node, esp_openclaw_node_work_message_t *message)
++{
++    if (message->type == 1) {
++        handle_request_connect(node, message);
++        assert(node->client_started && starts == 1);
++        assert(node->failed_receive_transport_id == 0);
++        if (ready) {
++            node->state = ESP_OPENCLAW_NODE_INTERNAL_READY;
++            esp_openclaw_node_clear_session_wait_state_locked(node);
++        }
++        if (destroying) node->state = ESP_OPENCLAW_NODE_INTERNAL_DESTROYING;
++    } else if (message->type == 2) {
++        messages++;
++        if (now_ms - initial_ms >= ESP_OPENCLAW_NODE_CONNECT_TIMEOUT_MS && !failures)
++            expired_messages++;
++    } else if (message->type == 3) return false;
++    return true;
++}
++static void esp_openclaw_node_free_work_message_payload(esp_openclaw_node_work_message_t *message) { (void)message; }
++static void exit_node_task(esp_openclaw_node_handle_t node) { (void)node; }
++#include "production_4.inc"
++
++int main(int argc, char **argv)
++{
++    assert(argc == 2);
++    busy = strcmp(argv[1], "idle") != 0;
++    ready = strcmp(argv[1], "ready") == 0;
++    destroying = strcmp(argv[1], "destroying") == 0;
++    now_ms = initial_ms = strcmp(argv[1], "zero-clock") == 0 ? 0 : 1000;
++    const ops_t ops = {client_init, register_events, client_start};
++    struct node node = {.state = ESP_OPENCLAW_NODE_INTERNAL_IDLE, .websocket_client_ops = &ops,
++        .failed_receive_transport_id = 99};
++    if (strcmp(argv[1], "revoked-during-init") == 0 || strcmp(argv[1], "destroy-during-init") == 0) {
++        node.state = ESP_OPENCLAW_NODE_INTERNAL_CONNECTING;
++        node.active_connect_attempt_id = node.connect_attempt.id = 1;
++        node.connect_attempt.state = ESP_OPENCLAW_NODE_CONNECT_ATTEMPT_CONNECTING;
++        node.connect_authorize = authorize_connect;
++        node.connect_authorize_context = &authority_live;
++        node.active_connect_source = (source_t){ESP_OPENCLAW_NODE_CONNECT_SOURCE_KIND_NO_AUTH,
++            "ws://synthetic.example/ws"};
++        initializing_node = &node;
++        authority_live = true;
++        destroy_during_init = strcmp(argv[1], "destroy-during-init") == 0;
++        revoke_during_init = !destroy_during_init;
++        assert(esp_openclaw_node_start_transport_for_active_source(&node) == ESP_ERR_INVALID_STATE);
++        assert(starts == 0 && node.ws == NULL && node.transport_ctx == NULL && node.transport_gateway_uri == NULL);
++        assert(node.connect_attempt.cancel_requested == !destroy_during_init);
++        return 0;
++    }
++    esp_openclaw_node_task(&node);
++    assert(starts == 1);
++    assert(failures == (ready || destroying ? 0 : 1));
++    if (!ready && !destroying) {
++        assert(stops == 1);
++        assert(expired_messages <= 1);
++        assert(node.state == ESP_OPENCLAW_NODE_INTERNAL_IDLE);
++        esp_openclaw_node_work_message_t retry = {
++            .connect_source = {ESP_OPENCLAW_NODE_CONNECT_SOURCE_KIND_NO_AUTH, "ws://synthetic.example/ws"},
++        };
++        handle_request_connect(&node, &retry);
++        assert(starts == 2 && node.client_started);
++    }
++    esp_openclaw_node_cleanup_transport_instance(&node, true);
++    printf("%s: deadline and retry ownership preserved (%d queued messages)\n", argv[1], messages);
++    return 0;
++}
+diff --git a/firmware/esp-openclaw-node/scripts/tests/fixtures/test_node_disconnect_queue.c b/firmware/esp-openclaw-node/scripts/tests/fixtures/test_node_disconnect_queue.c
+new file mode 100644
+index 0000000..003cad0
+--- /dev/null
++++ b/firmware/esp-openclaw-node/scripts/tests/fixtures/test_node_disconnect_queue.c
+@@ -0,0 +1,132 @@
++#define _POSIX_C_SOURCE 200809L
++#include <assert.h>
++#include <inttypes.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef int esp_err_t;
++typedef int esp_openclaw_node_internal_state_t;
++enum { ESP_OK, ESP_FAIL, ESP_ERR_NO_MEM,
++    ESP_OPENCLAW_NODE_INTERNAL_IDLE, ESP_OPENCLAW_NODE_INTERNAL_CONNECTING,
++    ESP_OPENCLAW_NODE_INTERNAL_READY, ESP_OPENCLAW_NODE_INTERNAL_DESTROYING,
++    ESP_OPENCLAW_NODE_INTERNAL_CLOSED,
++    ESP_OPENCLAW_NODE_WORK_MSG_REQUEST_CONNECT, ESP_OPENCLAW_NODE_WORK_MSG_REQUEST_DISCONNECT,
++    ESP_OPENCLAW_NODE_WORK_MSG_REQUEST_GATEWAY, ESP_OPENCLAW_NODE_WORK_MSG_WS_CONNECTED,
++    ESP_OPENCLAW_NODE_WORK_MSG_WS_DISCONNECTED, ESP_OPENCLAW_NODE_WORK_MSG_WS_ERROR,
++    ESP_OPENCLAW_NODE_WORK_MSG_WS_FATAL, ESP_OPENCLAW_NODE_WORK_MSG_DATA, ESP_OPENCLAW_NODE_WORK_MSG_SHUTDOWN,
++    ESP_OPENCLAW_NODE_DISCONNECTED_REASON_CONNECTION_LOST, ESP_OPENCLAW_NODE_CONNECT_FAILURE_CONNECTION_LOST };
++typedef struct { int type; uint32_t transport_id; esp_err_t local_err; char *text; } esp_openclaw_node_work_message_t;
++typedef struct node {
++    int state;
++    uint32_t active_transport_id, fatal_transport_id, disconnected_transport_id;
++    esp_err_t fatal_transport_err, disconnected_transport_err;
++    bool transport_connected, client_started;
++    void *work_queue;
++} *esp_openclaw_node_handle_t;
++#define pdTRUE 1
++#define ESP_OPENCLAW_NODE_TASK_POLL_TICKS 250
++#define ESP_OPENCLAW_NODE_TAG "test"
++/* Evaluate logged expressions so production variables stay checked by -Werror. */
++#define ESP_LOGW(tag, ...) do { (void)(tag); if (false) printf(__VA_ARGS__); } while (0)
++#define ESP_LOGE ESP_LOGW
++
++static esp_openclaw_node_work_message_t queue[4];
++static unsigned queued, data_count, terminal_count, terminal_at_data_count;
++static bool locked, inject_busy;
++static esp_openclaw_node_handle_t replace_during_enqueue;
++static esp_err_t terminal_error;
++static void esp_openclaw_node_lock_state(esp_openclaw_node_handle_t n) { (void)n; assert(!locked); locked = true; }
++static void esp_openclaw_node_unlock_state(esp_openclaw_node_handle_t n) { (void)n; assert(locked); locked = false; }
++static bool esp_openclaw_node_should_accept_callback_transport_id_locked(esp_openclaw_node_handle_t n, uint32_t id)
++{ assert(locked); return id != 0 && id == n->active_transport_id && n->state != ESP_OPENCLAW_NODE_INTERNAL_DESTROYING && n->state != ESP_OPENCLAW_NODE_INTERNAL_CLOSED; }
++static void esp_openclaw_node_free_work_message_payload(esp_openclaw_node_work_message_t *m) { free(m->text); m->text = NULL; }
++static int xQueueSend(void *q, const esp_openclaw_node_work_message_t *m, int wait)
++{ assert(q && !locked && wait == 0); if (queued == 4) { if (replace_during_enqueue) replace_during_enqueue->active_transport_id = 8; return 0; } queue[queued++] = *m; return pdTRUE; }
++static void esp_openclaw_node_clear_session_wait_state_locked(esp_openclaw_node_handle_t n) { (void)n; assert(locked); }
++#include "production_0.inc"
++
++static bool esp_openclaw_node_state_is_connecting(int state) { return state == ESP_OPENCLAW_NODE_INTERNAL_CONNECTING; }
++static const char *esp_openclaw_node_internal_state_name(int state) { (void)state; return "synthetic"; }
++static const char *esp_err_to_name(int err) { (void)err; return "synthetic"; }
++static void terminal(esp_openclaw_node_handle_t n, int err)
++{ assert(!locked); terminal_count++; terminal_error = err; terminal_at_data_count = data_count; n->state = ESP_OPENCLAW_NODE_INTERNAL_IDLE; n->active_transport_id = 0; n->transport_connected = false; n->client_started = false; }
++static void esp_openclaw_node_complete_disconnected(esp_openclaw_node_handle_t n, int reason, int err, bool stop)
++{ (void)stop; assert(reason == ESP_OPENCLAW_NODE_DISCONNECTED_REASON_CONNECTION_LOST); terminal(n, err); }
++static void esp_openclaw_node_complete_connect_failed(esp_openclaw_node_handle_t n, int reason, int err, const char *detail, bool stop)
++{ (void)stop; assert(reason == ESP_OPENCLAW_NODE_CONNECT_FAILURE_CONNECTION_LOST && detail == NULL); terminal(n, err); }
++#include "production_1.inc"
++
++static void emit_disconnect(esp_openclaw_node_handle_t n, uint32_t id, int err)
++{
++    esp_openclaw_node_work_message_t m = {.type = ESP_OPENCLAW_NODE_WORK_MSG_WS_DISCONNECTED, .transport_id = id, .local_err = err};
++    esp_openclaw_node_enqueue_work_message_from_callback(n, &m);
++}
++static void fill_queue(esp_openclaw_node_handle_t n)
++{
++    while (queued < 4) {
++        esp_openclaw_node_work_message_t m = {.type = ESP_OPENCLAW_NODE_WORK_MSG_DATA, .transport_id = n->active_transport_id, .text = strdup("data")};
++        assert(m.text && xQueueSend(n->work_queue, &m, 0) == pdTRUE);
++    }
++}
++static void esp_openclaw_node_process_gateway_message(esp_openclaw_node_handle_t n, const char *text)
++{
++    assert(text && !locked); data_count++;
++    if (inject_busy && data_count == 1) { fill_queue(n); emit_disconnect(n, n->active_transport_id, 37); }
++    if (inject_busy && data_count < 100) fill_queue(n);
++}
++static bool esp_openclaw_node_cancel_active_connect_if_requested(esp_openclaw_node_handle_t n) { (void)n; return false; }
++static void esp_openclaw_node_fail_if_connect_timed_out(esp_openclaw_node_handle_t n) { (void)n; }
++static void handle_request_connect(esp_openclaw_node_handle_t n, esp_openclaw_node_work_message_t *m) { (void)n; (void)m; assert(false); }
++static void handle_request_disconnect(esp_openclaw_node_handle_t n) { (void)n; assert(false); }
++static void handle_request_gateway(esp_openclaw_node_handle_t n, esp_openclaw_node_work_message_t *m) { (void)n; (void)m; assert(false); }
++static void handle_ws_connected(esp_openclaw_node_handle_t n, const esp_openclaw_node_work_message_t *m) { (void)n; (void)m; assert(false); }
++static void handle_shutdown_request(esp_openclaw_node_handle_t n) { (void)n; }
++static void exit_node_task(esp_openclaw_node_handle_t n) { (void)n; assert(!locked); }
++static int xQueueReceive(void *q, esp_openclaw_node_work_message_t *m, int wait)
++{
++    assert(q && !locked); (void)wait;
++    if (!queued) { m->type = ESP_OPENCLAW_NODE_WORK_MSG_SHUTDOWN; return pdTRUE; }
++    *m = queue[0]; memmove(queue, queue + 1, --queued * sizeof(queue[0])); return pdTRUE;
++}
++#include "production_2.inc"
++
++int main(int argc, char **argv)
++{
++    assert(argc == 2);
++    const char *scenario = argv[1];
++    struct node n = {.state = ESP_OPENCLAW_NODE_INTERNAL_READY, .active_transport_id = 7, .work_queue = queue, .transport_connected = true, .client_started = true};
++    if (!strcmp(scenario, "full-connecting")) n.state = ESP_OPENCLAW_NODE_INTERNAL_CONNECTING;
++    if (!strcmp(scenario, "destroying")) n.state = ESP_OPENCLAW_NODE_INTERNAL_DESTROYING;
++    if (!strcmp(scenario, "closed")) n.state = ESP_OPENCLAW_NODE_INTERNAL_CLOSED;
++    inject_busy = !strcmp(scenario, "busy");
++    fill_queue(&n);
++    if (!strcmp(scenario, "replaced-during-enqueue")) replace_during_enqueue = &n;
++    if (!strcmp(scenario, "normal")) { free(queue[--queued].text); free(queue[--queued].text); }
++    if (!inject_busy) {
++        emit_disconnect(&n, !strcmp(scenario, "stale") ? 6 : 7, 37);
++        if (strcmp(scenario, "stale")) emit_disconnect(&n, 7, 41); /* CLOSED must not overwrite the first retained error. */
++    }
++    if (!strcmp(scenario, "replaced")) n.active_transport_id = 8;
++    if (!strcmp(scenario, "fatal-and-disconnect")) { n.fatal_transport_id = 7; n.fatal_transport_err = ESP_ERR_NO_MEM; }
++    esp_openclaw_node_task(&n);
++    bool ignored = !strcmp(scenario, "stale") || !strcmp(scenario, "replaced") || !strcmp(scenario, "replaced-during-enqueue") || !strcmp(scenario, "destroying") || !strcmp(scenario, "closed");
++    assert(terminal_count == (ignored ? 0 : 1));
++    if (!ignored) {
++        assert(n.state == ESP_OPENCLAW_NODE_INTERNAL_IDLE && n.active_transport_id == 0);
++        assert(terminal_error == (!strcmp(scenario, "fatal-and-disconnect") ? ESP_ERR_NO_MEM : 37));
++        assert(!n.transport_connected && !n.client_started);
++        emit_disconnect(&n, 7, 99); assert(queued == 0); /* Old callbacks cannot affect a reconnect. */
++    }
++    if (inject_busy) assert(terminal_at_data_count == 1);
++    if (!strcmp(scenario, "full-ready")) {
++        n.state = ESP_OPENCLAW_NODE_INTERNAL_READY; n.active_transport_id = 8;
++        n.transport_connected = n.client_started = true;
++        emit_disconnect(&n, 8, 42); esp_openclaw_node_task(&n);
++        assert(terminal_count == 2 && terminal_error == 42 && n.state == ESP_OPENCLAW_NODE_INTERNAL_IDLE);
++    }
++    printf("%s: terminal notifications=%u, data before terminal=%u\n", scenario, terminal_count, terminal_at_data_count);
++    return 0;
++}
+diff --git a/firmware/esp-openclaw-node/scripts/tests/fixtures/test_node_receive.c b/firmware/esp-openclaw-node/scripts/tests/fixtures/test_node_receive.c
+new file mode 100644
+index 0000000..6a5dc50
+--- /dev/null
++++ b/firmware/esp-openclaw-node/scripts/tests/fixtures/test_node_receive.c
+@@ -0,0 +1,166 @@
++// SPDX-License-Identifier: Apache-2.0
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <inttypes.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef int esp_err_t;
++#define ESP_OK 0
++#define ESP_ERR_NO_MEM 0x101
++#define ESP_ERR_INVALID_SIZE 0x104
++#define ESP_OPENCLAW_NODE_MAX_INBOUND_MESSAGE_SIZE 64
++#define ESP_OPENCLAW_NODE_TAG "test"
++#define MALLOC_CAP_INTERNAL 1
++#define MALLOC_CAP_8BIT 2
++enum { ESP_OPENCLAW_NODE_INTERNAL_CONNECTING, ESP_OPENCLAW_NODE_INTERNAL_READY,
++       ESP_OPENCLAW_NODE_INTERNAL_DESTROYING, ESP_OPENCLAW_NODE_INTERNAL_CLOSED };
++typedef int esp_openclaw_node_internal_state_t;
++typedef struct node {
++    esp_openclaw_node_internal_state_t state;
++    uint32_t active_transport_id, fatal_transport_id, failed_receive_transport_id;
++    esp_err_t fatal_transport_err;
++    char *rx_buffer;
++    size_t rx_buffer_len, rx_frame_len, rx_frame_received;
++    int rx_frame_opcode;
++    bool rx_frame_fin, rx_message_started;
++} *esp_openclaw_node_handle_t;
++typedef struct { esp_openclaw_node_handle_t node; uint32_t transport_id; } esp_openclaw_node_transport_event_ctx_t;
++typedef const void *esp_event_base_t;
++enum { WEBSOCKET_EVENT_CONNECTED, WEBSOCKET_EVENT_DISCONNECTED, WEBSOCKET_EVENT_CLOSED,
++       WEBSOCKET_EVENT_ERROR, WEBSOCKET_EVENT_DATA };
++typedef struct {
++    const char *data_ptr;
++    int data_len, payload_len, payload_offset, op_code;
++    bool fin;
++    struct { int esp_tls_last_esp_err, esp_transport_sock_errno; } error_handle;
++} esp_websocket_event_data_t;
++enum { ESP_OPENCLAW_NODE_WORK_MSG_WS_CONNECTED, ESP_OPENCLAW_NODE_WORK_MSG_WS_DISCONNECTED,
++       ESP_OPENCLAW_NODE_WORK_MSG_WS_ERROR, ESP_OPENCLAW_NODE_WORK_MSG_WS_FATAL, ESP_OPENCLAW_NODE_WORK_MSG_DATA };
++typedef struct { int type; uint32_t transport_id; esp_err_t local_err; char *text; } esp_openclaw_node_work_message_t;
++typedef struct { size_t total_free_bytes, largest_free_block; } multi_heap_info_t;
++static esp_openclaw_node_work_message_t messages[16];
++static size_t count, allocation_calls;
++static bool fail_allocation;
++static int locked;
++static char last_log[1024];
++
++void esp_openclaw_node_lock_state(esp_openclaw_node_handle_t node) { (void)node; assert(!locked); locked = 1; }
++void esp_openclaw_node_unlock_state(esp_openclaw_node_handle_t node) { (void)node; assert(locked); locked = 0; }
++bool esp_openclaw_node_state_is_connecting(int state) { return state == ESP_OPENCLAW_NODE_INTERNAL_CONNECTING; }
++const char *esp_openclaw_node_internal_state_name(int state) { (void)state; return "connecting"; }
++bool esp_openclaw_node_should_accept_callback_transport_id_locked(esp_openclaw_node_handle_t, uint32_t);
++void esp_openclaw_node_enqueue_work_message_from_callback(esp_openclaw_node_handle_t node, esp_openclaw_node_work_message_t *message) {
++    (void)node; assert(!locked && count < 16); messages[count++] = *message;
++}
++void heap_caps_get_info(multi_heap_info_t *info, unsigned caps) {
++    assert(caps == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
++    *info = (multi_heap_info_t){1024, 512};
++}
++static void log_message(const char *format, ...) {
++    va_list args; va_start(args, format); vsnprintf(last_log, sizeof(last_log), format, args); va_end(args);
++}
++#define ESP_LOGE(tag, ...) log_message(__VA_ARGS__)
++#define ESP_LOGW(tag, ...) log_message(__VA_ARGS__)
++#define ESP_LOGD(tag, ...) ((void)0)
++static void *receive_realloc(void *memory, size_t size) {
++    ++allocation_calls;
++    return fail_allocation ? NULL : realloc(memory, size);
++}
++#include "transport_clear.inc"
++#include "transport_helpers.inc"
++#define realloc receive_realloc
++#include "transport_receive.inc"
++#undef realloc
++
++static void emit(esp_openclaw_node_handle_t node, int opcode, const char *data,
++                 int bytes, int payload, int offset, bool fin) {
++    esp_openclaw_node_transport_event_ctx_t context = {node, node->active_transport_id};
++    esp_websocket_event_data_t event = {.data_ptr = data, .data_len = bytes, .payload_len = payload,
++        .payload_offset = offset, .op_code = opcode, .fin = fin};
++    websocket_event_handler(&context, NULL, WEBSOCKET_EVENT_DATA, &event);
++    assert(!locked);
++}
++
++int main(int argc, char **argv) {
++    assert(argc == 2);
++    struct node node = {.state = ESP_OPENCLAW_NODE_INTERNAL_CONNECTING, .active_transport_id = 7};
++    if (strcmp(argv[1], "allocation") == 0 || strcmp(argv[1], "allocation-continuation") == 0 ||
++        strcmp(argv[1], "fatal-handoff") == 0) {
++        int opcode = 1;
++        size_t before = 0;
++        if (strcmp(argv[1], "allocation-continuation") == 0) {
++            emit(&node, 1, "xy", 2, 2, 0, false);
++            opcode = 0;
++            before = allocation_calls;
++        }
++        fail_allocation = true;
++        emit(&node, opcode, "ab", 2, 4, 0, true);
++        assert(count == 1 && messages[0].type == ESP_OPENCLAW_NODE_WORK_MSG_WS_FATAL);
++        assert(messages[0].local_err == ESP_ERR_NO_MEM && node.fatal_transport_err == ESP_ERR_NO_MEM);
++        if (strcmp(argv[1], "fatal-handoff") == 0) {
++            /* The worker takes its pending fatal event before transport teardown. */
++            node.fatal_transport_id = 0;
++            node.fatal_transport_err = ESP_OK;
++        }
++        emit(&node, opcode, "cd", 2, 4, 2, true);
++        assert(count == 1 && allocation_calls == before + 1 && node.rx_buffer == NULL);
++        assert(node.failed_receive_transport_id == 7);
++    } else if (strcmp(argv[1], "oversize") == 0) {
++        emit(&node, 1, "a", 1, 65, 0, true);
++        assert(count == 1 && messages[0].local_err == ESP_ERR_INVALID_SIZE && allocation_calls == 0);
++    } else if (strcmp(argv[1], "malformed") == 0) {
++        emit(&node, 0, "a", 1, 1, 0, true);
++        assert(count == 1 && messages[0].local_err == ESP_ERR_INVALID_SIZE);
++    } else if (strcmp(argv[1], "empty-frames") == 0) {
++        emit(&node, 1, NULL, 0, 0, 0, false);
++        emit(&node, 0, NULL, 0, 2, 0, true);
++        emit(&node, 0, "ab", 2, 2, 0, true);
++        assert(count == 1 && messages[0].type == ESP_OPENCLAW_NODE_WORK_MSG_DATA);
++        assert(strcmp(messages[0].text, "ab") == 0);
++        emit(&node, 1, NULL, 0, 0, 0, true);
++        assert(count == 2 && messages[1].type == ESP_OPENCLAW_NODE_WORK_MSG_DATA && messages[1].text[0] == '\0');
++    } else if (strcmp(argv[1], "exact-limit") == 0) {
++        char text[65]; memset(text, 'x', 64); text[64] = '\0';
++        emit(&node, 1, text, 32, 64, 0, true);
++        emit(&node, 1, text + 32, 32, 64, 32, true);
++        assert(count == 1 && messages[0].type == ESP_OPENCLAW_NODE_WORK_MSG_DATA);
++        assert(strcmp(messages[0].text, text) == 0);
++    } else if (strcmp(argv[1], "recovery") == 0) {
++        fail_allocation = true;
++        emit(&node, 1, "ab", 2, 2, 0, true);
++        assert(count == 1 && messages[0].local_err == ESP_ERR_NO_MEM);
++        fail_allocation = false;
++        node.active_transport_id = 8;
++        node.fatal_transport_id = 0;
++        node.fatal_transport_err = ESP_OK;
++        node.failed_receive_transport_id = 0;
++        emit(&node, 1, "cd", 2, 2, 0, true);
++        assert(count == 2 && messages[1].type == ESP_OPENCLAW_NODE_WORK_MSG_DATA);
++        assert(strcmp(messages[1].text, "cd") == 0);
++    } else if (strcmp(argv[1], "bad-offset") == 0 || strcmp(argv[1], "changed-empty-header") == 0) {
++        bool empty_header = strcmp(argv[1], "changed-empty-header") == 0;
++        emit(&node, 1, empty_header ? NULL : "ab", empty_header ? 0 : 2, 4, 0, true);
++        emit(&node, 1, "cd", 2, empty_header ? 5 : 4, 0, true);
++        assert(count == 1 && messages[0].type == ESP_OPENCLAW_NODE_WORK_MSG_WS_FATAL);
++        assert(messages[0].local_err == ESP_ERR_INVALID_SIZE && node.rx_buffer == NULL);
++    } else {
++        if (strcmp(argv[1], "zero-first") == 0) {
++            emit(&node, 1, NULL, 0, 4, 0, true);
++            emit(&node, 1, NULL, 0, 4, 0, true);
++        }
++        emit(&node, 1, "ab", 2, 4, 0, strcmp(argv[1], "valid") != 0);
++        if (strcmp(argv[1], "zero-middle") == 0) emit(&node, 1, NULL, 0, 4, 2, true);
++        emit(&node, 1, "cd", 2, 4, 2, strcmp(argv[1], "valid") != 0);
++        if (strcmp(argv[1], "valid") == 0) emit(&node, 0, "ef", 2, 2, 0, true);
++        assert(count == 1 && messages[0].type == ESP_OPENCLAW_NODE_WORK_MSG_DATA);
++        assert(strcmp(messages[0].text, strcmp(argv[1], "valid") == 0 ? "abcdef" : "abcd") == 0);
++        assert(node.rx_buffer == NULL && !node.rx_message_started);
++    }
++    for (size_t i = 0; i < count; ++i) free(messages[i].text);
++    esp_openclaw_node_clear_data_buffer_locked(&node);
++    printf("receive scenario %s passed\n", argv[1]);
++}
+diff --git a/firmware/esp-openclaw-node/scripts/tests/test_node_connect_timeout.py b/firmware/esp-openclaw-node/scripts/tests/test_node_connect_timeout.py
+new file mode 100644
+index 0000000..b1b0ba3
+--- /dev/null
++++ b/firmware/esp-openclaw-node/scripts/tests/test_node_connect_timeout.py
+@@ -0,0 +1,71 @@
++"""Run the production connect/start/worker path with a deterministic clock."""
++
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++
++ROOT = Path(__file__).resolve().parents[2]
++
++
++class NodeConnectTimeoutTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        temporary = tempfile.TemporaryDirectory(prefix="node-connect-timeout-")
++        cls.addClassCleanup(temporary.cleanup)
++        directory = Path(temporary.name)
++        source_root = Path(os.environ.get("NODE_SOURCE_ROOT", ROOT))
++        sources = source_root / "components/esp-openclaw-node/src"
++        selections = (
++            ("esp_openclaw_node.c", "void esp_openclaw_node_clear_session_wait_state_locked(", "void esp_openclaw_node_set_pending_control_locked("),
++            ("esp_openclaw_node_transport.c", "esp_err_t esp_openclaw_node_start_transport_for_active_source(", "void esp_openclaw_node_send_challenge_kick_ping("),
++            ("esp_openclaw_node_runtime.c", "bool esp_openclaw_node_cancel_active_connect_if_requested(", "esp_err_t esp_openclaw_node_enqueue_work_message("),
++            ("esp_openclaw_node_runtime.c", "static bool cancel_connect_request_before_start(", "static void handle_request_disconnect("),
++            ("esp_openclaw_node_runtime.c", "static void process_pending_transport_events(", "static void rollback_pending_control_locked("),
++        )
++        for index, (filename, start, end) in enumerate(selections):
++            source = (sources / filename).read_text()
++            (directory / f"production_{index}.inc").write_text(
++                source[source.index(start):source.index(end)]
++            )
++        control = (sources / "esp_openclaw_node.c").read_text()
++        start = control.index("bool esp_openclaw_node_connect_cancel_pending_locked(")
++        end = control.index("esp_err_t esp_openclaw_node_connect_cancel(", start)
++        (directory / "cancel_predicates.inc").write_text(control[start:end])
++        constants = (source_root / "components/esp-openclaw-node/private_include/esp_openclaw_node_internal.h").read_text()
++        (directory / "timeout_constant.inc").write_text(next(
++            line for line in constants.splitlines()
++            if line.startswith("#define ESP_OPENCLAW_NODE_CONNECT_TIMEOUT_MS ")
++        ) + "\n")
++        cls.binary = directory / "node-connect-timeout"
++        subprocess.run([
++            os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
++            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
++            "-I", str(directory),
++            str(Path(__file__).parent / "fixtures/test_node_connect_timeout.c"),
++            "-o", str(cls.binary),
++        ], check=True, timeout=60)
++
++    def test_authority_revoked_during_transport_preparation(self):
++        for scenario in ("revoked-during-init", "destroy-during-init"):
++            with self.subTest(scenario=scenario):
++                result = subprocess.run(
++                    [str(self.binary), scenario],
++                    capture_output=True, text=True, timeout=10,
++                )
++                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++
++    def test_accepted_connect_deadline(self):
++        for scenario in ("idle", "busy", "zero-clock", "ready", "destroying"):
++            with self.subTest(scenario=scenario):
++                result = subprocess.run(
++                    [str(self.binary), scenario],
++                    capture_output=True, text=True, timeout=10,
++                )
++                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/firmware/esp-openclaw-node/scripts/tests/test_node_disconnect_queue.py b/firmware/esp-openclaw-node/scripts/tests/test_node_disconnect_queue.py
+new file mode 100644
+index 0000000..b84df76
+--- /dev/null
++++ b/firmware/esp-openclaw-node/scripts/tests/test_node_disconnect_queue.py
+@@ -0,0 +1,45 @@
++"""Exercise production callback admission, terminal handlers and worker under queue pressure."""
++
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++
++ROOT = Path(__file__).resolve().parents[2]
++
++
++class NodeDisconnectQueueTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        temporary = tempfile.TemporaryDirectory(prefix="node-disconnect-queue-")
++        cls.addClassCleanup(temporary.cleanup)
++        directory = Path(temporary.name)
++        root = Path(os.environ.get("NODE_SOURCE_ROOT", ROOT))
++        source = (root / "components/esp-openclaw-node/src/esp_openclaw_node_runtime.c").read_text()
++        ranges = (
++            ("esp_err_t esp_openclaw_node_enqueue_work_message(", "static bool cancel_connect_request_before_start("),
++            ("static void handle_ws_disconnected(", "static void handle_shutdown_request("),
++            ("static bool process_work_message(", "static void rollback_pending_control_locked("),
++        )
++        for index, (start, end) in enumerate(ranges):
++            (directory / f"production_{index}.inc").write_text(source[source.index(start):source.index(end)])
++        cls.binary = directory / "node-disconnect-queue"
++        subprocess.run([
++            os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
++            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", str(directory),
++            str(Path(__file__).parent / "fixtures/test_node_disconnect_queue.c"),
++            "-o", str(cls.binary),
++        ], check=True, timeout=60)
++
++    def test_terminal_delivery_and_transport_ownership(self):
++        for scenario in ("full-ready", "full-connecting", "busy", "normal", "stale",
++                         "replaced", "replaced-during-enqueue", "destroying", "closed", "fatal-and-disconnect"):
++            with self.subTest(scenario=scenario):
++                result = subprocess.run([str(self.binary), scenario], capture_output=True, text=True, timeout=10)
++                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/firmware/esp-openclaw-node/scripts/tests/test_node_receive.py b/firmware/esp-openclaw-node/scripts/tests/test_node_receive.py
+new file mode 100644
+index 0000000..57eb5ed
+--- /dev/null
++++ b/firmware/esp-openclaw-node/scripts/tests/test_node_receive.py
+@@ -0,0 +1,47 @@
++"""Exercise the production WebSocket receive callback with SDK event chunks."""
++
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++
++ROOT = Path(__file__).resolve().parents[2]
++
++
++class NodeReceiveTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        temporary = tempfile.TemporaryDirectory(prefix="node-receive-")
++        cls.addClassCleanup(temporary.cleanup)
++        directory = Path(temporary.name)
++        source_root = Path(os.environ.get("NODE_SOURCE_ROOT", ROOT))
++        source = (source_root / "components/esp-openclaw-node/src/esp_openclaw_node_transport.c").read_text()
++        start = source.index("static void enqueue_fatal_message_error(")
++        end = source.index("esp_err_t esp_openclaw_node_validate_tls_preflight(", start)
++        (directory / "transport_helpers.inc").write_text(source[start:end])
++        start = source.index("static esp_err_t local_err_from_ws_event(")
++        (directory / "transport_receive.inc").write_text(source[start:])
++        source = (source_root / "components/esp-openclaw-node/src/esp_openclaw_node.c").read_text()
++        start = source.index("void esp_openclaw_node_clear_data_buffer_locked(")
++        end = source.index("void esp_openclaw_node_free_work_message_payload(", start)
++        (directory / "transport_clear.inc").write_text(source[start:end])
++        cls.binary = directory / "node-receive"
++        subprocess.run([
++            os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
++            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", str(directory),
++            str(Path(__file__).parent / "fixtures/test_node_receive.c"), "-o", str(cls.binary),
++        ], check=True, timeout=60)
++
++    def test_receive_events(self):
++        for scenario in ("valid", "allocation", "allocation-continuation", "oversize", "malformed",
++                         "zero-first", "zero-middle", "empty-frames", "exact-limit", "recovery", "fatal-handoff",
++                         "bad-offset", "changed-empty-header"):
++            with self.subTest(scenario=scenario):
++                result = subprocess.run([str(self.binary), scenario], capture_output=True, text=True, timeout=10)
++                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()

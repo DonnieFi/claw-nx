@@ -1,0 +1,317 @@
+diff --git a/firmware/esp-openclaw-node/components/esp-openclaw-node-provisioning/esp_openclaw_node_example_saved_session_reconnect.c b/firmware/esp-openclaw-node/components/esp-openclaw-node-provisioning/esp_openclaw_node_example_saved_session_reconnect.c
+index 85fc869..06a1ae3 100644
+--- a/firmware/esp-openclaw-node/components/esp-openclaw-node-provisioning/esp_openclaw_node_example_saved_session_reconnect.c
++++ b/firmware/esp-openclaw-node/components/esp-openclaw-node-provisioning/esp_openclaw_node_example_saved_session_reconnect.c
+@@ -32,7 +32,7 @@ static void esp_openclaw_node_example_saved_session_reconnect_task(void *arg)
+                 break;
+             }
+
+-            vTaskDelay(pdMS_TO_TICKS(1000));
++            vTaskDelay(pdMS_TO_TICKS(3000));
+
+             /* Reload NVS in the component: an in-memory session precheck can
+              * miss a token saved by a later console pairing. */
+@@ -99,8 +99,7 @@ void esp_openclaw_node_example_saved_session_reconnect_handle_event(
+         const esp_openclaw_node_connect_failed_event_t *failed = event_data;
+         should_retry =
+             failed != NULL &&
+-            (failed->reason == ESP_OPENCLAW_NODE_CONNECT_FAILURE_TRANSPORT_START_FAILED ||
+-             failed->reason == ESP_OPENCLAW_NODE_CONNECT_FAILURE_CONNECTION_LOST);
++            failed->reason != ESP_OPENCLAW_NODE_CONNECT_FAILURE_CANCELED;
+     } else if (event == ESP_OPENCLAW_NODE_EVENT_DISCONNECTED) {
+         const esp_openclaw_node_disconnected_event_t *disconnected = event_data;
+         should_retry =
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/main/CMakeLists.txt b/firmware/esp-openclaw-node/examples/esp32-node/main/CMakeLists.txt
+index 30df60b..fc0dbe7 100644
+--- a/firmware/esp-openclaw-node/examples/esp32-node/main/CMakeLists.txt
++++ b/firmware/esp-openclaw-node/examples/esp32-node/main/CMakeLists.txt
+@@ -3,6 +3,7 @@ idf_component_register(
+         "app_main.c"
+         "claw_box_display.c"
+         "claw_box_touch.c"
++        "claw_buoy_qnx_lan.c"
+         "esp_openclaw_node_example_aht20_node_cmd.c"
+         "esp_openclaw_node_example_adc_node_cmd.c"
+         "esp_openclaw_node_example_ble_node_cmd.c"
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/main/app_main.c b/firmware/esp-openclaw-node/examples/esp32-node/main/app_main.c
+index f5f061c..b0e048f 100644
+--- a/firmware/esp-openclaw-node/examples/esp32-node/main/app_main.c
++++ b/firmware/esp-openclaw-node/examples/esp32-node/main/app_main.c
+@@ -14,7 +14,11 @@
+ #include "esp_openclaw_node.h"
+ #include "esp_openclaw_node_wifi.h"
+
++#include <stdio.h>
++#include <string.h>
+ #include "claw_box_display.h"
++#include "claw_buoy_qnx_lan.h"
++#include "buoy_site_config.h"
+ #include "esp_event.h"
+ #include "esp_heap_caps.h"
+ #include "esp_log.h"
+@@ -71,6 +75,37 @@ static void failed_alloc(size_t size, uint32_t caps, const char *function)
+     ESP_EARLY_LOGW(TAG, "heap allocation failed: size=%u caps=%u function=%s", (unsigned)size, (unsigned)caps, function);
+ }
+
++static void on_qnx_buoy_alert(const claw_buoy_qnx_state_t *st, void *user_ctx)
++{
++    (void)user_ctx;
++    if (!st) return;
++    char title[64];
++    char body[256];
++    bool urgent = (strcmp(st->level, "warning_2") == 0);
++    if (st->action == CLAW_BUOY_QNX_ACT_CLEAR_ALERT || strcmp(st->level, "normal") == 0) {
++        claw_box_display_qnx_alert("QNX CLEAR", "Local alert cleared (normal)", false, false);
++        return;
++    }
++    if (st->action == CLAW_BUOY_QNX_ACT_SYNC_ACK || st->acked) {
++        snprintf(title, sizeof(title), "QNX ACK SYNC (%s)", st->level);
++        snprintf(body, sizeof(body), "Acknowledged ev=%lu rev=%lu [%s]",
++                 (unsigned long)st->event_id, (unsigned long)st->revision, st->classification);
++        claw_box_display_qnx_alert(title, body, false, false);
++        return;
++    }
++    if (st->action == CLAW_BUOY_QNX_ACT_DISPLAY_PERSONALITY && st->text[0] != '\0') {
++        snprintf(title, sizeof(title), "DEX (%s)", urgent ? "URGENT" : "QNX ALERT");
++        snprintf(body, sizeof(body), "%s\n[ev=%lu rev=%lu | Tap to ACK]",
++                 st->text, (unsigned long)st->event_id, (unsigned long)st->revision);
++        claw_box_display_qnx_alert(title, body, urgent, !st->acked);
++        return;
++    }
++    snprintf(title, sizeof(title), "QNX %s", urgent ? "URGENT ALERT" : "LOCAL ALERT");
++    snprintf(body, sizeof(body), "[%s / %s]\nev=%lu rev=%lu\nTap screen to ACK locally",
++             st->level, st->classification, (unsigned long)st->event_id, (unsigned long)st->revision);
++    claw_box_display_qnx_alert(title, body, urgent, !st->acked);
++}
++
+ void app_main(void)
+ {
+     ESP_ERROR_CHECK(heap_caps_register_failed_alloc_callback(failed_alloc));
+@@ -94,6 +129,27 @@ void app_main(void)
+     ESP_ERROR_CHECK(esp_openclaw_node_example_repl_start(s_node));
+     err = claw_box_display_start(s_node);
+     if (err != ESP_OK) ESP_LOGE(TAG, "Display unavailable: %s; node continues", esp_err_to_name(err));
++    if (BUOY_QNX_HMAC_SECRET[0] != '\0' && BUOY_QNX_ORCH_HMAC_SECRET[0] != '\0') {
++        const claw_buoy_qnx_config_t qnx_cfg = {
++            .qnx_ip           = BUOY_QNX_IP,
++            .qnx_buoy_port    = BUOY_QNX_PORT,
++            .qnx_ingress_port = 41234,
++            .listen_port      = BUOY_LOCAL_PORT,
++            .qnx_peer_id      = BUOY_QNX_ORCH_PEER_ID,
++            .qnx_key_id       = BUOY_QNX_ORCH_KEY_ID,
++            .qnx_hmac_secret  = BUOY_QNX_ORCH_HMAC_SECRET,
++            .buoy_peer_id     = BUOY_QNX_PEER_ID,
++            .buoy_entity_id   = BUOY_QNX_ENTITY_ID,
++            .buoy_key_id      = BUOY_QNX_KEY_ID,
++            .buoy_hmac_secret = BUOY_QNX_HMAC_SECRET,
++            .on_alert         = on_qnx_buoy_alert,
++            .user_ctx         = NULL,
++        };
++        esp_err_t qnx_err = claw_buoy_qnx_lan_start(&qnx_cfg);
++        if (qnx_err != ESP_OK) {
++            ESP_LOGE(TAG, "QNX LAN bridge start failed: %s", esp_err_to_name(qnx_err));
++        }
++    }
+     ESP_ERROR_CHECK(
+         esp_openclaw_node_example_saved_session_reconnect_start(
+             &s_saved_session_reconnect,
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/main/buoy_site_config.h b/firmware/esp-openclaw-node/examples/esp32-node/main/buoy_site_config.h
+index 98b37ae..2bf5642 100644
+--- a/firmware/esp-openclaw-node/examples/esp32-node/main/buoy_site_config.h
++++ b/firmware/esp-openclaw-node/examples/esp32-node/main/buoy_site_config.h
+@@ -41,6 +41,36 @@
+ #ifndef BUOY_ACTION_SESSION_KEY
+ #define BUOY_ACTION_SESSION_KEY "agent:main:node:claw-buoy-actions"
+ #endif
++#ifndef BUOY_QNX_PEER_ID
++#define BUOY_QNX_PEER_ID "buoy.office.1"
++#endif
++#ifndef BUOY_QNX_ENTITY_ID
++#define BUOY_QNX_ENTITY_ID "buoy.office"
++#endif
++#ifndef BUOY_QNX_KEY_ID
++#define BUOY_QNX_KEY_ID "test-buoy-office"
++#endif
++#ifndef BUOY_QNX_HMAC_SECRET
++#define BUOY_QNX_HMAC_SECRET ""
++#endif
++#ifndef BUOY_QNX_ORCH_PEER_ID
++#define BUOY_QNX_ORCH_PEER_ID "qnx.orchestrator"
++#endif
++#ifndef BUOY_QNX_ORCH_KEY_ID
++#define BUOY_QNX_ORCH_KEY_ID "test-qnx-orchestrator"
++#endif
++#ifndef BUOY_QNX_ORCH_HMAC_SECRET
++#define BUOY_QNX_ORCH_HMAC_SECRET ""
++#endif
++#ifndef BUOY_QNX_IP
++#define BUOY_QNX_IP "192.0.2.10"
++#endif
++#ifndef BUOY_QNX_PORT
++#define BUOY_QNX_PORT 41235
++#endif
++#ifndef BUOY_LOCAL_PORT
++#define BUOY_LOCAL_PORT 41236
++#endif
+ #if BUOY_DARK_START_HOUR < 0 || BUOY_DARK_START_HOUR > 23 || BUOY_DARK_END_HOUR < 0 || BUOY_DARK_END_HOUR > 23
+ #error "Dark hours must be between 0 and 23; equal hours disable scheduled dimming"
+ #endif
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.c b/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.c
+index 9d1a0a5..82f012c 100644
+--- a/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.c
++++ b/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.c
+@@ -25,6 +25,7 @@
+ #include "lvgl.h"
+ #include "claw_logo_small.h"
+ #include "claw_box_touch.h"
++#include "claw_buoy_qnx_lan.h"
+ #include "buoy_ui_rules.h"
+ #include "buoy_site_config.h"
+
+@@ -60,6 +61,7 @@ static unsigned queued_count;
+ static bool sensor_valid;
+ static double temperature, humidity;
+ static int64_t sensor_time_us;
++static bool qnx_alert_visible;
+
+ typedef enum { SCREEN_CONNECTING, SCREEN_LOGO, SCREEN_MESSAGE } screen_mode_t;
+ static screen_mode_t screen_mode = SCREEN_CONNECTING;
+@@ -338,6 +340,13 @@ static void poll_touch(void)
+             /* Wake has immediate visual receipt but never sends an accidental ping. */
+             if(waking){snprintf(action_status,sizeof(action_status),"Awake - tap a button");press_consumed=true;}
+             else if(touch_test){press_consumed=true;}
++            else if(qnx_alert_visible){
++                (void)claw_buoy_qnx_send_ack();
++                qnx_alert_visible=false;
++                if(screen_mode==SCREEN_MESSAGE){advance_message(now);}
++                snprintf(action_status,sizeof(action_status),"QNX alert ACK sent");
++                press_consumed=true;
++            }
+             else if(!calibration_stage&&screen_mode!=SCREEN_MESSAGE&&buoy_press_target(page,overlay,start_x,start_y)){
+                 int target=buoy_action_target(overlay==2,start_x,start_y);
+                 if(overlay==2){
+@@ -445,6 +454,45 @@ void claw_box_display_sensor(double t, double h)
+     dirty = true;
+     xSemaphoreGive(lock);
+ }
++void claw_box_display_qnx_alert(const char *title, const char *body, bool urgent, bool active)
++{
++    (void)urgent;
++    if (!ready || !lock) return;
++    xSemaphoreTake(lock, portMAX_DELAY);
++    wake_requested = true;
++    qnx_alert_visible = active;
++    if (body && body[0]) {
++        snprintf(reply_text, sizeof(reply_text), "%s", body);
++        snprintf(sender_text, sizeof(sender_text), "%s", (title && title[0]) ? title : "QNX ALERT");
++        message_started_us = 0;
++        message_page = 0;
++        screen_mode = SCREEN_MESSAGE;
++    } else if (!active && screen_mode == SCREEN_MESSAGE) {
++        screen_mode = SCREEN_LOGO;
++        reply_text[0] = 0;
++        message_pages = 1;
++    }
++    dirty = true;
++    xSemaphoreGive(lock);
++}
++static int serial_qnx_ack(int argc, char **argv)
++{
++    (void)argc; (void)argv;
++    esp_err_t ack_err = claw_buoy_qnx_send_ack();
++    bool sent = (ack_err == ESP_OK);
++    if (lock) {
++        xSemaphoreTake(lock, portMAX_DELAY);
++        qnx_alert_visible = false;
++        if (screen_mode == SCREEN_MESSAGE) {
++            advance_message(esp_timer_get_time());
++        }
++        snprintf(action_status, sizeof(action_status), "%s", sent ? "QNX alert ACK sent" : "No active QNX alert");
++        dirty = true;
++        xSemaphoreGive(lock);
++    }
++    printf("qnx-ack sent=%s\n", sent ? "true" : "false");
++    return sent ? 0 : 1;
++}
+ static bool flushed(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *event, void *ctx)
+ {
+     (void)io; (void)event;
+@@ -533,7 +581,7 @@ static void ui_task(void *arg)
+         }
+         /* Pause each unread page's dwell timer while asleep. */
+         if(asleep&&screen_mode==SCREEN_MESSAGE)message_started_us=0;
+-        if(screen_mode==SCREEN_MESSAGE && !asleep) {
++        if(screen_mode==SCREEN_MESSAGE && !asleep && !qnx_alert_visible) {
+             if(!message_started_us)message_started_us=now_us;
+             if(now_us-message_started_us>6000000)advance_message(now_us);
+         }
+@@ -758,6 +806,8 @@ static esp_err_t state_command(esp_openclaw_node_handle_t node,void *ctx,const c
+     cJSON_AddNumberToObject(p,"contentPage",content_page[overlay==1?1:0]+1);cJSON_AddNumberToObject(p,"contentPages",content_pages[overlay==1?1:0]);
+     cJSON_AddNumberToObject(p,"messagePage",message_page+1);cJSON_AddNumberToObject(p,"messagePages",message_pages);
+     cJSON_AddBoolToObject(p,"messageVisible",screen_mode==SCREEN_MESSAGE);cJSON_AddStringToObject(p,"messageText",reply_text);
++    claw_buoy_qnx_state_t qst={0};bool qhave=claw_buoy_qnx_get_state(&qst);
++    cJSON_AddBoolToObject(p,"qnxAlertVisible",qnx_alert_visible);cJSON_AddBoolToObject(p,"qnxAlertActive",qhave&&!qst.acked&&qst.event_id>0);
+     cJSON_AddStringToObject(p,"pageText",page_text);
+     cJSON_AddNumberToObject(p,"page",page+1);cJSON_AddBoolToObject(p,"asleep",asleep);cJSON_AddStringToObject(p,"sleepDisplayMode","black-pixels-pwm-off");cJSON_AddNumberToObject(p,"idleSeconds",(esp_timer_get_time()-last_touch_us)/1000000);cJSON_AddBoolToObject(p,"alarmEnabled",alarm_enabled);
+     cJSON_AddNumberToObject(p,"alarmMinute",alarm_minute);cJSON_AddBoolToObject(p,"clockSynced",time(NULL)>1700000000);
+@@ -785,6 +835,7 @@ static esp_err_t state_command(esp_openclaw_node_handle_t node,void *ctx,const c
+ void claw_box_display_status(const char *text) { (void)text; }
+ void claw_box_display_connected(void) {}
+ void claw_box_display_sensor(double t, double h) { (void)t; (void)h; }
++void claw_box_display_qnx_alert(const char *title, const char *body, bool urgent, bool active) { (void)title; (void)body; (void)urgent; (void)active; }
+ #endif
+
+ esp_err_t claw_box_display_start(esp_openclaw_node_handle_t node)
+@@ -956,6 +1007,9 @@ esp_err_t claw_box_display_start(esp_openclaw_node_handle_t node)
+     const esp_console_cmd_t page_cmd = {.command="display-page", .help="Select left/home or right/hello page", .func=serial_page};
+     err = esp_console_cmd_register(&page_cmd);
+     if (err != ESP_OK) goto fail_lvgl;
++    const esp_console_cmd_t qnx_ack_cmd = {.command="qnx-ack", .help="Acknowledge active QNX LAN alert", .func=serial_qnx_ack};
++    err = esp_console_cmd_register(&qnx_ack_cmd);
++    if (err != ESP_OK) goto fail_lvgl;
+     static const esp_openclaw_node_command_t command = {.name="display.text", .handler=text_command};
+     err = esp_openclaw_node_register_capability(node, "display");
+     if (err != ESP_OK) goto fail_lvgl;
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.h b/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.h
+index 61bec96..298522d 100644
+--- a/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.h
++++ b/firmware/esp-openclaw-node/examples/esp32-node/main/claw_box_display.h
+@@ -20,3 +20,4 @@ esp_err_t claw_box_display_start(esp_openclaw_node_handle_t node);
+ void claw_box_display_status(const char *status);
+ void claw_box_display_connected(void);
+ void claw_box_display_sensor(double temperature, double humidity);
++void claw_box_display_qnx_alert(const char *title, const char *body, bool urgent, bool active);
+diff --git a/firmware/esp-openclaw-node/examples/esp32-node/main/esp_openclaw_node_example_aht20_node_cmd.c b/firmware/esp-openclaw-node/examples/esp32-node/main/esp_openclaw_node_example_aht20_node_cmd.c
+index 73c0e6a..9f2f7ec 100644
+--- a/firmware/esp-openclaw-node/examples/esp32-node/main/esp_openclaw_node_example_aht20_node_cmd.c
++++ b/firmware/esp-openclaw-node/examples/esp32-node/main/esp_openclaw_node_example_aht20_node_cmd.c
+@@ -13,6 +13,7 @@
+ #include "esp_console.h"
+
+ #include "claw_box_display.h"
++#include "claw_buoy_qnx_lan.h"
+ #include "cJSON.h"
+ #include "driver/i2c_master.h"
+ #include "esp_check.h"
+@@ -115,6 +116,7 @@ static esp_err_t read_aht20_locked(
+     double temperature = (temperature_raw * 200.0) / 1048576.0 - 50.0;
+
+     claw_box_display_sensor(temperature, humidity);
++    (void)claw_buoy_qnx_send_aht20(temperature, humidity, true);
+
+     cJSON *payload = cJSON_CreateObject();
+     if (payload == NULL) {
+@@ -155,8 +157,11 @@ static void sensor_display_task(void *context)
+         esp_openclaw_node_error_t error = {0};
+         esp_err_t err = handle_aht20_read(NULL, NULL, "{}", 2, &payload, &error);
+         free(payload);
+-        if (err != ESP_OK) ESP_LOGW(TAG, "Local sensor sample failed: %s", esp_err_to_name(err));
+-        vTaskDelay(pdMS_TO_TICKS(30000));
++        if (err != ESP_OK) {
++            ESP_LOGW(TAG, "Local sensor sample failed: %s", esp_err_to_name(err));
++            (void)claw_buoy_qnx_send_aht20(0.0, 0.0, false);
++        }
++        vTaskDelay(pdMS_TO_TICKS(15000));
+     }
+ }
+ #endif

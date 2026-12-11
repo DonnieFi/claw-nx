@@ -1,4 +1,4 @@
-import { dexMoodForState, renderDexSvg } from "./dex.mjs";
+import { officeSensor, dexMoodForState, renderDexSvg } from "./dex.mjs";
 
 /* Pure projection helpers: console never computes alert rules or thresholds. */
 
@@ -7,7 +7,7 @@ export function formatClassification(cls) {
     case "room_incident":
       return { text: "[ROOM INCIDENT]", tone: "crit", detail: "Indoor hot while outdoor is cooler" };
     case "weather":
-      return { text: "[WEATHER — NOT ROOM FAULT]", tone: "warn", detail: "Indoor and outdoor both elevated" };
+      return { text: "[WEATHER — NOT ROOM FAULT]", tone: "warn", detail: "Indoor minus outdoor below margin" };
     case "unknown":
       return { text: "[UNKNOWN OUTDOOR CONTEXT]", tone: "warn", detail: "Outdoor missing/stale; indoor rule unchanged" };
     default:
@@ -86,6 +86,7 @@ export function buildViewModel({
   error = null,
 }) {
   const inc = state?.active_incident || null;
+  const current = connected && officeSensor(state?.indoor_sensors)?.freshness === "fresh";
   const mood = dexMoodForState(state, connected);
   const cls = formatClassification(inc ? inc.classification : state?.heat_classification);
   const outdoor = state?.outdoor_context || {
@@ -104,6 +105,7 @@ export function buildViewModel({
 
   return {
     connected,
+    current,
     error,
     mood,
     serverUtc: state?.server_utc || null,
@@ -112,8 +114,9 @@ export function buildViewModel({
       adapter: connected
         ? { text: "ADAPTER: [CONNECTED]", tone: "ok" }
         : { text: "ADAPTER: [DISCONNECTED — RECONNECTING]", tone: "crit" },
-      qnx: connected
-        ? { text: "QNX LOCAL CONTROL: [AUTHORITATIVE]", tone: "ok" }
+      qnx: current
+        ? { text: "QNX INPUT: [FRESH]", tone: "ok" }
+        : connected ? { text: "QNX INPUT: [NO FRESH OFFICE DATA]", tone: "warn" }
         : { text: "QNX LOCAL CONTROL: [UNKNOWN — ADAPTER UNREACHABLE]", tone: "warn" },
       openclaw: { text: "OPENCLAW CONSOLE: [PROJECTION ONLY]", tone: "muted" },
     },
@@ -122,8 +125,8 @@ export function buildViewModel({
         ? "[UNKNOWN — ADAPTER DISCONNECTED]"
         : inc
           ? `[${String(inc.state).toUpperCase()}]`
-          : "[NORMAL]",
-      tone: !connected
+          : current ? "[NORMAL]" : "[UNKNOWN]",
+      tone: !connected || (!current && !inc)
         ? "warn"
         : !inc || inc.state === "normal"
           ? "ok"
@@ -175,7 +178,7 @@ export function escapeHtml(value) {
 }
 
 export function renderSummaryRibbon(vm) {
-  const dht = vm.indoorSensors.find((s) => s.entity_id.includes("dht")) || vm.indoorSensors[0] || null;
+  const dht = officeSensor(vm.indoorSensors);
   const out = vm.outdoor;
   const inc = vm.incident.raw;
   const esc = vm.escalation;
@@ -187,21 +190,16 @@ export function renderSummaryRibbon(vm) {
   const outTone = out?.status === "fresh" ? "tone-ok" : "tone-warn";
 
   const incTone = vm.incident.tone === "crit" ? "tone-crit" : vm.incident.tone === "warn" ? "tone-warn" : "tone-ok";
-  const incSub = inc ? `ev=${inc.event_id} rev=${inc.revision} · ${vm.incident.ackLabel}` : "No active room alert";
+  const incSub = inc ? `ev=${inc.event_id} rev=${inc.revision} · ${vm.incident.ackLabel}` : vm.current ? "No active room alert" : "No current projection";
 
   const agentStatus = esc.latestDelivery?.outcomes?.agent?.status;
-  const escVal = !vm.connected
-    ? "OFFLINE (QUEUED ON qnx6)"
-    : esc.lampActive
-      ? `ACTIVE (${esc.lampLabel} FLASH 3x)`
-      : agentStatus === "completed"
-        ? "DISPATCHED · BERNIE OK"
-        : agentStatus === "pending"
-          ? "WAKING OPENCLAW/BERNIE..."
-          : agentStatus === "failed"
-            ? `AGENT ERROR (${esc.latestDelivery?.outcomes?.agent?.error || "ERR"})`
-            : "STANDBY (OFF RULE PATH)";
-  const escTone = !vm.connected || agentStatus === "failed" ? "tone-warn" : esc.lampActive ? "tone-crit" : "tone-cyan";
+  const escVal = !vm.connected ? "STATUS UNKNOWN"
+    : agentStatus === "failed" ? "LAST AGENT RUN FAILED"
+    : agentStatus === "pending" ? "AGENT RUN PENDING"
+    : agentStatus === "completed" ? "LAST AGENT RUN COMPLETE"
+    : esc.lampActive ? "LAMP REQUEST RECORDED"
+    : "NO RECENT RUN";
+  const escTone = !vm.connected || agentStatus === "failed" ? "tone-warn" : "tone-cyan";
 
   return [
     `<div class="kpi-tile ${indoorTone}">
@@ -222,7 +220,7 @@ export function renderSummaryRibbon(vm) {
     `<div class="kpi-tile ${escTone}">
       <span class="kpi-label">OPENCLAW ESCALATION (${escapeHtml(esc.agentModel)})</span>
       <span class="kpi-value">${escapeHtml(escVal)}</span>
-      <span class="kpi-sub">DISCORD #SHOPTALK + HA ${escapeHtml(esc.haEntityId)}</span>
+      <span class="kpi-sub">TARGETS: DISCORD + HA ${escapeHtml(esc.haEntityId)}</span>
     </div>`,
   ].join("");
 }
@@ -238,27 +236,27 @@ export function renderFlowchartSvg(vm) {
   const isWeather = isHot && cls === "weather";
   const isUnknownOut = isHot && cls === "unknown";
 
-  const dht = vm.indoorSensors.find((s) => s.entity_id.includes("dht")) || vm.indoorSensors[0] || null;
-  const buoy = vm.indoorSensors.find((s) => s.entity_id.includes("buoy")) || vm.indoorSensors[1] || null;
+  const dht = officeSensor(vm.indoorSensors);
+  const buoy = vm.indoorSensors.find((s) => s.entity_id.includes("buoy"));
   const out = vm.outdoor;
   const esc = vm.escalation;
 
   const dhtTemp = dht?.readings?.temp_c !== undefined ? `${dht.readings.temp_c}°C` : "--°C";
   const dhtHum = dht?.readings?.humidity_pct !== undefined ? `${dht.readings.humidity_pct}% RH` : "NO DATA";
-  const dhtFresh = dht?.freshness === "fresh";
+  const dhtFresh = vm.current;
 
   const buoyTemp = buoy?.readings?.temp_c !== undefined ? `${buoy.readings.temp_c}°C` : "--°C";
   const buoyHum = buoy?.readings?.humidity_pct !== undefined ? `${buoy.readings.humidity_pct}% RH` : "TOUCH NODE";
-  const buoyFresh = buoy?.freshness === "fresh";
+  const buoyFresh = vm.connected && buoy?.freshness === "fresh";
 
   const outTemp = out?.readings?.temp_c !== undefined ? `${out.readings.temp_c}°C` : "--°C";
   const outStatus = String(out?.status || "missing").toUpperCase();
-  const outFresh = out?.status === "fresh";
+  const outFresh = vm.connected && out?.status === "fresh";
 
-  const shortTimer = !vm.connected
+  const shortTimer = (!vm.current && !inc) || !vm.connected
     ? "QNX UNKNOWN"
     : !inc
-      ? "15.0s IDLE"
+      ? "IDLE"
       : isAcked
         ? "ACK CANCELLED"
         : String(vm.incident.countdown).split(" (")[0];
@@ -268,39 +266,39 @@ export function renderFlowchartSvg(vm) {
   const bBuoyIn = !buoyFresh ? "f-box f-box-warn" : isHot ? "f-box f-box-crit" : "f-box f-box-ok";
   const bOut = !outFresh ? "f-box f-box-warn" : isWeather ? "f-box f-box-warn" : "f-box f-box-ok";
 
-  const wIndoor = isHot ? "wire wire-on-crit" : dhtFresh || buoyFresh ? "wire wire-on-ok" : "wire wire-dashed";
+  const wIndoor = isHot ? "wire wire-on-crit" : dhtFresh ? "wire wire-on-ok" : "wire wire-dashed";
   const wOutdoor = outFresh ? (isWeather ? "wire wire-dashed wire-on-warn" : "wire wire-dashed wire-on-ok") : "wire wire-dashed";
   const wRoomGate = isRoomFault || isUnknownOut ? "wire wire-on-crit" : "wire";
   const wWeatherGate = isWeather ? "wire wire-on-warn" : "wire";
-  const wBuoyOut = isHot ? (isAcked ? "wire wire-on-ok" : "wire wire-on-crit") : "wire wire-on-ok";
+  const wBuoyOut = !vm.current ? "wire wire-dashed" : isHot ? (isAcked ? "wire wire-on-ok" : "wire wire-on-crit") : "wire wire-on-ok";
   const wAckBack = isAcked ? "wire wire-on-ok" : "wire wire-dashed";
-  const wOutbox = !vm.connected ? "wire wire-dashed wire-on-warn" : isEscalated ? "wire wire-on-crit" : "wire wire-on-cyan";
-  const wAgent = !vm.connected ? "wire wire-dashed" : isEscalated || esc.lampActive ? "wire wire-on-crit" : "wire wire-on-cyan";
+  const wOutbox = !vm.current ? "wire wire-dashed wire-on-warn" : isEscalated ? "wire wire-on-crit" : "wire wire-on-cyan";
+  const wAgent = !vm.connected ? "wire wire-dashed" : isEscalated ? "wire wire-on-crit" : "wire wire-on-cyan";
 
-  const bGate1 = isHot ? "f-box f-box-crit" : "f-box f-box-ok";
+  const bGate1 = !vm.current && !isHot ? "f-box f-box-warn" : isHot ? "f-box f-box-crit" : "f-box f-box-ok";
   const bGateRoom = isRoomFault || isUnknownOut ? "f-box f-box-crit" : "f-box";
   const bGateWeather = isWeather ? "f-box f-box-warn" : "f-box";
   const bGateTimer = isEscalated ? "f-box f-box-crit" : isAcked ? "f-box f-box-ok" : isHot ? "f-box f-box-warn" : "f-box";
 
-  const bStateBox = isEscalated ? "f-box f-box-crit" : isHot ? (isAcked ? "f-box f-box-ok" : "f-box f-box-warn") : "f-box f-box-ok";
-  const bActBuoy = isHot ? (isAcked ? "f-box f-box-ok" : "f-box f-box-crit") : "f-box f-box-ok";
-  const bOutbox = !vm.connected ? "f-box f-box-warn" : isEscalated ? "f-box f-box-crit" : "f-box f-box-ok";
-  const bOpenClaw = !vm.connected ? "f-box f-box-warn" : isEscalated || esc.lampActive ? "f-box f-box-crit" : "f-box f-box-cyan";
+  const bStateBox = !vm.current && !isHot ? "f-box f-box-warn" : isEscalated ? "f-box f-box-crit" : isHot ? (isAcked ? "f-box f-box-ok" : "f-box f-box-warn") : "f-box f-box-ok";
+  const bActBuoy = !vm.current && !isHot ? "f-box f-box-warn" : isHot ? (isAcked ? "f-box f-box-ok" : "f-box f-box-crit") : "f-box f-box-ok";
+  const bOutbox = !vm.current ? "f-box f-box-warn" : isEscalated ? "f-box f-box-crit" : "f-box f-box-ok";
+  const bOpenClaw = !vm.connected ? "f-box f-box-warn" : isEscalated ? "f-box f-box-crit" : "f-box f-box-cyan";
 
   const agentOutcome = esc.latestDelivery?.outcomes?.agent;
   const ocHeadline = !vm.connected
-    ? "GATEWAY OFFLINE · LOCAL OK"
+    ? "ADAPTER UNREACHABLE"
     : agentOutcome?.status === "pending"
       ? "WAKING BERNIE..."
       : agentOutcome?.status === "failed"
         ? `BERNIE ERR: ${String(agentOutcome.error || "FAIL").slice(0, 16)}`
         : isEscalated || esc.lampActive
-          ? `DISCORD + ${esc.lampLabel}`
+          ? `TARGET: ${esc.lampLabel}`
           : "STANDBY · GROUNDED TOOLS";
   const ocSub = !vm.connected
-    ? "QNX + BUOY CONTINUE WITHOUT LLM"
+    ? "CHECK BUOY AND /dev/clawx"
     : esc.lampActive
-      ? `${esc.haEntityId} RED FLASH 3x`
+      ? `REQUEST ≠ DEVICE RECEIPT`
       : "WAKES ONLY ON QNX ESCALATION";
 
   const innerDex = vm.dexSvg.replace(/^<svg[^>]*>/, "").replace(/<\/svg>$/, "");
@@ -374,7 +372,7 @@ export function renderFlowchartSvg(vm) {
       <rect width="232" height="82" rx="6" class="${bGate1}" />
       <text x="14" y="24" class="f-gate-title">IF INDOOR &gt;= THRESHOLD</text>
       <text x="14" y="46" class="f-gate-cond">SUSTAINED (CLOCK_MONOTONIC)</text>
-      <text x="14" y="67" class="f-sub">${isHot ? "▶ TRUE (HEAT ACTIVE)" : "▷ FALSE (NOMINAL)"}</text>
+      <text x="14" y="67" class="f-sub">${isHot ? "▶ TRUE (HEAT ACTIVE)" : vm.current ? "▷ NO ACTIVE HEAT" : "▷ INPUT UNKNOWN"}</text>
     </g>
 
     <g transform="translate(266, 212)">
@@ -386,8 +384,8 @@ export function renderFlowchartSvg(vm) {
 
     <g transform="translate(266, 330)">
       <rect width="232" height="82" rx="6" class="${bGateWeather}" />
-      <text x="14" y="24" class="f-gate-title">AND OUTDOOR ALSO HOT</text>
-      <text x="14" y="46" class="f-gate-cond">BOTH ELEVATED (HEATWAVE)</text>
+      <text x="14" y="24" class="f-gate-title">FRESH OUTDOOR READING</text>
+      <text x="14" y="46" class="f-gate-cond">INDOOR − OUTDOOR &lt; MARGIN</text>
       <text x="14" y="67" class="f-sub">${isWeather ? "▶ WEATHER (NOT FAULT)" : "▷ STANDBY"}</text>
     </g>
 
@@ -398,12 +396,12 @@ export function renderFlowchartSvg(vm) {
         ${innerDex}
       </g>
       <text x="164" y="34" class="f-tag">/dev/clawx STATE</text>
-      <text x="164" y="58" class="f-gate-title">${escapeHtml(vm.incident.stateLabel)}</text>
+      <text x="164" y="58" class="f-gate-title">${escapeHtml(vm.connected ? vm.incident.stateLabel.replace("WARNING_1_ESCALATED", "ESCALATED") : "[UNKNOWN]")}</text>
       <text x="164" y="86" class="f-tag">CLASSIFICATION</text>
       <text x="164" y="106" class="f-gate-cond">${escapeHtml(cls.toUpperCase())}</text>
       <text x="164" y="134" class="f-tag">AUTHORITY</text>
       <text x="164" y="154" class="f-sub">QNX 8.0 · 0 LLM CALLS</text>
-      <text x="164" y="174" class="f-tag">${inc ? `EV #${escapeHtml(inc.event_id)} · REV ${escapeHtml(inc.revision)}` : "WATCHING SENSORS"}</text>
+      <text x="164" y="174" class="f-tag">${inc ? `EV #${escapeHtml(inc.event_id)} · REV ${escapeHtml(inc.revision)}` : vm.current ? "WATCHING SENSORS" : "NO CURRENT DATA"}</text>
     </g>
 
     <g transform="translate(546, 294)">
@@ -411,22 +409,22 @@ export function renderFlowchartSvg(vm) {
       <text x="14" y="24" class="f-gate-title">AND NOT ACKED &lt; DEADLINE</text>
       <text x="14" y="46" class="f-gate-cond">CLOCK_MONOTONIC + SIGEV_PULSE</text>
       <text x="14" y="82" class="f-val ${isEscalated ? "f-val-crit" : isAcked ? "" : "f-val-warn"}">${escapeHtml(shortTimer)}</text>
-      <text x="14" y="106" class="f-sub">${isAcked ? "✓ TOUCH ACK CANCELLED TIMER" : isEscalated ? "▶ EXPIRED -&gt; ESCALATE_UPSTREAM" : "TAP BUOY TO ACKNOWLEDGE"}</text>
+      <text x="14" y="106" class="f-sub">${isAcked ? "✓ TOUCH ACK CANCELLED TIMER" : isEscalated ? "▶ ESCALATION STATE" : isHot ? "TAP BUOY TO ACKNOWLEDGE" : "QNX OWNS THE DEADLINE"}</text>
     </g>
 
     <!-- COL 4: LOCAL BUOY + qnx6 OUTBOX + OPENCLAW BERNIE -->
     <g transform="translate(894, 60)">
       <rect width="264" height="112" rx="6" class="${bActBuoy}" />
       <text x="12" y="20" class="f-tag">LOCAL LAN // OFFICE BUOY (ESP32)</text>
-      <text x="12" y="48" class="f-gate-title">${isAcked ? "ACKED BY TOUCH ✓" : isHot ? "ALERTING ON SCREEN !" : "IDLE // READY"}</text>
+      <text x="12" y="48" class="f-gate-title">${isAcked ? "ACK RECORDED" : isHot ? "ALERT REQUESTED" : "NO DISPLAY EVIDENCE"}</text>
       <text x="12" y="72" class="f-sub">${isAcked ? "◀ SIGNED ACK SENT TO QNX" : "QNX UDP · WORKS WITHOUT WAN"}</text>
-      <text x="12" y="95" class="f-tag">OPENCLAW NODE PRESERVED</text>
+      <text x="12" y="95" class="f-tag">LAN PATH · NO AGENT REQUIRED</text>
     </g>
 
     <g transform="translate(894, 240)">
       <rect width="264" height="96" rx="6" class="${bOutbox}" />
       <text x="12" y="20" class="f-tag">DURABLE // qnx6 OUTBOX -&gt; /ingest</text>
-      <text x="12" y="48" class="f-gate-title">${!vm.connected ? "BUFFERING ON qnx6" : isEscalated ? "ESCALATE_UPSTREAM SENT" : "SYNCED · SEQ " + escapeHtml(vm.incident.reconcile?.snapshot_seq ?? 0)}</text>
+      <text x="12" y="48" class="f-gate-title">${vm.incident.reconcile?.snapshot_seq ? "LAST SNAPSHOT " + escapeHtml(vm.incident.reconcile.snapshot_seq) : "NO SNAPSHOT"}</text>
       <text x="12" y="74" class="f-sub">OUTBOX WATERMARK: ${escapeHtml(vm.incident.reconcile?.outbox_watermark ?? 0)}</text>
     </g>
 
@@ -456,6 +454,9 @@ function renderIntoDom(vm) {
     noticeEl.hidden = false;
     noticeEl.textContent =
       "ADAPTER DISCONNECTED: Showing last known projection. QNX local control status is UNKNOWN (an unreachable adapter is NOT proof QNX stopped executing). Reconnecting automatically...";
+  } else if (!vm.current) {
+    noticeEl.hidden = false;
+    noticeEl.textContent = "NO FRESH OFFICE READING · Last known data only. Check the Buoy and /dev/clawx directly.";
   } else {
     noticeEl.hidden = true;
   }
@@ -473,7 +474,7 @@ function renderIntoDom(vm) {
   ].join("");
 
   document.getElementById("incident-kpis").innerHTML = [
-    `<div class="kv"><span class="kv-label">Authoritative Countdown</span><span class="kv-value">${escapeHtml(vm.incident.countdown)}</span></div>`,
+    `<div class="kv"><span class="kv-label">Projected Countdown</span><span class="kv-value">${escapeHtml(vm.incident.countdown)}</span></div>`,
     `<div class="kv"><span class="kv-label">Classification Basis</span><span class="kv-value">${escapeHtml(vm.incident.classification.detail)}</span></div>`,
     `<div class="kv"><span class="kv-label">Local Response</span><span class="kv-value">${escapeHtml(vm.incident.localResponse)}</span></div>`,
     `<div class="kv"><span class="kv-label">Upstream Response</span><span class="kv-value">${escapeHtml(vm.incident.upstreamResponse)}</span></div>`,
@@ -546,7 +547,10 @@ export function startConsoleApp({ pollMs = 2000 } = {}) {
   const rawNow = params.get("now_mono_ms");
   const refMonoMs = rawNow && /^\d+$/.test(rawNow) ? Number(rawNow) : null;
 
+  let polling = false;
   async function refresh() {
+    if (polling) return;
+    polling = true;
     const suffix = refMonoMs !== null ? `?now_mono_ms=${refMonoMs}` : "";
     try {
       const [sRes, iRes, hRes, eRes] = await Promise.all([
@@ -570,6 +574,8 @@ export function startConsoleApp({ pollMs = 2000 } = {}) {
       renderIntoDom(
         buildViewModel({ connected: false, ...lastData, refMonoMs, error: String(err.message || err) })
       );
+    } finally {
+      polling = false;
     }
   }
 

@@ -144,6 +144,8 @@ clawx_buoy_status_t clawx_buoy_parse_inbound(
 
 /* Fans out all Buoy-targeted actions in engine output to every registered Buoy over UDP.
  * Returns number of UDP packets sent, or -1 on error. */
+bool clawx_is_buoy_action(clawx_action_kind_t kind);
+
 int clawx_buoy_dispatch_actions(
     int sock_fd,
     clawx_buoy_hub_t *hub,

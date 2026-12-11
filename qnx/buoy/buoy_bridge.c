@@ -290,7 +290,7 @@ static const char *class_name(clawx_classification_t cls) {
     }
 }
 
-static bool is_buoy_action(clawx_action_kind_t kind) {
+bool clawx_is_buoy_action(clawx_action_kind_t kind) {
     return kind == CLAWX_ACT_BUOY_ALERT ||
            kind == CLAWX_ACT_BUOY_ACK_SYNC ||
            kind == CLAWX_ACT_BUOY_CLEAR ||
@@ -996,7 +996,7 @@ static int send_udp_to(int sock_fd, const char *ip, uint16_t port, const char *b
     if (inet_pton(AF_INET, ip, &dst.sin_addr) != 1) {
         return -1;
     }
-    sent = sendto(sock_fd, buf, len, 0, (struct sockaddr *)&dst, sizeof(dst));
+    sent = sendto(sock_fd, buf, len, MSG_DONTWAIT, (struct sockaddr *)&dst, sizeof(dst));
     return (sent == (ssize_t)len) ? 0 : -1;
 }
 
@@ -1018,7 +1018,7 @@ int clawx_buoy_dispatch_actions(
 
     for (i = 0; i < actions->count; ++i) {
         const clawx_action_t *a = &actions->items[i];
-        if (!is_buoy_action(a->kind)) {
+        if (!clawx_is_buoy_action(a->kind)) {
             continue;
         }
         for (b = 0; b < hub->buoy_count; ++b) {

@@ -2,12 +2,18 @@
 
 const PALETTES = {
   calm: { shell: "#d94f3d", accent: "#4af626", eye: "#0b110d", glow: "#122618", tag: "CALM // NOMINAL" },
+  unknown: { shell: "#e07a2e", accent: "#fbbf24", eye: "#0b110d", glow: "#291d0c", tag: "HEAT // UNKNOWN" },
   room_incident: { shell: "#ff443a", accent: "#ffb000", eye: "#0b110d", glow: "#2d110f", tag: "HOT ROOM FAULT" },
   weather: { shell: "#e07a2e", accent: "#fbbf24", eye: "#0b110d", glow: "#291d0c", tag: "WEATHER ADV" },
   acked: { shell: "#cc5643", accent: "#4af626", eye: "#0b110d", glow: "#102416", tag: "ACKED // HOLD" },
   unavailable: { shell: "#7d8580", accent: "#cbd5e1", eye: "#0b110d", glow: "#161a18", tag: "NO SIGNAL" },
   disconnected: { shell: "#64748b", accent: "#f59e0b", eye: "#0b110d", glow: "#1e1910", tag: "LINK OFFLINE" },
 };
+
+// Only the office ESP feeds the rule. The Buoy is independent telemetry.
+export function officeSensor(sensors = []) {
+  return sensors.find(s => s.device_id === "esp8266.office.1" || s.entity_id === "room.office.dht11");
+}
 
 export function dexMoodForState(state, connected = true) {
   if (!connected) {
@@ -22,10 +28,10 @@ export function dexMoodForState(state, connected = true) {
     if (inc.classification === "weather") {
       return "weather";
     }
-    return "room_incident";
+    return inc.classification === "room_incident" ? "room_incident" : "unknown";
   }
   const indoor = state?.indoor_sensors || [];
-  if (indoor.length > 0 && indoor.every((s) => s.freshness !== "fresh")) {
+  if (officeSensor(indoor)?.freshness !== "fresh") {
     return "unavailable";
   }
   return "calm";
