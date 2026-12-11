@@ -75,6 +75,9 @@ test("console projection distinguishes room_incident, weather, stale/missing out
     assert.equal(vmRoom.outdoor.badge.text, "[FRESH]");
     assert.equal(vmRoom.escalation.lampLabel, "PENNY'S LAMP");
     assert.equal(vmRoom.escalation.lampActive, true);
+    const route = (agent_model) => buildViewModel({ connected: true, state, escalations: { config: { live_delivery: true, agent_model } } }).escalation.agentModel;
+    assert.match(route("openclaw/main"), /Blocked/);
+    assert.equal(route("openclaw/bernie"), "openclaw/bernie");
     assert.match(vmRoom.dexSvg, /<svg[\s\S]*HOT ROOM FAULT[\s\S]*<\/svg>/);
 
     const flowRoom = renderFlowchartSvg(vmRoom);

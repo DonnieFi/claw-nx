@@ -62,3 +62,9 @@ See [bridge/examples/second-device/README.md](../examples/second-device/README.m
 ```bash
 npm --prefix bridge test
 ```
+
+## Live delivery through Bernie
+
+The plugin serves the console and stores events locally. In the plugin's `escalation` configuration, set `liveDelivery` to true, `agentModel` to `openclaw/bernie`, `discordAccount` to `bernie`, and supply the intended `discordTarget` and `haEntityId`. Configure Home Assistant access in Bernie. Remove legacy `haToken`, `discordWebhookUrl` and `httpTimeoutMs` settings before upgrading.
+
+With live delivery enabled, a missing agent route blocks dispatch. Alternate agents and accounts are unsupported. A gateway failure leaves the signed event in history and records the failed agent attempt. No automatic retry goes to another agent or direct service. Recovery requests also use Bernie. Check the returned device result separately from the agent's HTTP status.

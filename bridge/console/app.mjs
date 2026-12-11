@@ -142,7 +142,10 @@ export function buildViewModel({
       reconcile: state?.reconcile || null,
     },
     escalation: {
-      agentModel: escConfig?.agent_model || "openclaw/bernie",
+      agentModel: !connected || !escConfig ? "Unknown"
+        : !escConfig.live_delivery ? "Simulation"
+        : escConfig.agent_model === "openclaw/bernie" && (!escConfig.discord_account || escConfig.discord_account === "bernie")
+          ? "openclaw/bernie" : "Blocked — Bernie route required",
       haEntityId: escConfig?.ha_entity_id || "light.penny_s_lamp",
       lampLabel: formatLampLabel(escConfig?.ha_entity_id || "light.penny_s_lamp"),
       lampActive: Boolean(escConfig?.lamp_active),

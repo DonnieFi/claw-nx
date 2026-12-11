@@ -40,33 +40,30 @@ An office temperature warning should not wait for a language model. **QNX 8.0 al
 >   - **Office Claw Buoy (`192.168.1.190`, `buoy.office.1`):** Flashed with ESP-IDF 5.4.2 (`firmware/claw-buoy-qnx/`) seamlessly alongside preserved prior-work `esp-openclaw-node` (with automatic gateway-restart reconnect); streams signed AHT20 temperature/humidity telemetry (`15 s` cadence, `buoy.office`) through QNX 8.0 into OpenClaw Bridge SQLite, and verified immediate local `display_alert` (`14 ms` RTT), physical touch ACK + OpenClaw-disconnected ACK, and bounded `display_personality` rendering (`29 ms` RTT) with signed `command_receipt`s.
 >   - **Penny's lamp (`light.penny_s_lamp` on `192.168.1.178:8123`):** Driven via OpenClaw/Bernie on QNX escalation (3x red flash + stay on); standalone QNX `ha_local` (`qnx/light/`) remains verified separately with OpenClaw stopped (`claw-nx-pxl.15`, `.16`).
 > - **Live OpenClaw Gateway (`bridge/`, `claw-nx-adapter`):** Native OpenClaw plugin (`openclaw.extensions`, `api.pluginConfig`, `api.registerService`, `api.registerTool` -> `AgentToolResult`, offline zero-CDN Control Tower Console & hub docs at `http://0.0.0.0:8787`), 5-hop physical trace, and narrow bounded Dex return path (`personality_accepted=1`, `personality_rejected=2`).
-> - **Host suites, cross-builds & fault matrix:** `56/56` host suites (`protocol/v1` `9/9`, `engine` `11/11`, `qnx/ingress` `7/7`, `qnx/buoy` `4/4`, `qnx/light` `3/3`, `qnx/outbox` `4/4`, `qnx/weather_ingress` `5/5`, `bridge` `13/13` with `85.16%` line / `87.20%` function coverage), `12/12` QNX SDP 8.0 `x86_64`/`aarch64le` ELF/object builds (`qcc 12.2.0`, `-Wall -Wextra -Werror`), and `7/7` native QNX fault-matrix scenarios ([docs/fault-matrix-report.md](docs/fault-matrix-report.md)). All QEMU guest timings carry `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT` and wireless paths carry `wireless_caveat=LOCAL_WIFI_UDP_IS_BEST_EFFORT_NOT_HARD_REAL_TIME`. Final demo video and Devpost submission remain `.9` and `.20`.
+> - **Host suites, cross-builds & fault matrix:** `56/56` host suites (`protocol/v1` `9/9`, `engine` `11/11`, `qnx/ingress` `7/7`, `qnx/buoy` `4/4`, `qnx/light` `3/3`, `qnx/outbox` `4/4`, `qnx/weather_ingress` `5/5`, `bridge` `13/13` with `85.51%` line / `88.61%` function coverage), `12/12` QNX SDP 8.0 `x86_64`/`aarch64le` ELF/object builds (`qcc 12.2.0`, `-Wall -Wextra -Werror`), and `7/7` native QNX fault-matrix scenarios ([docs/fault-matrix-report.md](docs/fault-matrix-report.md)). All QEMU guest timings carry `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT` and wireless paths carry `wireless_caveat=LOCAL_WIFI_UDP_IS_BEST_EFFORT_NOT_HARD_REAL_TIME`. Final demo video and Devpost submission remain `.9` and `.20`.
 
 ---
 
 ## System Architecture
 
-Detection, deadlines and Buoy alerts/ACKs stay local under **QNX 8.0**. The standalone light adapter is optional. In the filmed configuration the lamp depends on OpenClaw; the Buoy does not. Slow WAN weather fetches, disk/outbox flushing, and OpenClaw escalations are isolated from the rule path so a stalled fetch or agent outage never moves an indoor evaluation deadline.
+Detection, deadlines and Buoy alerts/ACKs stay local under **QNX 8.0**. Only OpenClaw agent `openclaw/bernie` handles Discord and Home Assistant. The console is served by the OpenClaw plugin. Slow WAN weather fetches, disk/outbox flushing, and OpenClaw escalations are isolated from the rule path so a stalled fetch or agent outage never moves an indoor evaluation deadline.
 
 ```mermaid
 flowchart LR
     subgraph LAN["Local LAN (Works Without OpenClaw or WAN)"]
         ESP["ESP8266 + DHT22\n(HMAC-SHA256 UDP)"]
         BUOYS["Claw Buoys (ESP32)\nDisplay + Touch ACK + AHT20"]
-        LIGHT["Local Light Actuator\n(Hue Bridge or Local HA)"]
     end
 
     subgraph QNX["QNX 8.0 RTOS Target — /dev/clawx Daemon (VM / Pi 5)"]
         ING["net_ingress Thread (Prio 10)\nqnx/ingress io-sock UDP"]
         ENG["rule_dispatch Thread (Prio 14)\nPure C99 Engine + CLOCK_MONOTONIC Pulses"]
         BCOORD["local_fanout Thread (Prio 10)\nqnx/buoy Multi-Buoy Fanout + ACK Sync"]
-        LADP["qnx/light\n(Bounded Local HTTP)"]
         OUTBOX["qnx/outbox\n(Atomic qnx6 Checkpoint + Outbox)"]
         ING -->|"Bounded Inbox + Pulse"| ENG
         ENG -->|"Bounded LAN queue"| BCOORD
         BUOYS -->|"Signed ACK and receipts"| ING
         ENG -->|"Bounded I/O queue"| IO["io_worker Thread (Prio 9)"]
-        IO -->|"Optional actuation"| LADP
         IO -->|"Durable delivery"| OUTBOX
     end
 
@@ -74,18 +71,17 @@ flowchart LR
         WX["Ambient Weather Station\n(Downtown Halifax)"]
         WXI["qnx/weather_ingress\n(Low-Prio Bounded Timeout)"]
         BRIDGE["OpenClaw Plugin (bridge/)\nSQLite + Tools + Console"]
-        OC["OpenClaw Agent\nQueries + 15s Dex Quip"]
+        OC["Bernie (OpenClaw)\nQueries + 15s Dex Quip"]
         SVC["Discord + HA Escalations"]
         WX --> WXI
         WXI -.->|"Optional Outdoor Obs"| ING
         OUTBOX -.->|"Snapshot + Events"| BRIDGE
         BRIDGE <--> OC
-        BRIDGE --> SVC
+        OC --> SVC
     end
 
     ESP --> ING
     BCOORD -->|"Signed LAN UDP"| BUOYS
-    LADP -->|"Direct LAN HTTP"| LIGHT
 ```
 
 | Layer | Component | Responsibility |
@@ -93,7 +89,7 @@ flowchart LR
 | **Local LAN** | `firmware/esp8266/` | Acquires DHT22 room temp/humidity; emits BearSSL HMAC-SHA256 signed `protocol/v1` UDP frames |
 | **Local LAN** | `firmware/claw-buoy-qnx/` | ESP-IDF 5.4.2 drop-in LAN QNX listener for [Claw Buoy](https://github.com/DonnieFi/claw-buoy) (`mbedtls` HMAC, touch ACK, applied receipts) |
 | **QNX 8.0** | `engine/` + `qnx/probe/` | Deterministic C99 alert state machine + native QNX `ChannelCreate` / `resmgr_attach` / `SIGEV_PULSE_PRIO_INHERIT` / `CLOCK_MONOTONIC` timers |
-| **QNX 8.0** | `qnx/ingress/`, `qnx/buoy/`, `qnx/light/` | Isolated `io-sock` workers (`priority 10`, `slog2`) for sensor verification, cross-Buoy ACK fanout, and bounded local light actuation |
+| **QNX 8.0** | `qnx/ingress/`, `qnx/buoy/` | Isolated `io-sock` workers (`priority 10`, `slog2`) for sensor verification and cross-Buoy ACK fanout |
 | **WAN (Optional)** | `qnx/weather_ingress/` | Separate low-priority stdlib process (`os.nice(10)`, bounded HTTP timeout) for a local Downtown Halifax Ambient Weather station |
 | **OpenClaw** | `bridge/` | Zero-dependency OpenClaw plugin (`node:sqlite`), 4 agent tools, Control Tower Console with original SVG Lobster Dex portraits, clean-host installer |
 
@@ -121,11 +117,11 @@ flowchart TD
 
     W1 --> ACK{"Touch ACK\non Any Buoy?"}
     ACK -- "Yes (Before 15s)" --> SYNC["Cancel ACK Timer\nFan Out sync_ack to All Buoys\n(Monitoring Continues)"]
-    ACK -- "No (15s Expires)" --> ESC["WARNING 1 ESCALATED\nOptional local light\nEnqueue Upstream Escalation"]
+    ACK -- "No (15s Expires)" --> ESC["WARNING 1 ESCALATED\nEnqueue Upstream Escalation"]
 
     SYNC --> W2{"Higher Temp or\nSustained Persist?"}
     ESC --> W2
-    W2 -- "Yes" --> CRIT["WARNING 2 (Urgent)\nBuoys + optional local light\n+ Upstream Escalation"]
+    W2 -- "Yes" --> CRIT["WARNING 2 (Urgent)\nBuoys\n+ Upstream Escalation"]
 ```
 
 - **Zero tokens on routine operation:** Local rules, cached Dex mascots, and ACK fanout need zero LLM calls. Optional OpenClaw personality generation runs under a strict 15-second deadline (3s in labeled demo mode) and is rejected by QNX if its `event_id`/`revision` is stale.
@@ -154,7 +150,7 @@ The OpenClaw plugin serves a zero-dependency retro-futurist instrument console (
 | [`qnx/probe/`](qnx/probe/) | Native QNX 8.0 resmgr + `SIGEV_PULSE_PRIO_INHERIT` + `CLOCK_MONOTONIC` timer IPC probe | Verified live on QNX 8.0 (`x86_64`, `aarch64le` built) |
 | [`qnx/ingress/`](qnx/ingress/) | C99 `io-sock` UDP sensor ingress (`hmac_sha256`, depth-aware JSON parser, monotonic age translation, `slog2`) | Verified live on QNX 8.0 with physical ESP8266EX + DHT22 (`7/7` host tests) |
 | [`qnx/buoy/`](qnx/buoy/) | C99 multi-Buoy local-LAN coordinator (alert fanout, receipt dedupe, cross-Buoy `sync_ack`) | Host-tested (`4/4`) + QNX cross-compiled |
-| [`qnx/light/`](qnx/light/) | C99 bounded local-LAN light actuator (Philips Hue Bridge + local HA REST, signed `command_receipt`) | Host-tested (`3/3`) + QNX cross-compiled |
+| [`qnx/light/`](qnx/light/) | Standalone test fixture outside the daemon (Philips Hue Bridge + local HA REST, signed `command_receipt`) | Host-tested (`3/3`) + QNX cross-compiled |
 | [`qnx/outbox/`](qnx/outbox/) | C99 packed little-endian atomic CRC-32 lifecycle checkpoint + bounded durable outbox (`qnx6`), obsolete-urgent suppression, permanent-4xx dead-lettering, reconnect `state_snapshot` HTTP flush | Verified live on QNX 8.0 `qnx6` `/data` (`4/4` suites + OS reboot) |
 | [`qnx/daemon/`](qnx/daemon/) | Unified QNX 8.0 `/dev/clawx` resmgr IPC rule daemon (`ChannelCreate(_NTO_CHF_UNBLOCK \| _NTO_CHF_DISCONNECT)`, `PTHREAD_PRIO_INHERIT`, priority-separated threads `14r > 10r > 9r`, monotonic timer pulses, CLI/env wiring, `--selftest`) | Verified live on QNX 8.0 (`--selftest`, `pidin`, stalled-worker isolation) |
 | [`qnx/weather_ingress/`](qnx/weather_ingress/) | Stdlib Python 3 low-priority Ambient Weather (Downtown Halifax) UDP ingress with bounded HTTP timeouts | Verified live on QNX 8.0 Python 3.14 (`5/5` tests + live `15.5°C` UDP) |

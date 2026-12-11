@@ -10,6 +10,8 @@
  *   is strictly rejected and cannot overwrite severity or recovery.
  */
 
+const BERNIE = "openclaw/bernie";
+
 const LOCAL_DEX_DEFAULTS = {
   warning_1: {
     room_incident: "Office warming fast while outside is cooler — tap any Buoy to acknowledge.",
@@ -92,28 +94,6 @@ function sanitizeNetworkError(err) {
   return "network_error";
 }
 
-async function postJsonBounded(url, headers, bodyObj, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
-  try {
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...headers },
-      body: JSON.stringify(bodyObj),
-      signal: controller.signal,
-    });
-    const ok = resp.ok;
-    const status = resp.status;
-    await resp.body?.cancel?.().catch(() => {});
-    return { ok, status, error: ok ? null : `http_${status}` };
-  } catch (err) {
-    return { ok: false, status: 0, error: sanitizeNetworkError(err) };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 function formatLampLabel(entityId) {
   if (!entityId || entityId === "light.penny_s_lamp") return "Penny's lamp";
   return String(entityId)
@@ -125,9 +105,7 @@ function formatLampLabel(entityId) {
 export function createEscalationFromEnv(store, env = process.env, openclawContext = null) {
   const discordTarget = env.CLAWX_DISCORD_TARGET || null;
   const discordAccount = env.CLAWX_DISCORD_ACCOUNT || null;
-  const discordWebhookUrl = env.CLAWX_DISCORD_WEBHOOK_URL || null;
   const haBaseUrl = env.CLAWX_HA_URL || null;
-  const haToken = env.CLAWX_HA_TOKEN || env.HOME_ASSISTANT_KEY || null;
   const haEntityId = env.CLAWX_HA_LIGHT_ENTITY || "light.penny_s_lamp";
   const liveDelivery =
     env.CLAWX_ESCALATION_LIVE === "1" ||
@@ -141,9 +119,7 @@ export function createEscalationFromEnv(store, env = process.env, openclawContex
     liveDelivery,
     discordTarget,
     discordAccount,
-    discordWebhookUrl,
     haBaseUrl,
-    haToken,
     haEntityId,
     clearLampOnRecovery,
     agentModel: env.CLAWX_AGENT_MODEL || null,
@@ -160,11 +136,8 @@ export class EscalationCoordinator {
     liveDelivery = false,
     discordTarget = null,
     discordAccount = null,
-    discordWebhookUrl = null,
     haBaseUrl = null,
-    haToken = null,
     haEntityId = "light.penny_s_lamp",
-    httpTimeoutMs = 2000,
     clearLampOnRecovery = true,
     agentModel = null,
     agentUrl = "http://127.0.0.1:18789/v1/chat/completions",
@@ -180,11 +153,8 @@ export class EscalationCoordinator {
     this.liveDelivery = Boolean(liveDelivery);
     this.discordTarget = discordTarget || null;
     this.discordAccount = discordAccount || null;
-    this.discordWebhookUrl = discordWebhookUrl;
     this.haBaseUrl = haBaseUrl ? haBaseUrl.replace(/\/+$/, "") : null;
-    this.haToken = haToken;
     this.haEntityId = haEntityId;
-    this.httpTimeoutMs = Math.max(100, Math.min(10000, httpTimeoutMs));
     this.clearLampOnRecovery = clearLampOnRecovery !== false;
     this.agentModel = agentModel ? String(agentModel).trim() : null;
     this.agentUrl = agentUrl || "http://127.0.0.1:18789/v1/chat/completions";
@@ -257,11 +227,13 @@ export class EscalationCoordinator {
     const timer = setTimeout(() => controller.abort(), this.agentTimeoutMs);
     timer.unref?.();
     try {
+      // Never forward the gateway request or its credentials to a redirect target.
       const resp = await fetch(this.agentUrl, {
+        redirect: "error",
         method: "POST",
         headers: this._buildGatewayAgentHeaders(sessionKey),
         body: JSON.stringify({
-          model: this.agentModel,
+          model: BERNIE,
           messages: [{ role: "user", content: promptText }],
         }),
         signal: controller.signal,
@@ -315,7 +287,14 @@ export class EscalationCoordinator {
     return false;
   }
 
+  hasBernieRoute() {
+    return this.agentModel === BERNIE && (!this.discordAccount || this.discordAccount === "bernie");
+  }
+
   async _clearLampOnRecovery(triggerKind, eventId = null, revision = null) {
+    if (this.liveDelivery && !this.hasBernieRoute()) {
+      return { dispatched: false, cleared: false, reason: "bernie_route_required" };
+    }
     this._setLampActive(false);
     const entry = {
       trigger: triggerKind,
@@ -334,81 +313,48 @@ export class EscalationCoordinator {
       this._pushBounded(this.clearLog, entry);
       return { dispatched: false, cleared: true, reason: "lamp_cleared_on_recovery", record: entry };
     }
-    if (this.agentModel) {
-      const agentSlug = this.agentModel.split("/").pop() || "bernie";
-      const clearSessionKey = `agent:${agentSlug}:claw-nx-clear-ev${eventId ?? 0}-rev${revision ?? 0}`;
-      const haUrl = this.haBaseUrl || "http://192.168.1.178:8123";
-      entry.agent = {
-        mode: "live",
-        model: this.agentModel,
-        session_key: clearSessionKey,
-        status: "pending",
-        ok: null,
-        http_status: null,
-        run_id: null,
-        reply: null,
-        error: null,
-      };
-      entry.home_assistant = {
-        mode: "delegated_to_agent",
-        action: "turn_off",
-        agent: this.agentModel,
-        entity_id: this.haEntityId,
-        ha_base_url: haUrl,
-      };
-      this._pushBounded(this.clearLog, entry);
-      const prompt = [
-        `QNX 8.0 deterministic room recovery cleared active incident ev=${eventId ?? 0} rev=${revision ?? 0} (trigger=${triggerKind}).`,
-        `Use your configured Home Assistant tool or API access at ${haUrl} to call light.turn_off (POST ${haUrl}/api/services/light/turn_off) with {"entity_id":"${this.haEntityId}"}.`,
-        `Do NOT send any Discord message on recovery.`,
-        `Reply in one short line with the Home Assistant result or HTTP status code.`,
-      ].join("\n");
-      this._trackBackground(async () => {
-        const res = await this._postAgentChatCompletion(clearSessionKey, prompt);
-        entry.agent.status = res.ok ? "completed" : "failed";
-        entry.agent.ok = res.ok;
-        entry.agent.http_status = res.status;
-        entry.agent.run_id = res.run_id;
-        entry.agent.reply = res.reply;
-        entry.agent.error = res.error;
-        entry.agent.completed_at_ms = this.wallNowMs();
-      });
-      return {
-        dispatched: false,
-        cleared: true,
-        mode: "agent_async",
-        reason: "lamp_clear_delegated_to_agent",
-        record: entry,
-      };
-    }
-    if (this.haBaseUrl && this.haToken) {
-      const haOff = await postJsonBounded(
-        `${this.haBaseUrl}/api/services/light/turn_off`,
-        { authorization: `Bearer ${this.haToken}` },
-        { entity_id: this.haEntityId },
-        this.httpTimeoutMs,
-      );
-      entry.home_assistant = {
-        mode: "live",
-        action: "turn_off",
-        origin: "openclaw_escalation_clear",
-        entity_id: this.haEntityId,
-        ...haOff,
-      };
-    } else {
-      entry.home_assistant = {
-        mode: "live",
-        action: "turn_off",
-        ok: false,
-        status: 0,
-        error: "ha_unconfigured",
-      };
-    }
+    const clearSessionKey = `agent:bernie:claw-nx-clear-ev${eventId ?? 0}-rev${revision ?? 0}`;
+    const haUrl = this.haBaseUrl;
+    entry.agent = {
+      mode: "live",
+      model: this.agentModel,
+      session_key: clearSessionKey,
+      status: "pending",
+      ok: null,
+      http_status: null,
+      run_id: null,
+      reply: null,
+      error: null,
+    };
+    entry.home_assistant = {
+      mode: "delegated_to_agent",
+      action: "turn_off",
+      agent: this.agentModel,
+      entity_id: this.haEntityId,
+      ha_base_url: haUrl,
+    };
     this._pushBounded(this.clearLog, entry);
+    const prompt = [
+      `QNX 8.0 deterministic room recovery cleared active incident ev=${eventId ?? 0} rev=${revision ?? 0} (trigger=${triggerKind}).`,
+      `Use your configured Home Assistant integration to call light.turn_off with {"entity_id":"${this.haEntityId}"}.`,
+      `Do NOT send any Discord message on recovery.`,
+      `Reply in one short line with the Home Assistant result or HTTP status code.`,
+    ].join("\n");
+    this._trackBackground(async () => {
+      const res = await this._postAgentChatCompletion(clearSessionKey, prompt);
+      entry.agent.status = res.ok ? "completed" : "failed";
+      entry.agent.ok = res.ok;
+      entry.agent.http_status = res.status;
+      entry.agent.run_id = res.run_id;
+      entry.agent.reply = res.reply;
+      entry.agent.error = res.error;
+      entry.agent.completed_at_ms = this.wallNowMs();
+    });
     return {
       dispatched: false,
-      cleared: Boolean(entry.home_assistant.ok),
-      reason: "lamp_cleared_on_recovery",
+      cleared: true,
+      mode: "agent_async",
+      reason: "lamp_clear_delegated_to_agent",
       record: entry,
     };
   }
@@ -442,6 +388,9 @@ export class EscalationCoordinator {
       return { dispatched: false, reason: "non_escalation_message" };
     }
 
+    if (this.liveDelivery && !this.hasBernieRoute()) {
+      return { dispatched: false, reason: "bernie_route_required" };
+    }
     const state = this.store.getRoomState(nowMonoMs);
     const active = state.active_incident;
     if (!active || active.state === "normal" || active.event_id !== msg.event_id) {
@@ -489,8 +438,6 @@ export class EscalationCoordinator {
     });
 
     const discordPayload = { content: `**${copy.title}**\n${copy.message}` };
-    /* OpenClaw escalation adds Hue 'breathe' effect so it is visually & semantically
-     * distinct from QNX's immediate local ha_local solid alert state. */
     const haPayload = {
       entity_id: this.haEntityId,
       rgb_color: copy.rgbColor,
@@ -503,7 +450,7 @@ export class EscalationCoordinator {
     if (!this.liveDelivery) {
       outcomes.discord = {
         mode: "mock",
-        transport: this.discordTarget ? "openclaw_channel_outbound" : "mock",
+        transport: "mock",
         target: this.discordTarget || null,
         ok: true,
         payload: discordPayload,
@@ -518,12 +465,11 @@ export class EscalationCoordinator {
       if (this.deliverMock) {
         this.deliverMock({ copy, discordPayload, haPayload, eventId: msg.event_id, revision: msg.revision });
       }
-    } else if (this.agentModel) {
+    } else {
       this._setLampActive(true);
       this.lastEscalatedEventId = msg.event_id;
-      const agentSlug = this.agentModel.split("/").pop() || "bernie";
-      const sessionKey = `agent:${agentSlug}:claw-nx-ev${msg.event_id}-rev${msg.revision}`;
-      const haUrl = this.haBaseUrl || "http://192.168.1.178:8123";
+      const sessionKey = `agent:bernie:claw-nx-ev${msg.event_id}-rev${msg.revision}`;
+      const haUrl = this.haBaseUrl;
       const acct = this.discordAccount || "bernie";
       const target = this.discordTarget || "";
       const lampLabel = formatLampLabel(this.haEntityId);
@@ -569,8 +515,8 @@ export class EscalationCoordinator {
         `Title: ${copy.title}`,
         `Details: ${copy.message}`,
         `Execute BOTH deterministic side effects right now (do not ask for confirmation):`,
-        `1) Send one concise alert message via Discord message tool using account "${acct}" and target "${target}" reporting ${copy.title}: ${copy.message} (noting ${lampLabel} is flashing ${colorWord} 3 times).`,
-        `2) Use your configured Home Assistant tool or API access at ${haUrl} on ${this.haEntityId}: ensure the lamp is ON, set color to ${colorWord} (${haBody}), and flash it 3 times (3 visible red/amber pulses or blink calls, ~0.8s apart), leaving the lamp ON afterward (do NOT turn it off).`,
+        `1) Send one concise alert message via Discord message tool using account "${acct}" and target "${target}" reporting ${copy.title}: ${copy.message} (say three ${colorWord} flashes were requested for ${lampLabel}).`,
+        `2) Use your configured Home Assistant integration on ${this.haEntityId}: ensure the lamp is ON, set color to ${colorWord} (${haBody}), and flash it 3 times (3 visible red/amber pulses or blink calls, ~0.8s apart), leaving the lamp ON afterward (do NOT turn it off).`,
         `Reply in one short line containing the exact Discord message_id and Home Assistant result/HTTP status code.`,
       ].join("\n");
       this._trackBackground(async () => {
@@ -584,61 +530,9 @@ export class EscalationCoordinator {
         agentOutcome.completed_at_ms = this.wallNowMs();
       });
       return { dispatched: true, mode: "agent_async", record };
-    } else {
-      const sendDiscord = async () => {
-        if (this.openclawContext?.sendDurableMessageBatch && this.discordTarget && this.openclawContext?.gatewayConfig) {
-          try {
-            const res = await this.openclawContext.sendDurableMessageBatch({
-              cfg: this.openclawContext.gatewayConfig,
-              channel: "discord",
-              to: this.discordTarget,
-              ...(this.discordAccount ? { accountId: this.discordAccount } : {}),
-              payloads: [{ text: discordPayload.content }],
-              deliveryIntentId: `claw-nx:escalation:${dedupeKey}`,
-            });
-            return {
-              transport: "openclaw_channel_outbound",
-              target: this.discordTarget,
-              ok: res?.status === "sent",
-              status: res?.status || "unknown",
-              message_ids: res?.receipt?.platformMessageIds || [],
-              error: res?.status === "sent" ? null : String(res?.reason || res?.status || "openclaw_send_failed"),
-            };
-          } catch (err) {
-            return {
-              transport: "openclaw_channel_outbound",
-              target: this.discordTarget,
-              ok: false,
-              status: 0,
-              error: sanitizeNetworkError(err),
-            };
-          }
-        }
-        if (this.discordWebhookUrl) {
-          const r = await postJsonBounded(this.discordWebhookUrl, {}, discordPayload, this.httpTimeoutMs);
-          return { transport: "direct_webhook_fallback", ...r };
-        }
-        return { transport: "none", ok: false, status: 0, error: "discord_unconfigured" };
-      };
-
-      const [discordRes, haRes] = await Promise.all([
-        sendDiscord(),
-        this.haBaseUrl && this.haToken
-          ? postJsonBounded(
-              `${this.haBaseUrl}/api/services/light/turn_on`,
-              { authorization: `Bearer ${this.haToken}` },
-              haPayload,
-              this.httpTimeoutMs,
-            )
-          : Promise.resolve({ ok: false, status: 0, error: "ha_unconfigured" }),
-      ]);
-      outcomes.discord = { mode: "live", ...discordRes };
-      outcomes.home_assistant = { mode: "live", origin: "openclaw_escalation", entity_id: this.haEntityId, ...haRes };
     }
 
-    if (!this.liveDelivery || outcomes.home_assistant?.ok) {
-      this._setLampActive(true);
-    }
+    this._setLampActive(true);
     const record = {
       event_id: msg.event_id,
       revision: msg.revision,

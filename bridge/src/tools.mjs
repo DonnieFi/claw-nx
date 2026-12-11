@@ -1,7 +1,5 @@
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { expandHome, loadKeyring } from "./auth.mjs";
 import { EscalationCoordinator, createEscalationFromEnv } from "./escalation.mjs";
 import { createAdapterServer } from "./server.mjs";
@@ -131,60 +129,6 @@ function wrapToolForGateway(tool) {
   };
 }
 
-export async function resolveOpenClawSendDurableMessageBatch(anchorCandidates = null) {
-  if (!Array.isArray(anchorCandidates)) {
-    try {
-      const direct = await import("openclaw/plugin-sdk/channel-outbound");
-      if (typeof direct?.sendDurableMessageBatch === "function") {
-        return direct.sendDurableMessageBatch;
-      }
-    } catch {
-      /* Fall back to resolving relative to the running OpenClaw installation. */
-    }
-  }
-  const candidates = Array.isArray(anchorCandidates)
-    ? anchorCandidates
-    : [
-        process.argv[1],
-        ...(process.env.PATH || "")
-          .split(path.delimiter)
-          .filter(Boolean)
-          .map((dir) => path.join(dir, "openclaw")),
-      ];
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== "string") continue;
-    try {
-      if (!fs.existsSync(candidate)) continue;
-      const real = fs.realpathSync(candidate);
-      const req = createRequire(real);
-      const resolved = req.resolve("openclaw/plugin-sdk/channel-outbound");
-      const mod = await import(pathToFileURL(resolved).href);
-      if (typeof mod?.sendDurableMessageBatch === "function") {
-        return mod.sendDurableMessageBatch;
-      }
-    } catch {
-      /* Try next candidate. */
-    }
-  }
-  return null;
-}
-
-function readRepoDotenv(keys) {
-  const envPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.env");
-  if (!fs.existsSync(envPath)) return null;
-  const lines = fs.readFileSync(envPath, "utf8").split(/\r?\n/);
-  for (const line of lines) {
-    const s = line.trim();
-    if (!s || s.startsWith("#") || !s.includes("=")) continue;
-    const idx = s.indexOf("=");
-    const k = s.slice(0, idx).trim();
-    if (!keys.includes(k)) continue;
-    const val = s.slice(idx + 1).trim().replace(/^(['"])(.*)\1$/, "$2");
-    if (val) return val;
-  }
-  return null;
-}
-
 function buildEscalation(store, cfg, openclawContext = null) {
   if (cfg.escalation instanceof EscalationCoordinator) {
     return cfg.escalation;
@@ -195,21 +139,14 @@ function buildEscalation(store, cfg, openclawContext = null) {
         (process.env.CLAWX_ESCALATION_LIVE === "1" || process.env.CLAWX_ESCALATION_LIVE === "true"),
     );
     const haBaseUrl = cfg.escalation.haBaseUrl ?? process.env.CLAWX_HA_URL ?? null;
-    const haToken =
-      cfg.escalation.haToken ??
-      process.env.CLAWX_HA_TOKEN ??
-      process.env.HOME_ASSISTANT_KEY ??
-      (liveDelivery && haBaseUrl ? readRepoDotenv(["CLAWX_HA_TOKEN", "HOME_ASSISTANT_KEY"]) : null);
     return new EscalationCoordinator({
       store,
       discordTarget: process.env.CLAWX_DISCORD_TARGET || null,
       discordAccount: process.env.CLAWX_DISCORD_ACCOUNT || null,
-      discordWebhookUrl: process.env.CLAWX_DISCORD_WEBHOOK_URL || null,
       haEntityId: process.env.CLAWX_HA_LIGHT_ENTITY || "light.penny_s_lamp",
       ...cfg.escalation,
       liveDelivery,
       haBaseUrl,
-      haToken,
       openclawContext,
     });
   }
@@ -279,10 +216,8 @@ export function register(api, options = {}) {
       id: "claw-nx-adapter-http",
       async start(ctx) {
         const activeStore = ensureStore(ctx?.stateDir || null);
-        const sendDurableMessageBatch = await resolveOpenClawSendDurableMessageBatch();
         const openclawContext = {
           gatewayConfig: ctx?.config ?? api?.config ?? null,
-          sendDurableMessageBatch,
           logger: ctx?.logger ?? api?.logger ?? null,
         };
         escalation = buildEscalation(activeStore, cfg, openclawContext);

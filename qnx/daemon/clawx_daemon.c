@@ -25,7 +25,6 @@
 
 #include "buoy_bridge.h"
 #include "clawx_engine.h"
-#include "light_adapter.h"
 #include "outbox.h"
 #include "sensor_ingress.h"
 
@@ -100,9 +99,6 @@ typedef struct {
     clawx_buoy_hub_t       buoy_hub;
     buoy_spec_storage_t    buoy_specs[CLAWX_MAX_BUOYS];
     size_t                 buoy_spec_count;
-    clawx_light_config_t   light_cfg;
-    clawx_light_state_t    light_st;
-    bool                   light_enabled;
     clawx_outbox_t         outbox;
     clawx_outbox_signer_t  outbox_signer;
     const char            *adapter_ip;
@@ -445,7 +441,6 @@ static void handle_engine_output(daemon_ctx_t *ctx, const clawx_output_t *out, u
         case CLAWX_ACT_BUOY_CLEAR:
         case CLAWX_ACT_BUOY_UNAVAILABLE:
         case CLAWX_ACT_BUOY_PERSONALITY:
-        case CLAWX_ACT_LOCAL_ACTUATOR:
         case CLAWX_ACT_ESCALATE_UPSTREAM:
             enqueue_outbound_job(ctx, a, now_ms, utc);
             enqueued_any = true;
@@ -903,7 +898,7 @@ static void *local_fanout_thread(void *arg) {
     }
 }
 
-/* Lowest-priority worker: optional light HTTP, disk sync and adapter push. */
+/* Lowest-priority worker: disk sync and adapter push. */
 static void *io_worker_thread(void *arg) {
     daemon_ctx_t *ctx = (daemon_ctx_t *)arg;
 
@@ -960,26 +955,6 @@ static void *io_worker_thread(void *arg) {
                 batch[i].action.kind == CLAWX_ACT_BUOY_CLEAR ||
                 batch[i].action.kind == CLAWX_ACT_BUOY_UNAVAILABLE) {
                 ctx->outbox.need_reconnect_snapshot = true;
-            }
-            if (batch[i].action.kind == CLAWX_ACT_LOCAL_ACTUATOR && ctx->light_enabled) {
-                char cmd_id[64];
-                char rcpt[CLAWX_LIGHT_MAX_MSG_BYTES + 1];
-                clawx_light_result_t lres;
-                memset(&lres, 0, sizeof(lres));
-                rcpt[0] = '\0';
-                snprintf(cmd_id, sizeof(cmd_id), "cmd-light-ev%" PRIu32 "-rev%" PRIu32 "-%" PRIu64,
-                         batch[i].action.event_id, wire_rev, batch[i].now_ms);
-                (void)clawx_light_apply_action(
-                    &ctx->light_cfg, &ctx->light_st, &batch[i].action, cmd_id,
-                    batch[i].now_ms, batch[i].utc_iso, &lres, rcpt, sizeof(rcpt)
-                );
-                if (rcpt[0] != '\0') {
-                    (void)clawx_outbox_enqueue(
-                        &ctx->outbox, batch[i].action.event_id, wire_rev,
-                        false, rcpt, strlen(rcpt), NULL
-                    );
-                    sync_now = true;
-                }
             }
             if (batch[i].action.kind == CLAWX_ACT_ESCALATE_UPSTREAM) {
                 char esc_json[CLAWX_OUTBOX_MAX_MSG_BYTES + 1];
@@ -1117,10 +1092,9 @@ static void usage(const char *prog) {
         "Usage: %s [--selftest] [--state-dir DIR] [--boot-id ID] [--bind-ip IP]\n"
         "          [--sensor-port PORT] [--buoy-port PORT] [--buoy PEER@IP:PORT]\n"
         "          [--adapter-ip IP --adapter-port PORT]\n"
-        "          [--light-backend hue|ha_local --light-ip IP --light-port PORT --light-target ID]\n"
         "          [--warn1-sustain-ms MS] [--ack-window-ms MS] [--warn2-sustain-ms MS] [--recovery-sustain-ms MS]\n"
         "Env secrets: CLAWX_INDOOR_SECRET, CLAWX_OUTDOOR_SECRET, CLAWX_BUOY_SECRET,\n"
-        "             CLAWX_QNX_SECRET, CLAWX_LIGHT_TOKEN, CLAWX_LIGHT_HMAC_SECRET\n",
+        "             CLAWX_QNX_SECRET\n",
         prog
     );
 }
@@ -1137,7 +1111,6 @@ int main(int argc, char **argv) {
     const char *state_dir = CLAWX_DEFAULT_STATEDIR;
     const char *boot_id_arg = getenv("CLAWX_BOOT_ID");
     const char *bind_ip = "0.0.0.0";
-    const char *light_backend_str = NULL;
     char default_boot_id[64];
     long warn1_sustain_override = -1;
     long ack_window_override = -1;
@@ -1162,7 +1135,6 @@ int main(int argc, char **argv) {
     if (init_mono_cond(&ctx->local_cv) != 0) {
         return 1;
     }
-    clawx_light_state_init(&ctx->light_st);
 
     /* Default peer/key identities (secrets loaded exclusively from environment variables). */
     ctx->indoor_auth.peer_id = getenv("CLAWX_INDOOR_PEER") ? getenv("CLAWX_INDOOR_PEER") : "sensor.office.dht11";
@@ -1183,13 +1155,6 @@ int main(int argc, char **argv) {
     ctx->openclaw_signer.key_id = getenv("CLAWX_OPENCLAW_KEY_ID") ? getenv("CLAWX_OPENCLAW_KEY_ID") : "test-openclaw-adapter";
     ctx->openclaw_signer.secret = getenv("CLAWX_OPENCLAW_SECRET");
 
-    ctx->light_cfg.peer_id = getenv("CLAWX_LIGHT_PEER") ? getenv("CLAWX_LIGHT_PEER") : "light.office.1";
-    ctx->light_cfg.key_id = getenv("CLAWX_LIGHT_KEY_ID") ? getenv("CLAWX_LIGHT_KEY_ID") : "light-office";
-    ctx->light_cfg.auth_token = getenv("CLAWX_LIGHT_TOKEN");
-    ctx->light_cfg.hmac_secret = getenv("CLAWX_LIGHT_HMAC_SECRET");
-    ctx->light_cfg.timeout_ms = 1500;
-    ctx->light_cfg.max_retries = 1;
-    ctx->light_cfg.backoff_ms = 100;
 
     for (i = 1; i < argc; ++i) {
         long val = 0;
@@ -1228,18 +1193,6 @@ int main(int argc, char **argv) {
                 return 2;
             }
             ctx->adapter_port = (uint16_t)val;
-        } else if (strcmp(argv[i], "--light-backend") == 0 && i + 1 < argc) {
-            light_backend_str = argv[++i];
-        } else if (strcmp(argv[i], "--light-ip") == 0 && i + 1 < argc) {
-            ctx->light_cfg.host_ip = argv[++i];
-        } else if (strcmp(argv[i], "--light-port") == 0 && i + 1 < argc) {
-            if (!parse_long_strict(argv[++i], 1, 65535, &val)) {
-                fprintf(stderr, "invalid --light-port\n");
-                return 2;
-            }
-            ctx->light_cfg.port = (uint16_t)val;
-        } else if (strcmp(argv[i], "--light-target") == 0 && i + 1 < argc) {
-            ctx->light_cfg.target_id = argv[++i];
         } else if (strcmp(argv[i], "--warn1-sustain-ms") == 0 && i + 1 < argc) {
             if (!parse_long_strict(argv[++i], 0, 600000, &val)) {
                 fprintf(stderr, "invalid --warn1-sustain-ms\n");
@@ -1269,24 +1222,6 @@ int main(int argc, char **argv) {
             return 0;
         } else {
             usage(argv[0]);
-            return 2;
-        }
-    }
-
-    if (light_backend_str != NULL) {
-        if (strcmp(light_backend_str, "hue") == 0) {
-            ctx->light_cfg.backend = CLAWX_LIGHT_BACKEND_HUE;
-        } else if (strcmp(light_backend_str, "ha_local") == 0) {
-            ctx->light_cfg.backend = CLAWX_LIGHT_BACKEND_HA_LOCAL;
-        } else {
-            fprintf(stderr, "invalid --light-backend (expected hue or ha_local)\n");
-            return 2;
-        }
-        if (ctx->light_cfg.host_ip && ctx->light_cfg.port > 0 &&
-            ctx->light_cfg.target_id && ctx->light_cfg.auth_token && ctx->light_cfg.auth_token[0] != '\0') {
-            ctx->light_enabled = true;
-        } else {
-            fprintf(stderr, "light backend configured without host/port/target/CLAWX_LIGHT_TOKEN\n");
             return 2;
         }
     }

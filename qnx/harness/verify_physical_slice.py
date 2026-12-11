@@ -10,11 +10,8 @@ Integrates and measures the full physical hardware + QNX 8.0 slice:
      OpenClaw node 5cce14997cf0ea779ddafb2f4a8887d26d02f248f9a665bbd5224b754650bbb9)
      receiving signed display_alert over LAN UDP :41236, returning signed command_receipt
      (stage="applied"), and returning signed ack_event -> QNX sync_ack -> command_receipt.
-  4. Physical Penny's lamp (Hue bulb controlled by local Home Assistant ha_local on
-     192.168.1.178:8123, entity light.penny_s_lamp) actuated directly by QNX 8.0
-     (clawx_daemon_x86_64 io_worker & clawx_light_adapter_x86_64) with OpenClaw stopped and no WAN.
-  5. Separate LAN loss / sensor silence test proving transition to state="unavailable"
-     (and stage="rejected", reason="bridge_unreachable" on LAN actuator loss), never false recovery.
+  4. Separate LAN loss / sensor silence test proving transition to state="unavailable"
+     without false recovery.
 
 All timing numbers carry target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT.
 Never prints or logs any secret, token, password, or webhook URL.
@@ -34,7 +31,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from typing import Any
 
 import serial
@@ -43,22 +39,7 @@ import serial
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
-def _read_dotenv_val(env_path: pathlib.Path, keys: tuple[str, ...]) -> str | None:
-    if not env_path.exists():
-        return None
-    for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or "=" not in s:
-            continue
-        k, v = s.split("=", 1)
-        if k.strip() in keys:
-            val = v.strip().strip('"').strip("'")
-            if val:
-                return val
-    return None
-
-
-def load_secrets() -> tuple[str, str, str, str, str, str]:
+def load_secrets() -> tuple[str, str, str, str]:
     esp_hdr = (REPO_ROOT / "firmware/esp8266/secrets.h").read_text(encoding="utf-8")
     esp_sec = re.search(r'CLAWX_HMAC_SECRET\s+"([^"]+)"', esp_hdr).group(1)
 
@@ -67,15 +48,7 @@ def load_secrets() -> tuple[str, str, str, str, str, str]:
     wx_sec = kr["test-weather-adapter"]["secret"]
     qnx_sec = kr["test-qnx-orchestrator"]["secret"]
     buoy_sec = kr["test-buoy-office"]["secret"]
-    light_sec = kr["test-light-office"]["secret"]
-
-    ha_key = (
-        os.environ.get("CLAWX_HA_TOKEN")
-        or os.environ.get("HOME_ASSISTANT_KEY")
-        or _read_dotenv_val(REPO_ROOT / ".env", ("CLAWX_HA_TOKEN", "HOME_ASSISTANT_KEY"))
-    )
-    assert ha_key, "Missing CLAWX_HA_TOKEN or HOME_ASSISTANT_KEY in environment or .env"
-    return esp_sec, wx_sec, qnx_sec, buoy_sec, light_sec, ha_key
+    return esp_sec, wx_sec, qnx_sec, buoy_sec
 
 
 def sign_v1(msg: dict[str, Any], secret: str) -> bytes:
@@ -110,26 +83,7 @@ def summarize_ms(vals_ms: list[float]) -> dict[str, Any]:
 
 
 def main() -> int:
-    esp_sec, wx_sec, qnx_sec, buoy_sec, light_sec, ha_key = load_secrets()
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-    def get_lamp_state() -> dict[str, Any]:
-        req = urllib.request.Request(
-            "http://192.168.1.178:8123/api/states/light.penny_s_lamp",
-            headers={"Authorization": f"Bearer {ha_key}"},
-        )
-        with opener.open(req, timeout=5) as resp:
-            d = json.loads(resp.read().decode())
-            a = d.get("attributes", {})
-            return {
-                "state": d.get("state"),
-                "rgb_color": a.get("rgb_color"),
-                "brightness": a.get("brightness"),
-                "color_temp_kelvin": a.get("color_temp_kelvin"),
-            }
-
-    orig_lamp = get_lamp_state()
-
+    esp_sec, wx_sec, qnx_sec, buoy_sec = load_secrets()
     # 1. Stop host OpenClaw adapter & live-bridge temporarily so OpenClaw is completely stopped
     subprocess.run(["pkill", "-f", "/mnt/adata/opt/claw-nx/bridge/src/server.mjs"], check=False)
     subprocess.run(["pkill", "-f", "/tmp/clawx-live-bridge.py"], check=False)
@@ -227,7 +181,7 @@ def main() -> int:
                     relay_cv.wait(timeout=min(0.05, rem))
         return None
 
-    # 5. Start clawx_daemon_x86_64 on QNX 8.0 (192.168.122.158) with physical Buoy + ha_local Penny's lamp
+    # 5. Start clawx_daemon_x86_64 on QNX 8.0 (192.168.122.158) with physical Buoy
     #    and OpenClaw adapter stopped + no WAN!
     qnx_start = (
         "sudo slay -f clawx_daemon_x86_64 2>/dev/null || true; "
@@ -239,14 +193,11 @@ def main() -> int:
         f"CLAWX_OUTDOOR_KEY_ID='test-weather-adapter' CLAWX_OUTDOOR_SECRET='{wx_sec}' "
         f"CLAWX_BUOY_KEY_ID='test-buoy-office' CLAWX_BUOY_SECRET='{buoy_sec}' "
         f"CLAWX_QNX_PEER='qnx.orchestrator' CLAWX_QNX_KEY_ID='test-qnx-orchestrator' CLAWX_QNX_SECRET='{qnx_sec}' "
-        f"CLAWX_LIGHT_PEER='light.office.1' CLAWX_LIGHT_KEY_ID='test-light-office' "
-        f"CLAWX_LIGHT_TOKEN='{ha_key}' CLAWX_LIGHT_HMAC_SECRET='{light_sec}' "
         "/data/home/qnxuser/clawx/daemon/build/clawx_daemon_x86_64 "
         "--state-dir /data/home/qnxuser/clawx/pxl16_gate_state "
         "--boot-id qnx-pxl16-gate-1 "
         "--bind-ip 0.0.0.0 --sensor-port 41234 --buoy-port 41235 "
         "--buoy buoy.office.1,buoy.office@192.168.122.1:41235 "
-        "--light-backend ha_local --light-ip 192.168.1.178 --light-port 8123 --light-target light.penny_s_lamp "
         "--warn1-sustain-ms 0 --warn2-sustain-ms 0 --recovery-sustain-ms 0 --ack-window-ms 15000 "
         ">/tmp/clawx_pxl16_gate.log 2>&1 </dev/null &"
     )
@@ -299,10 +250,8 @@ def main() -> int:
     st_ambient = read_qnx_dev()
 
     # 6. Run 5 physical end-to-end cycles through QNX 8.0 -> Physical Office Buoy (192.168.1.190)
-    #    + Physical Penny's Lamp (192.168.1.178:8123 ha_local) with OpenClaw stopped & no WAN
     phys_buoy_alert_rtt_ms: list[float] = []
     phys_buoy_ack_sync_rtt_ms: list[float] = []
-    phys_light_actuation_ms: list[float] = []
 
     base_seq = int(live_esp_raw["seq"]) + 10
     boot_id = live_esp_raw["boot_id"]
@@ -405,26 +354,6 @@ def main() -> int:
         ts_sync_ms, _ = got_sync_rcpt
         phys_buoy_ack_sync_rtt_ms.append(round(ts_sync_ms - t_ack_start_ms, 2))
 
-        # Direct QNX 8.0 ha_local lamp actuation timing sample on physical Penny's lamp (192.168.1.178:8123)
-        action_arg = "alert_room" if (cycle % 2 == 1) else "alert_weather"
-        l_cmd = (
-            f"CLAWX_LIGHT_TOKEN='{ha_key}' CLAWX_LIGHT_HMAC_SECRET='{light_sec}' "
-            f"/data/home/qnxuser/clawx/light/build/clawx_light_adapter_x86_64 "
-            f"--backend ha_local --host 192.168.1.178 --port 8123 --target light.penny_s_lamp "
-            f"--action {action_arg} --key-id test-light-office --event-id {300 + cycle} --revision 1"
-        )
-        t_l0 = time.monotonic() * 1000.0
-        l_res = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "qnxuser@192.168.122.158", l_cmd],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        )
-        phys_light_actuation_ms.append(round((time.monotonic() * 1000.0) - t_l0, 2))
-        l_rcpt = json.loads(l_res.stdout.strip())
-        assert l_rcpt.get("stage") == "applied"
-
         # Recover room to normal (24.5C <= 25.5C) before next cycle
         base_seq += 1
         base_mono += 1000
@@ -481,21 +410,6 @@ def main() -> int:
     t_relay.join(timeout=1.0)
     relay_sock.close()
 
-    # Restore Penny's lamp baseline state
-    if orig_lamp["state"] == "on":
-        payload: dict[str, Any] = {"entity_id": "light.penny_s_lamp", "brightness": orig_lamp["brightness"] or 255}
-        if orig_lamp.get("color_temp_kelvin"):
-            payload["color_temp_kelvin"] = orig_lamp["color_temp_kelvin"]
-        elif orig_lamp.get("rgb_color"):
-            payload["rgb_color"] = orig_lamp["rgb_color"]
-        req = urllib.request.Request(
-            "http://192.168.1.178:8123/api/services/light/turn_on",
-            data=json.dumps(payload).encode(),
-            headers={"Authorization": f"Bearer {ha_key}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        opener.open(req, timeout=5).read()
-
     result = {
         "gate": "claw-nx-pxl.16",
         "target_caveat": "QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT",
@@ -518,18 +432,12 @@ def main() -> int:
                 "openclaw_node": "5cce14997cf0ea779ddafb2f4a8887d26d02f248f9a665bbd5224b754650bbb9",
                 "esp_idf": "v5.4.2",
             },
-            "local_light_actuator": {
-                "device": "Penny's lamp (Philips Hue bulb via local LAN Home Assistant ha_local)",
-                "host": "192.168.1.178:8123",
-                "entity_id": "light.penny_s_lamp",
-            },
         },
         "pidin_threads": pidin_threads,
         "ambient_dev_clawx_state": st_ambient,
         "physical_stage_latencies_ms": {
             "qnx_to_physical_buoy_display_alert_and_applied_receipt_rtt": summarize_ms(phys_buoy_alert_rtt_ms),
             "physical_buoy_ack_to_qnx_sync_ack_and_applied_receipt_rtt": summarize_ms(phys_buoy_ack_sync_rtt_ms),
-            "qnx_to_ha_local_penny_lamp_http_actuation_and_signed_receipt": summarize_ms(phys_light_actuation_ms),
         },
         "lan_loss_and_recovery": {
             "state_on_lan_loss": st_lan_loss["state"],
@@ -540,7 +448,6 @@ def main() -> int:
         "all_passed": (
             len(phys_buoy_alert_rtt_ms) == 5
             and len(phys_buoy_ack_sync_rtt_ms) == 5
-            and len(phys_light_actuation_ms) == 5
             and st_lan_loss["state"] == "unavailable"
             and got_buoy_unavail is not None
             and st_recovered["state"] == "normal"

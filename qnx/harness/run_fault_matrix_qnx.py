@@ -171,10 +171,6 @@ def daemon_env() -> dict[str, str]:
         "CLAWX_QNX_PEER": "qnx.orchestrator",
         "CLAWX_QNX_KEY_ID": "qnx-orchestrator",
         "CLAWX_QNX_SECRET": QNX_SECRET,
-        "CLAWX_LIGHT_PEER": "light.office.1",
-        "CLAWX_LIGHT_KEY_ID": "light-office",
-        "CLAWX_LIGHT_TOKEN": "matrix-local-ha-token",
-        "CLAWX_LIGHT_HMAC_SECRET": LIGHT_SECRET,
         "CLAWX_WEATHER_SECRET": OUTDOOR_SECRET,
         "WEATHER_APP_KEY": "matrix-test-app",
         "WEATHER_STATION_KEY": "matrix-test-station",
@@ -346,10 +342,6 @@ def main() -> int:
             "--buoy", "buoy.office.1@127.0.0.1:15520",
             "--adapter-ip", "127.0.0.1",
             "--adapter-port", "18787",
-            "--light-backend", "ha_local",
-            "--light-ip", "127.0.0.1",
-            "--light-port", "18787",
-            "--light-target", "light.penny_lamp",
             "--warn1-sustain-ms", "0",
             "--warn2-sustain-ms", "0",
             "--recovery-sustain-ms", "0",
@@ -498,7 +490,7 @@ def main() -> int:
             t_sync_rx, _ = got_sync
             ack_sync_us.append(max(1.0, (t_sync_rx - t_ack_send) / 1000.0))
 
-            # 3) Escalate to WARNING_2 (31.0C >= 30.0C, warn2_sustain_ms=0) -> triggers local light + outbox escalate_upstream HTTP /ingest (Stage 4)
+            # 3) Escalate to WARNING_2 (31.0C >= 30.0C, warn2_sustain_ms=0) -> triggers outbox escalate_upstream HTTP /ingest (Stage 4)
             with http_cv:
                 h_idx = len(http_ingested)
             t_w2 = mono_ns()
@@ -652,7 +644,7 @@ def main() -> int:
                 "--timeout-ms", "150",
                 "--retries", "1",
             ],
-            env=env, capture_output=True, text=True,
+            env={**env, "CLAWX_LIGHT_TOKEN": "matrix-local-ha-token", "CLAWX_LIGHT_HMAC_SECRET": LIGHT_SECRET}, capture_output=True, text=True,
         )
         lan_elapsed_ms = (mono_ns() - t0_lan) / 1_000_000.0
         rcpt_obj = json.loads(light_lan.stdout.strip()) if light_lan.stdout.strip() else {}

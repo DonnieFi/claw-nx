@@ -83,78 +83,44 @@ test("mock escalations distinguish room_incident vs weather, dedupe multi-Buoy/r
   }
 });
 
-test("live HTTP, OpenClaw-native sendDurableMessageBatch, recovery lamp clear, and secret-free errors", async () => {
-  const received = [];
-  const mockSvc = await listenLocal(
-    http.createServer((req, res) => {
-      const chunks = [];
-      req.on("data", (c) => chunks.push(c));
-      req.on("end", () => {
-        received.push({ url: req.url, auth: req.headers.authorization || null, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end('{"ok":true}');
-      });
-    }),
-  );
-  const batchCalls = [];
-  const store = new AdapterStore({ keyring: KEYRING });
-  const escalation = new EscalationCoordinator({
-    store,
-    liveDelivery: true,
-    discordTarget: "channel:1546554930553299055",
-    discordAccount: "bernie",
-    haBaseUrl: mockSvc.base,
-    haToken: "test-ha-token",
-    haEntityId: "light.penny_s_lamp",
-    openclawContext: {
-      gatewayConfig: { channels: { discord: { enabled: true } } },
-      async sendDurableMessageBatch(req) {
-        batchCalls.push(req);
-        return { status: "sent", receipt: { platformMessageIds: ["msg-oc-1"] } };
-      },
-    },
-  });
-  const api = await listenLocal(createAdapterServer({ store, escalation }));
-
+test("live actions require Bernie and never fall back after a gateway error", async () => {
+  const calls = [];
+  const gateway = await listenLocal(http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls.push([req.url, req.headers["x-openclaw-session-key"], JSON.parse(body).model]);
+    res.writeHead(503).end();
+  }));
   try {
-    const esc = makeEscalationCmd({ eventId: 1, revision: 2, level: "warning_2", issued: 40000, expires: 60000 });
-    const body = await (await postJson(`${api.base}/ingest?now_mono_ms=41000`, esc)).json();
-    assert.equal(body.escalation.dispatched, true);
-    assert.equal(body.escalation.record.outcomes.discord.transport, "openclaw_channel_outbound");
-    assert.equal(batchCalls.length, 1);
-    assert.equal(batchCalls[0].accountId, "bernie");
-    assert.equal(received[0].url, "/api/services/light/turn_on");
-    assert.equal(received[0].body.effect, "breathe");
-
-    /* Recovery snapshot turns lamp off and clears persisted lampActiveByEscalation. */
-    const recSnap = loadFixture("snapshot_reconnect.json");
-    Object.assign(recSnap, {
-      snapshot_id: "snap-qnx-boot1-seq9",
-      snapshot_seq: 9,
-      captured_mono_ms: 42000,
-      active_incident: { event_id: 1, revision: 2, state: "normal", classification: "none", acked: false },
-    });
-    const clearBody = await (await postJson(`${api.base}/ingest?now_mono_ms=42000`, signMessage(recSnap, KEYRING))).json();
-    assert.equal(clearBody.escalation.cleared, true);
-    assert.equal(received[1].url, "/api/services/light/turn_off");
-    assert.equal(store.getLampActiveByEscalation(), false);
-
-    /* Sanitized fetch error never leaks webhook secret. */
-    const secretToken = "SUPER_SECRET_DISCORD_WEBHOOK_TOKEN_999";
-    const errCoord = new EscalationCoordinator({
-      store,
-      liveDelivery: true,
-      discordWebhookUrl: `http://127.0.0.1:1/api/webhooks/12345/${secretToken}`,
-      httpTimeoutMs: 200,
-    });
-    const esc2 = makeEscalationCmd({ eventId: 2, revision: 2, issued: 50000, expires: 70000 });
-    const resErr = await errCoord.handleIngest(esc2, store.ingest(esc2, 50010), 50010);
-    assert.equal(resErr.record.outcomes.discord.ok, false);
-    assert.ok(!String(resErr.record.outcomes.discord.error).includes(secretToken));
+    for (const [agentModel, discordAccount] of [[null, null], ["openclaw/main", "bernie"],
+      ["openclaw/bernie", "main"], ["openclaw/bernie", "bernie"]]) {
+      const store = new AdapterStore({ keyring: KEYRING });
+      const coord = new EscalationCoordinator({
+        store, liveDelivery: true, agentModel, discordAccount,
+        agentUrl: gateway.base + "/v1/chat/completions",
+        discordTarget: "channel:test", discordWebhookUrl: gateway.base + "/webhook",
+        haBaseUrl: gateway.base, haToken: "fixture",
+        openclawContext: { gatewayConfig: {}, sendDurableMessageBatch: () => calls.push("direct") },
+      });
+      try {
+        const cmd = makeEscalationCmd({ eventId: 1, revision: 2, issued: 40000, expires: 60000 });
+        const result = await coord.handleIngest(cmd, store.ingest(cmd, 41000), 41000);
+        await coord.waitForPending();
+        assert.equal(store.getEventHistory().at(-1).event_id, 1);
+        if (agentModel !== "openclaw/bernie" || discordAccount !== "bernie") {
+          assert.equal(result.reason, "bernie_route_required");
+          assert.equal((await coord._clearLampOnRecovery("state_snapshot", 1, 3)).cleared, false);
+          assert.deepEqual(calls, []);
+        } else {
+          assert.equal(result.record.outcomes.agent.status, "failed");
+          assert.deepEqual(calls, [["/v1/chat/completions", "agent:bernie:claw-nx-ev1-rev2", "openclaw/bernie"]]);
+        }
+      } finally {
+        store.close();
+      }
+    }
   } finally {
-    await api.close();
-    await mockSvc.close();
-    store.close();
+    await gateway.close();
   }
 });
 
@@ -205,7 +171,7 @@ test("agentModel async delegation stays within QNX 500ms budget, persists lamp a
     await envCoord.waitForPending();
     assert.equal(agentCalls.length, 1);
     assert.equal(agentCalls[0].user, "owner@example.com");
-    assert.match(agentCalls[0].body.messages[0].content, /floor lamp is flashing red 3 times/);
+    assert.match(agentCalls[0].body.messages[0].content, /three red flashes were requested for floor lamp/);
     assert.equal(store1.getLampActiveByEscalation(), true);
   } finally {
     await envCoord.waitForPending();
@@ -230,6 +196,8 @@ test("agentModel async delegation stays within QNX 500ms budget, persists lamp a
     assert.equal(clearBody.escalation.cleared, true);
     await esc2.waitForPending();
     assert.equal(agentCalls.length, 2);
+    assert.equal(agentCalls[1].body.model, "openclaw/bernie");
+    assert.match(agentCalls[1].sessionKey, /^agent:bernie:claw-nx-clear-/);
     assert.match(agentCalls[1].body.messages[0].content, /turn_off/);
 
     /* Rebooting QNX resets boot generation so fresh event_id=1 rev=2 dispatches cleanly. */

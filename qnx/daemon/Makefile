@@ -1,6 +1,6 @@
 QCC ?= qcc
 QNX_CFLAGS ?= -std=c99 -D_QNX_SOURCE -Wall -Wextra -Werror -O2
-CPPFLAGS = -I../../engine/include -I../ingress -I../buoy -I../light -I../outbox -I.
+CPPFLAGS = -I../../engine/include -I../ingress -I../buoy -I../outbox -I.
 LDFLAGS ?= -Wl,-z,stack-size=262144
 LDLIBS = -lsocket -lslog2
 
@@ -10,7 +10,6 @@ SRCS = clawx_daemon.c \
        ../ingress/hmac_sha256.c \
        ../ingress/sensor_ingress.c \
        ../buoy/buoy_bridge.c \
-       ../light/light_adapter.c \
        ../outbox/outbox.c
 
 .PHONY: all x86_64 aarch64le native clean

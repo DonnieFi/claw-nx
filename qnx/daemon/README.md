@@ -1,6 +1,6 @@
 # claw-nx QNX 8.0 `/dev/clawx` IPC Rule Daemon (`claw-nx-pxl.13`)
 
-Native QNX 8.0 resource manager and real-time rule orchestrator wiring `engine/`, `qnx/ingress/`, `qnx/buoy/`, `qnx/light/`, and `qnx/outbox/` together with explicit thread priority separation, priority-inherited mutexes, and bounded IPC.
+Native QNX 8.0 resource manager and real-time rule orchestrator wiring `engine/`, `qnx/ingress/`, `qnx/buoy/`, and `qnx/outbox/` together with explicit thread priority separation, priority-inherited mutexes, and bounded IPC.
 
 ## QNX 8.0 Mechanisms Used
 
@@ -10,7 +10,7 @@ Native QNX 8.0 resource manager and real-time rule orchestrator wiring `engine/`
   - `rule_dispatch` thread (`prio 14`): runs `dispatch_block` / `dispatch_handler` ONLY — zero socket or disk calls.
   - `net_ingress` thread (`prio 10`): owns `io-sock` UDP sockets (`--sensor-port`, `--buoy-port`), verifies HMAC-SHA256, pushes into bounded `inbox[32]` ring with drop-oldest non-urgent overload policy, and notifies rule thread via `MsgSendPulse`.
   - `local_fanout` thread (`prio 10`): drains its own 32-job queue for nonblocking Buoy UDP sends. The rule channel uses `_NTO_CHF_FIXED_PRIORITY` to avoid inheriting a slower client’s priority.
-  - `io_worker` thread (`prio 9`): drains bounded `outq[32]` for bounded local light HTTP (`--light-backend hue|ha_local`), signed `protocol/v1` `command_receipt` and `actuator_command` (`escalate_upstream`) enqueuing, atomic `qnx6` checkpoint/outbox `fsync`, and OpenClaw adapter HTTP reconciliation (`--adapter-ip`, `--adapter-port`).
+  - `io_worker` thread (`prio 9`): drains bounded `outq[32]` for signed `protocol/v1` `command_receipt` and `actuator_command` (`escalate_upstream`) enqueuing, atomic `qnx6` checkpoint/outbox `fsync`, and OpenClaw adapter HTTP reconciliation (`--adapter-ip`, `--adapter-port`).
 - **Structured logging:** Logs to `slog2` buffer `clawx_daemon` (`rule`) with `event_id` correlation.
 
 ## Cross-build (QNX SDP 8.0)
@@ -28,12 +28,11 @@ make -C qnx/daemon x86_64 aarch64le
 
 # Live coordinator mode (secrets supplied exclusively via environment variables)
 CLAWX_INDOOR_SECRET=... CLAWX_OUTDOOR_SECRET=... CLAWX_BUOY_SECRET=... \
-CLAWX_QNX_SECRET=... CLAWX_LIGHT_TOKEN=... CLAWX_LIGHT_HMAC_SECRET=... \
+CLAWX_QNX_SECRET=... \
 ./clawx_daemon_x86_64 \
   --state-dir /var/clawx \
   --sensor-port 5510 --buoy-port 5511 \
   --buoy buoy.office.1@192.168.1.190:5520 \
-  --light-backend ha_local --light-ip 192.168.1.50 --light-port 8123 --light-target light.penny_lamp \
   --adapter-ip 192.168.1.10 --adapter-port 8787
 ```
 

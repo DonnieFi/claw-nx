@@ -7,7 +7,7 @@ import test from "node:test";
 import { expandHome, signMessage, verifyMessage } from "../src/auth.mjs";
 import { createAdapterServer } from "../src/server.mjs";
 import { AdapterStore } from "../src/store.mjs";
-import pluginDefault, { register, resolveOpenClawSendDurableMessageBatch } from "../src/tools.mjs";
+import pluginDefault, { register } from "../src/tools.mjs";
 import { KEYRING, REPO, VALID_DIR, listenLocal, loadFixture, postJson } from "./_helpers.mjs";
 
 test("cross-language HMAC-SHA256 verification passes on all 10 protocol/v1 fixtures and rejects spoofing", () => {
@@ -160,7 +160,7 @@ test("HTTP validation, adapter outage, SQLite restart, and snapshot reconciliati
   }
 });
 
-test("OpenClaw plugin lifecycle (direct, discovery, full registerService, AgentToolResult, and durable sender resolution)", async () => {
+test("OpenClaw plugin lifecycle (direct, discovery, full registerService, AgentToolResult)", async () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO, "bridge/openclaw.plugin.json"), "utf8"));
   assert.equal(manifest.id, "claw-nx-adapter");
   assert.equal(pluginDefault.id, "claw-nx-adapter");
@@ -230,29 +230,6 @@ test("OpenClaw plugin lifecycle (direct, discovery, full registerService, AgentT
     assert.ok(fullTools.get("clawx_room_state").execute(null));
   } finally {
     await registeredService.stop();
-  }
-
-  /* 3. Hermetic anchor resolution for resolveOpenClawSendDurableMessageBatch + fail-closed missing check. */
-  const fakeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "clawx-oc-anchor-"));
-  try {
-    const pkgDir = path.join(fakeRoot, "node_modules/openclaw");
-    fs.mkdirSync(path.join(pkgDir, "plugin-sdk"), { recursive: true });
-    fs.writeFileSync(
-      path.join(pkgDir, "package.json"),
-      JSON.stringify({ name: "openclaw", type: "module", exports: { "./plugin-sdk/channel-outbound": "./plugin-sdk/channel-outbound.mjs" } }),
-    );
-    fs.writeFileSync(
-      path.join(pkgDir, "plugin-sdk/channel-outbound.mjs"),
-      "export async function sendDurableMessageBatch() { return { status: 'sent' }; }\n",
-    );
-    const anchorBin = path.join(fakeRoot, "openclaw.mjs");
-    fs.writeFileSync(anchorBin, "// anchor\n");
-
-    const resolvedFn = await resolveOpenClawSendDurableMessageBatch([anchorBin]);
-    assert.equal(typeof resolvedFn, "function");
-    assert.equal(await resolveOpenClawSendDurableMessageBatch(["/nonexistent/openclaw.mjs"]), null);
-  } finally {
-    fs.rmSync(fakeRoot, { recursive: true, force: true });
   }
 });
 
