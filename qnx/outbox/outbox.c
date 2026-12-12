@@ -25,7 +25,9 @@
 #define CLAWX_FORMAT_VER    2U
 
 #define CLAWX_STATE_HDR_BYTES       16U
-#define CLAWX_STATE_BODY_BYTES      ((size_t)CLAWX_BOOT_ID_MAX + 36U)
+#define CLAWX_STATE_VER             3U
+#define CLAWX_STATE_V2_BYTES        ((size_t)CLAWX_BOOT_ID_MAX + 36U)
+#define CLAWX_STATE_BODY_BYTES      (CLAWX_STATE_V2_BYTES + 24U)
 #define CLAWX_STATE_FILE_BYTES      (CLAWX_STATE_HDR_BYTES + CLAWX_STATE_BODY_BYTES)
 #define CLAWX_OUTBOX_HDR_BYTES      48U
 #define CLAWX_OUTBOX_ITEM_HDR_BYTES 20U
@@ -253,6 +255,7 @@ clawx_outbox_status_t clawx_outbox_load(
     uint64_t tmp_enqueued_seq;
     uint64_t tmp_delivered_seq;
     uint64_t tmp_snapshot_seq;
+    uint64_t raised_ms = 0, deadline_ms = 0;
     bool have_state = false;
     bool have_outbox = false;
     int fd;
@@ -278,7 +281,10 @@ clawx_outbox_status_t clawx_outbox_load(
         uint32_t magic, ver, crc_stored, crc_calc;
         uint32_t st_u32, cls_u32;
         const uint8_t *body = raw + CLAWX_STATE_HDR_BYTES;
-        bool ok = read_all(fd, raw, sizeof(raw));
+        bool ok = read_all(fd, raw, CLAWX_STATE_HDR_BYTES);
+        size_t body_bytes = ok && get_u32_le(raw + 4) == CLAWX_STATE_VER
+            ? CLAWX_STATE_BODY_BYTES : CLAWX_STATE_V2_BYTES;
+        ok = ok && read_all(fd, raw + CLAWX_STATE_HDR_BYTES, body_bytes);
         close(fd);
         if (!ok) {
             return CLAWX_OUTBOX_ERR_CORRUPT;
@@ -286,10 +292,10 @@ clawx_outbox_status_t clawx_outbox_load(
         magic = get_u32_le(raw + 0);
         ver = get_u32_le(raw + 4);
         crc_stored = get_u32_le(raw + 8);
-        if (magic != CLAWX_STATE_MAGIC || ver != CLAWX_FORMAT_VER) {
+        if (magic != CLAWX_STATE_MAGIC || (ver != 2U && ver != CLAWX_STATE_VER)) {
             return CLAWX_OUTBOX_ERR_CORRUPT;
         }
-        crc_calc = crc32_update(0U, body, CLAWX_STATE_BODY_BYTES);
+        crc_calc = crc32_update(0U, body, body_bytes);
         if (crc_calc != crc_stored) {
             return CLAWX_OUTBOX_ERR_CORRUPT;
         }
@@ -308,6 +314,10 @@ clawx_outbox_status_t clawx_outbox_load(
         loaded_cp.escalated = (body[CLAWX_BOOT_ID_MAX + 17] != 0);
         loaded_cp.outbox_watermark = get_u64_le(body + CLAWX_BOOT_ID_MAX + 20);
         loaded_cp.snapshot_seq = get_u64_le(body + CLAWX_BOOT_ID_MAX + 28);
+        if (ver == CLAWX_STATE_VER && mono_now_ms() >= get_u64_le(body + CLAWX_STATE_V2_BYTES + 16)) {
+            raised_ms = get_u64_le(body + CLAWX_STATE_V2_BYTES);
+            deadline_ms = get_u64_le(body + CLAWX_STATE_V2_BYTES + 8);
+        }
         have_state = true;
     }
 
@@ -418,6 +428,8 @@ clawx_outbox_status_t clawx_outbox_load(
             eng->revision = loaded_cp.revision;
             eng->state = loaded_cp.state;
             eng->classification = loaded_cp.classification;
+            eng->warn1_raised_ms = raised_ms;
+            eng->ack_deadline_ms = deadline_ms;
             eng->acked = loaded_cp.acked;
             eng->escalated = loaded_cp.escalated;
         }
@@ -624,10 +636,13 @@ clawx_outbox_status_t clawx_outbox_sync_disk(
         put_u16_le(body + CLAWX_BOOT_ID_MAX + 18, 0U);
         put_u64_le(body + CLAWX_BOOT_ID_MAX + 20, ob->enqueued_seq);
         put_u64_le(body + CLAWX_BOOT_ID_MAX + 28, ob->snapshot_seq);
+        put_u64_le(body + CLAWX_STATE_V2_BYTES, eng->warn1_raised_ms);
+        put_u64_le(body + CLAWX_STATE_V2_BYTES + 8, eng->ack_deadline_ms);
+        put_u64_le(body + CLAWX_STATE_V2_BYTES + 16, mono_now_ms());
         state_crc = crc32_update(0U, body, CLAWX_STATE_BODY_BYTES);
     }
     put_u32_le(state_raw + 0, CLAWX_STATE_MAGIC);
-    put_u32_le(state_raw + 4, CLAWX_FORMAT_VER);
+    put_u32_le(state_raw + 4, CLAWX_STATE_VER);
     put_u32_le(state_raw + 8, state_crc);
     put_u32_le(state_raw + 12, 0U);
 

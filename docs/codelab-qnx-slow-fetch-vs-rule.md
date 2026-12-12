@@ -46,13 +46,18 @@ flowchart LR
     WX -->|"UDP --qnx-port"| NET
     NET -->|"PTHREAD_PRIO_INHERIT\n+ MsgSendPulse"| RING
     RING --> DEV
+    DEV -->|"Local queue"| LOCAL["local_fanout (prio 10r)"]
+    LOCAL -->|"Signed UDP"| BUOY["Claw Buoy"]
+    BUOY -->|"Receipt or touch ACK"| NET
     DEV -->|"Bounded Outbound Ring"| IOW
+    IOW -->|"Signed HTTP ingest"| OC["OpenClaw adapter and console"]
+    OC -->|"Live escalation only"| B["openclaw/bernie for Discord and Home Assistant"]
 ```
 
 *(Note: `weather_ingress.py` defaults to `--qnx-port 41234` for standalone `clawx_sensor_ingress` and accepts any configured `--qnx-port` such as `5510` or `15510` when feeding `clawx_daemon --sensor-port`.)*
 
 > [!IMPORTANT]
-> Every command and output in this codelab was executed on a live **QNX 8.0.0 `x86_64` guest** (`QNX qnxqemu 8.0.0 2026/06/05-16:26:03EDT x86pc x86_64`). When running inside QEMU rather than bare-metal Raspberry Pi 5 hardware, latencies reflect Linux host virtual-CPU scheduling and are explicitly labeled `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT`.
+> The guest traces below were captured on a **QNX 8.0.0 `x86_64` guest** (`QNX qnxqemu 8.0.0 2026/06/05-16:26:03EDT x86pc x86_64`). When running inside QEMU rather than bare-metal Raspberry Pi 5 hardware, latencies reflect Linux host virtual-CPU scheduling and are explicitly labeled `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT`.
 
 ---
 
@@ -65,14 +70,15 @@ Clone the repository and check host prerequisites using the Ubuntu 24.04 QNX con
 git clone https://github.com/DonnieFi/claw-nx.git
 cd claw-nx/qnx/qemu
 ./qnx doctor
+./qnx install  # First setup only, after provisioning the SDP installer and licence
 ./qnx boot
 ```
 
-Once the QNX 8.0 guest boots on `virbr0` (default subnet `192.168.122.0/24`, guest IP `192.168.122.158`), install your SSH public key and verify non-interactive access, kernel version, CPUs, and mounted `qnx6` filesystems:
+Leave the boot terminal open. In a second **host** terminal at the repository root, set the DHCP address shown by the guest. You need key-based SSH and non-interactive sudo on this disposable guest. If needed, provision the public key first with `ssh-copy-id "$guest"`.
 
 ```bash
-ssh-copy-id qnxuser@192.168.122.158
-ssh -o BatchMode=yes qnxuser@192.168.122.158 'uname -a && pidin info && mount'
+guest=qnxuser@192.168.122.158  # example only
+ssh -o BatchMode=yes "$guest" 'uname -a && pidin info && mount'
 ```
 
 **Expected Output (Captured on QNX 8.0.0 Guest):**
@@ -152,7 +158,6 @@ Duration: 5:00
 From the host repository root, use a **dedicated, idle VM** with Python 3. Keep the boot terminal open. The [rehearsal script](../scripts/qnx-rehearsal.sh) streams build inputs into the running SDP container, builds six targets for two architectures plus the x86_64 outbox tests, deploys only the guest files and runs the matrix once. Replace the example IP. No live service credentials are needed.
 
 ```bash
-guest=qnxuser@192.168.122.158
 scripts/qnx-rehearsal.sh "$guest" > report.json
 # Set this to the exact guest directory printed on stderr, not the SDP path:
 lab=/data/home/qnxuser/rehearsal.XXXXXX
@@ -191,6 +196,8 @@ OK: QNX 8.0 /dev/clawx IPC rule daemon selftest passed
 
 ## Step 5: Run the Tracked Stalled-Fetch & Fault-Matrix Harness on QNX 8.0
 Duration: 5:00
+
+A zero exit status covers functional scenarios. Inspect `all_within_budgets` separately and retain runs with misses. See the [repeat measurements](readiness-review.md).
 
 Inspect the [harness](../qnx/harness/run_fault_matrix_qnx.py) result from step 3. Compare the priority snapshots before and after client traffic. Then check whether local display and ACK completed **while a telemetry POST was still waiting**. This tests a different failure from a fast HTTP 503.
 
@@ -235,7 +242,7 @@ python3 -c 'import json; d=json.load(open("report.json")); print(d["pidin_thread
 ## Step 6: Try It Yourself — Interactive /dev/clawx Sandbox Challenge
 Duration: 5:00
 
-Want to poke the QNX 8.0 resource manager directly from the shell? Run this interactive challenge on the QNX guest (`192.168.122.158`) to read `/dev/clawx`, write a signed `28.5°C` `protocol/v1` observation straight into `/dev/clawx` (`_IO_WRITE`), and watch `eval_count` and `eval_max_us` update in microseconds (`_IO_READ`):
+Want to poke the QNX 8.0 resource manager directly from the shell? Run this interactive challenge from the same host shell using `$guest` and `$lab` to read `/dev/clawx`, write a signed `28.5°C` `protocol/v1` observation straight into `/dev/clawx` (`_IO_WRITE`), and watch `eval_count` and `eval_max_us` update in microseconds (`_IO_READ`):
 
 ```bash
 ssh -T -o BatchMode=yes "$guest" "cd $lab && sh -s" << 'EOF'
@@ -295,5 +302,5 @@ EOF
 With no outdoor sample the classification was `unknown` in both warning states. The sample TTL is 45 seconds here so it spans both 15-second windows. These are observation times, not measured timer jitter.
 
 ### Bonus Experiments to Try
-1. **Compare the last two reads:** Watch the kernel `CLOCK_MONOTONIC` `WARN1_SUSTAIN` timer pulse fire automatically and transition `"state"` from `"normal"` to `"warning_1"` (`"event_id": 1, "revision": 1`).
-2. **Test the tamper/replay guard:** Change `"temp_c": 28.5` to `99.9` *after* computing `msg["auth"]["mac"]` (or resend `"seq": 1` a second time) — `/dev/clawx` rejects the tampered frame with `EACCES` and `eval_count` stays unchanged.
+1. **Compare reads 2 and 3:** Watch the kernel `CLOCK_MONOTONIC` `WARN1_SUSTAIN` timer pulse fire automatically and transition `"state"` from `"normal"` to `"warning_1"` (`"event_id": 1, "revision": 1`).
+2. **Test the tamper guard:** Change `"temp_c": 28.5` to `99.9` *after* computing `msg["auth"]["mac"]` — `/dev/clawx` rejects the tampered frame with `EACCES` and `eval_count` stays unchanged.

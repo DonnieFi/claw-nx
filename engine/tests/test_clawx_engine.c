@@ -161,6 +161,10 @@ static void test_deadline_boundary_timer_before_ack_escalates_room_fault(void) {
     clawx_on_timer(&eng, CLAWX_TIMER_WARN1_SUSTAIN, 0, 25000, &out);
     CHECK(eng.state == CLAWX_STATE_WARNING_1);
 
+    /* A delayed timer pulse must not let a late packet win the race. */
+    clawx_on_ack(&eng, 1, 1, 40001, &out);
+    CHECK(!eng.acked && out.count == 1 && out.items[0].drop_reason == CLAWX_DROP_STALE_ACK);
+
     /* Timer fires at exact deadline before ack arrives. */
     clawx_on_timer(&eng, CLAWX_TIMER_ACK_DEADLINE, 1, 40000, &out);
     CHECK(eng.state == CLAWX_STATE_WARNING_1_ESCALATED);

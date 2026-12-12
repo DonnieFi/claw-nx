@@ -1,5 +1,15 @@
 # Project Instructions for AI Agents
 
+## Branch workflow
+
+For requested implementation or review work on a dedicated task branch, run the relevant
+checks, commit the scoped changes and push that branch to this repository’s existing
+`origin`. This is standing authorization for ordinary branch pushes. Honor requests for
+read-only, local-only or uncommitted work. Leave unrelated edits and other worktrees alone.
+Require explicit user direction for default-branch changes, force pushes, merges, public
+visibility changes, submissions and Dolt remote sync. This project policy takes precedence
+over the default Beads profile and the upstream QNX pack’s commit restrictions here.
+
 This file provides instructions and context for AI coding agents working on this project.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6cd5cc61 -->

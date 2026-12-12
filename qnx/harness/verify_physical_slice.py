@@ -2,16 +2,13 @@
 """Physical QNX 8.0 Local Control Slice Verification Gate (claw-nx-pxl.16)
 and Physical Stage Latency Measurement (claw-nx-pxl.18).
 
-Integrates and measures the full physical hardware + QNX 8.0 slice:
-  1. Physical ESP8266EX + DHT22 indoor sensor (192.168.1.78, /dev/ttyUSB1, MAC 24:4c:ab:51:c7:17)
-     sending live signed protocol/v1 UDP observations into QNX 8.0 (192.168.122.158).
-  2. QNX 8.0 rule daemon (/dev/clawx, clawx_daemon_x86_64 on qnx6 /data, 14r > 10r > 9r).
-  3. Physical ESP32 Office Buoy (192.168.1.190, /dev/ttyUSB0, MAC d8:13:2a:2e:84:28,
-     OpenClaw node 5cce14997cf0ea779ddafb2f4a8887d26d02f248f9a665bbd5224b754650bbb9)
-     receiving signed display_alert over LAN UDP :41236, returning signed command_receipt
-     (stage="applied"), and returning signed ack_event -> QNX sync_ack -> command_receipt.
-  4. Separate LAN loss / sensor silence test proving transition to state="unavailable"
-     without false recovery.
+Historical, operator-only serial test. Requires a dedicated lab with the addresses
+below and a freshly started, isolated daemon (event_id=0, no reachable adapter,
+sensor/command ports 41234/41235, Buoy via host relay 192.168.122.1:41235,
+zero warn1/warn2/recovery sustain and 15000 ms ACK). Run with --serial-test
+only in that lab. It injects five synthetic heat cycles and serial ACKs.
+The operator owns daemon startup, shutdown and any network isolation.
+This cannot prove human touch, gateway outage or WAN isolation.
 
 All timing numbers carry target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT.
 Never prints or logs any secret, token, password, or webhook URL.
@@ -33,22 +30,29 @@ import threading
 import time
 from typing import Any
 
-import serial
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
-def load_secrets() -> tuple[str, str, str, str]:
+def load_secrets() -> tuple[str, str, str]:
     esp_hdr = (REPO_ROOT / "firmware/esp8266/secrets.h").read_text(encoding="utf-8")
     esp_sec = re.search(r'CLAWX_HMAC_SECRET\s+"([^"]+)"', esp_hdr).group(1)
 
-    keyring_path = pathlib.Path(os.environ.get("CLAWX_KEYRING_PATH", "/tmp/clawx-live-keyring.json"))
+    keyring_path = pathlib.Path(os.environ["CLAWX_KEYRING_PATH"])
     kr = json.loads(keyring_path.read_text(encoding="utf-8"))
-    wx_sec = kr["test-weather-adapter"]["secret"]
     qnx_sec = kr["test-qnx-orchestrator"]["secret"]
     buoy_sec = kr["test-buoy-office"]["secret"]
-    return esp_sec, wx_sec, qnx_sec, buoy_sec
+    return esp_sec, qnx_sec, buoy_sec
+
+
+def valid_mac(data: bytes, secret: str) -> bool:
+    # Keep the sender's decimal representation intact.
+    unsigned, count = re.subn(rb',"mac":"[0-9a-f]{64}"', b"", data, count=1)
+    if count != 1:
+        return False
+    expected = hmac.new(secret.encode(), unsigned, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, json.loads(data).get("auth", {}).get("mac", ""))
 
 
 def sign_v1(msg: dict[str, Any], secret: str) -> bytes:
@@ -83,16 +87,18 @@ def summarize_ms(vals_ms: list[float]) -> dict[str, Any]:
 
 
 def main() -> int:
-    esp_sec, wx_sec, qnx_sec, buoy_sec = load_secrets()
-    # 1. Stop host OpenClaw adapter & live-bridge temporarily so OpenClaw is completely stopped
-    subprocess.run(["pkill", "-f", "/mnt/adata/opt/claw-nx/bridge/src/server.mjs"], check=False)
-    subprocess.run(["pkill", "-f", "/tmp/clawx-live-bridge.py"], check=False)
-    subprocess.run(["pkill", "-f", "/tmp/clawx-buoy-poller.mjs"], check=False)
-    time.sleep(0.4)
+    if sys.argv[1:] != ["--serial-test"] or not __debug__:
+        raise SystemExit(__doc__)
+    esp_sec, qnx_sec, buoy_sec = load_secrets()
+    status = subprocess.check_output(
+        ["ssh", "-o", "BatchMode=yes", "qnxuser@192.168.122.158", "sudo -n cat /dev/clawx"],
+        timeout=5,
+    )
+    if json.loads(status)["event_id"] != 0:
+        raise SystemExit("A fresh dedicated daemon is required")
 
     # 2. Capture one live physical ESP8266 DHT22 UDP packet on 0.0.0.0:41234
     esp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    esp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     esp_sock.bind(("0.0.0.0", 41234))
     esp_sock.settimeout(8.0)
     live_esp_raw = None
@@ -101,17 +107,18 @@ def main() -> int:
     while time.monotonic() - t_wait < 8.0:
         data, addr = esp_sock.recvfrom(4096)
         obj = json.loads(data.decode("utf-8"))
-        if obj.get("peer_id") == "esp8266.office.1":
+        if (obj.get("peer_id") == "esp8266.office.1" and obj.get("quality") == "ok"
+                and "temp_c" in obj.get("readings", {}) and valid_mac(data, esp_sec)):
             live_esp_raw = obj
             live_esp_addr = addr
-            if obj.get("quality") == "ok" and "temp_c" in obj.get("readings", {}):
-                break
+            live_frame = data
             break
     esp_sock.close()
     assert live_esp_raw is not None, "Did not receive live UDP frame from physical ESP8266 DHT22 (192.168.1.78)"
     live_esp_hum = live_esp_raw.get("readings", {}).get("humidity_pct", 41.0)
 
-    # 3. Open physical Office Buoy (/dev/ttyUSB0) without resetting, wait for boot if resetting, and disconnect OpenClaw Gateway
+    # Serial ACK injection does not require a gateway disconnect.
+    import serial
     ser = serial.Serial()
     ser.port = "/dev/ttyUSB0"
     ser.baudrate = 115200
@@ -128,16 +135,11 @@ def main() -> int:
             buf_b += c
             if b"OpenClaw gateway handshake complete" in buf_b or (b"QNX LAN bridge listening" in buf_b and time.time() - t0_b > 4.5):
                 break
-    ser.write(b"\r\ngateway disconnect\r\n")
-    ser.flush()
-    time.sleep(0.8)
-    while ser.read(512):
-        pass
+    ser.reset_input_buffer()
 
     # 4. Start bidirectional UDP relay on deba:41235 <-> QNX 192.168.122.158:41235 & Buoy 192.168.1.190:41236
     relay_stop = False
     relay_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    relay_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     relay_sock.bind(("0.0.0.0", 41235))
     relay_sock.settimeout(0.1)
 
@@ -150,12 +152,12 @@ def main() -> int:
                 data, addr = relay_sock.recvfrom(4096)
                 ts_ms = time.monotonic() * 1000.0
                 obj = json.loads(data.decode("utf-8"))
-                if addr[0].startswith("192.168.122."):
+                if addr[0] == "192.168.122.158" and valid_mac(data, qnx_sec):
                     relay_sock.sendto(data, ("192.168.1.190", 41236))
                     with relay_cv:
                         relayed.append((ts_ms, "QNX->BUOY", obj))
                         relay_cv.notify_all()
-                else:
+                elif addr[0] == "192.168.1.190" and valid_mac(data, buoy_sec):
                     relay_sock.sendto(data, ("192.168.122.158", 41235))
                     with relay_cv:
                         relayed.append((ts_ms, "BUOY->QNX", obj))
@@ -180,29 +182,6 @@ def main() -> int:
                 if rem > 0:
                     relay_cv.wait(timeout=min(0.05, rem))
         return None
-
-    # 5. Start clawx_daemon_x86_64 on QNX 8.0 (192.168.122.158) with physical Buoy
-    #    and OpenClaw adapter stopped + no WAN!
-    qnx_start = (
-        "sudo slay -f clawx_daemon_x86_64 2>/dev/null || true; "
-        "sudo rm -rf /data/home/qnxuser/clawx/pxl16_gate_state && "
-        "sudo mkdir -p /data/home/qnxuser/clawx/pxl16_gate_state && "
-        f"sudo CLAWX_INDOOR_PEER='esp8266.office.1' CLAWX_INDOOR_ENTITY='room.office.dht11' "
-        f"CLAWX_INDOOR_KEY_ID='esp8266-office' CLAWX_INDOOR_SECRET='{esp_sec}' "
-        f"CLAWX_OUTDOOR_PEER='weather.downtown' CLAWX_OUTDOOR_ENTITY='outdoor.halifax.downtown' "
-        f"CLAWX_OUTDOOR_KEY_ID='test-weather-adapter' CLAWX_OUTDOOR_SECRET='{wx_sec}' "
-        f"CLAWX_BUOY_KEY_ID='test-buoy-office' CLAWX_BUOY_SECRET='{buoy_sec}' "
-        f"CLAWX_QNX_PEER='qnx.orchestrator' CLAWX_QNX_KEY_ID='test-qnx-orchestrator' CLAWX_QNX_SECRET='{qnx_sec}' "
-        "/data/home/qnxuser/clawx/daemon/build/clawx_daemon_x86_64 "
-        "--state-dir /data/home/qnxuser/clawx/pxl16_gate_state "
-        "--boot-id qnx-pxl16-gate-1 "
-        "--bind-ip 0.0.0.0 --sensor-port 41234 --buoy-port 41235 "
-        "--buoy buoy.office.1,buoy.office@192.168.122.1:41235 "
-        "--warn1-sustain-ms 0 --warn2-sustain-ms 0 --recovery-sustain-ms 0 --ack-window-ms 15000 "
-        ">/tmp/clawx_pxl16_gate.log 2>&1 </dev/null &"
-    )
-    subprocess.Popen(["ssh", "-n", "-f", "-o", "BatchMode=yes", "qnxuser@192.168.122.158", qnx_start])
-    time.sleep(1.2)
 
     qnx_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
@@ -245,7 +224,7 @@ def main() -> int:
     ).strip().splitlines()
 
     # Feed the unmodified live physical ESP8266 UDP observation first
-    qnx_udp.sendto(json.dumps(live_esp_raw, separators=(",", ":"), sort_keys=True).encode("utf-8"), ("192.168.122.158", 41234))
+    qnx_udp.sendto(live_frame, ("192.168.122.158", 41234))
     time.sleep(0.35)
     st_ambient = read_qnx_dev()
 
@@ -303,7 +282,7 @@ def main() -> int:
         ts_rcpt_ms, rcpt_pkt = got_rcpt
         phys_buoy_alert_rtt_ms.append(round(ts_rcpt_ms - t_send_ms, 2))
 
-        # Trigger local ACK on physical Buoy while OpenClaw is disconnected -> measure Buoy ack_event -> QNX sync_ack -> Buoy sync_ack receipt
+        # Trigger local ACK on physical Buoy via the serial port -> measure Buoy ack_event -> QNX sync_ack -> Buoy sync_ack receipt
         time.sleep(0.15)
         with relay_cv:
             r_ack_idx = len(relayed)
@@ -417,7 +396,6 @@ def main() -> int:
         "hardware_inventory": {
             "indoor_sensor": {
                 "board": "ESP8266EX + DHT22 (/dev/ttyUSB1)",
-                "mac": "24:4c:ab:51:c7:17",
                 "ip": live_esp_addr[0] if live_esp_addr else "192.168.1.78",
                 "peer_id": live_esp_raw["peer_id"],
                 "entity_id": live_esp_raw["entity_id"],
@@ -427,9 +405,7 @@ def main() -> int:
             },
             "office_buoy": {
                 "board": "Freenove ESP32-D0WD-V3 rev v3.1 + ILI9341/XPT2046 + AHT20 (/dev/ttyUSB0)",
-                "mac": "d8:13:2a:2e:84:28",
                 "ip": "192.168.1.190",
-                "openclaw_node": "5cce14997cf0ea779ddafb2f4a8887d26d02f248f9a665bbd5224b754650bbb9",
                 "esp_idf": "v5.4.2",
             },
         },
@@ -444,7 +420,9 @@ def main() -> int:
             "buoy_received_display_unavailable": got_buoy_unavail is not None,
             "state_after_fresh_reconnect": st_recovered["state"],
         },
-        "openclaw_stopped_and_no_wan": True,
+        "gateway_outage_verified": False,
+        "wan_outage_verified": False,
+        "ack_source": "serial",
         "all_passed": (
             len(phys_buoy_alert_rtt_ms) == 5
             and len(phys_buoy_ack_sync_rtt_ms) == 5

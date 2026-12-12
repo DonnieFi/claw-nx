@@ -85,7 +85,7 @@ export function buildViewModel({
   refMonoMs = null,
   error = null,
 }) {
-  const inc = state?.active_incident || null;
+  const inc = connected ? state?.active_incident || null : null;
   const current = connected && officeSensor(state?.indoor_sensors)?.freshness === "fresh";
   const mood = dexMoodForState(state, connected);
   const cls = formatClassification(inc ? inc.classification : state?.heat_classification);
@@ -144,7 +144,7 @@ export function buildViewModel({
     escalation: {
       agentModel: !connected || !escConfig ? "Unknown"
         : !escConfig.live_delivery ? "Simulation"
-        : escConfig.agent_model === "openclaw/bernie" && (!escConfig.discord_account || escConfig.discord_account === "bernie")
+        : escConfig.bernie_route
           ? "openclaw/bernie" : "Blocked — Bernie route required",
       haEntityId: escConfig?.ha_entity_id || "light.penny_s_lamp",
       lampLabel: formatLampLabel(escConfig?.ha_entity_id || "light.penny_s_lamp"),
@@ -412,7 +412,7 @@ export function renderFlowchartSvg(vm) {
       <text x="14" y="24" class="f-gate-title">AND NOT ACKED &lt; DEADLINE</text>
       <text x="14" y="46" class="f-gate-cond">CLOCK_MONOTONIC + SIGEV_PULSE</text>
       <text x="14" y="82" class="f-val ${isEscalated ? "f-val-crit" : isAcked ? "" : "f-val-warn"}">${escapeHtml(shortTimer)}</text>
-      <text x="14" y="106" class="f-sub">${isAcked ? "✓ TOUCH ACK CANCELLED TIMER" : isEscalated ? "▶ ESCALATION STATE" : isHot ? "TAP BUOY TO ACKNOWLEDGE" : "QNX OWNS THE DEADLINE"}</text>
+      <text x="14" y="106" class="f-sub">${!vm.connected ? "CHECK BUOY LOCALLY" : isAcked ? "✓ TOUCH ACK CANCELLED TIMER" : isEscalated ? "▶ ESCALATION STATE" : isHot ? "TAP BUOY TO ACKNOWLEDGE" : "QNX OWNS THE DEADLINE"}</text>
     </g>
 
     <!-- COL 4: LOCAL BUOY + qnx6 OUTBOX + OPENCLAW BERNIE -->

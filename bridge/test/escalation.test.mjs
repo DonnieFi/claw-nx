@@ -10,7 +10,7 @@ import { EscalationCoordinator, createEscalationFromEnv } from "../src/escalatio
 import { buildDisplayPersonalityCommand, sanitizePersonalityLine } from "../src/return_path.mjs";
 import { createAdapterServer } from "../src/server.mjs";
 import { AdapterStore } from "../src/store.mjs";
-import { KEYRING, listenLocal, loadFixture, makeEscalationCmd, postJson } from "./_helpers.mjs";
+import { EPHEMERAL_KEYS, KEYRING, listenLocal, loadFixture, makeEscalationCmd, postJson } from "./_helpers.mjs";
 
 test("mock escalations distinguish room_incident vs weather, dedupe multi-Buoy/restarts, and respect expiry/snapshots", async () => {
   const store = new AdapterStore({ keyring: KEYRING });
@@ -94,7 +94,7 @@ test("live actions require Bernie and never fall back after a gateway error", as
   try {
     for (const [agentModel, discordAccount] of [[null, null], ["openclaw/main", "bernie"],
       ["openclaw/bernie", "main"], ["openclaw/bernie", "bernie"]]) {
-      const store = new AdapterStore({ keyring: KEYRING });
+      const store = new AdapterStore({ keyring: EPHEMERAL_KEYS });
       const coord = new EscalationCoordinator({
         store, liveDelivery: true, agentModel, discordAccount,
         agentUrl: gateway.base + "/v1/chat/completions",
@@ -103,7 +103,7 @@ test("live actions require Bernie and never fall back after a gateway error", as
         openclawContext: { gatewayConfig: {}, sendDurableMessageBatch: () => calls.push("direct") },
       });
       try {
-        const cmd = makeEscalationCmd({ eventId: 1, revision: 2, issued: 40000, expires: 60000 });
+        const cmd = signMessage(makeEscalationCmd({ eventId: 1, revision: 2, issued: 40000, expires: 60000 }), EPHEMERAL_KEYS);
         const result = await coord.handleIngest(cmd, store.ingest(cmd, 41000), 41000);
         await coord.waitForPending();
         assert.equal(store.getEventHistory().at(-1).event_id, 1);
@@ -147,7 +147,7 @@ test("agentModel async delegation stays within QNX 500ms budget, persists lamp a
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "clawx-esc-"));
   const dbPath = path.join(tmpDir, "esc.sqlite");
-  const store1 = new AdapterStore({ dbPath, keyring: KEYRING });
+  const store1 = new AdapterStore({ dbPath, keyring: EPHEMERAL_KEYS, wallNowMs: () => Date.parse("2026-11-19T21:00:35Z") });
   const envCoord = createEscalationFromEnv(
     store1,
     {
@@ -163,9 +163,10 @@ test("agentModel async delegation stays within QNX 500ms budget, persists lamp a
   const api = await listenLocal(createAdapterServer({ store: store1, escalation: envCoord }));
 
   try {
-    const esc = makeEscalationCmd({ eventId: 1, revision: 2, issued: 40000, expires: 60000 });
+    const esc = signMessage(makeEscalationCmd({ eventId: 1, revision: 2, issued: 40000, expires: 60000 }), EPHEMERAL_KEYS);
     const t0 = Date.now();
-    const body = await (await postJson(`${api.base}/ingest?now_mono_ms=41000`, esc)).json();
+    assert.equal((await postJson(`${api.base}/ingest?now_mono_ms=41000`, esc)).status, 400);
+    const body = await (await postJson(`${api.base}/ingest`, esc)).json();
     assert.ok(Date.now() - t0 < 100);
     assert.equal(body.escalation.mode, "agent_async");
     await envCoord.waitForPending();
@@ -180,7 +181,7 @@ test("agentModel async delegation stays within QNX 500ms budget, persists lamp a
   }
 
   /* Restart adapter on same SQLite DB -> recovery snapshot STILL triggers agent turn_off! */
-  const store2 = new AdapterStore({ dbPath, keyring: KEYRING });
+  const store2 = new AdapterStore({ dbPath, keyring: EPHEMERAL_KEYS, wallNowMs: () => Date.parse("2026-11-19T21:00:35Z") });
   const esc2 = new EscalationCoordinator({
     store: store2,
     liveDelivery: true,
@@ -192,7 +193,7 @@ test("agentModel async delegation stays within QNX 500ms budget, persists lamp a
   try {
     const recSnap = loadFixture("snapshot_reconnect.json");
     Object.assign(recSnap, { snapshot_id: "snap-10", snapshot_seq: 10, captured_mono_ms: 42000, active_incident: { event_id: 1, revision: 2, state: "normal", classification: "none", acked: false } });
-    const clearBody = await (await postJson(`${api2.base}/ingest?now_mono_ms=42000`, signMessage(recSnap, KEYRING))).json();
+    const clearBody = await (await postJson(`${api2.base}/ingest`, signMessage(recSnap, EPHEMERAL_KEYS))).json();
     assert.equal(clearBody.escalation.cleared, true);
     await esc2.waitForPending();
     assert.equal(agentCalls.length, 2);
@@ -202,9 +203,9 @@ test("agentModel async delegation stays within QNX 500ms budget, persists lamp a
 
     /* Rebooting QNX resets boot generation so fresh event_id=1 rev=2 dispatches cleanly. */
     const b2s1 = Object.assign(loadFixture("snapshot_reconnect.json"), { qnx_boot_id: "qnx-boot-2", snapshot_id: "b2-1", snapshot_seq: 1, captured_mono_ms: 50000, active_incident: { event_id: 0, revision: 0, state: "normal", classification: "none", acked: false } });
-    await postJson(`${api2.base}/ingest?now_mono_ms=50000`, signMessage(b2s1, KEYRING));
-    const escBoot2 = makeEscalationCmd({ eventId: 1, revision: 2, issued: 52000, expires: 72000 });
-    const b2Res = await (await postJson(`${api2.base}/ingest?now_mono_ms=52000`, escBoot2)).json();
+    await postJson(`${api2.base}/ingest`, signMessage(b2s1, EPHEMERAL_KEYS));
+    const escBoot2 = signMessage(makeEscalationCmd({ eventId: 1, revision: 2, issued: 52000, expires: 72000 }), EPHEMERAL_KEYS);
+    const b2Res = await (await postJson(`${api2.base}/ingest`, escBoot2)).json();
     assert.equal(b2Res.escalation.dispatched, true);
     await esc2.waitForPending();
   } finally {
@@ -298,5 +299,26 @@ test("bounded Lobster Dex personality stays token-free by default, rejects late/
     assert.throws(() => buildDisplayPersonalityCommand({ eventId: 1, revision: 1, text: "   ", keyring: KEYRING }));
   } finally {
     store.close();
+  }
+});
+
+test("live delivery requires authenticated peers", () => {
+  const store = new AdapterStore();
+  try {
+    assert.throws(() => new EscalationCoordinator({ store, liveDelivery: true }), /keyring/);
+  } finally {
+    store.close();
+  }
+});
+
+
+test("renaming a fixture key cannot enable live delivery", () => {
+  for (const peer of Object.values(KEYRING)) {
+    const store = new AdapterStore({ keyring: { renamed: peer } });
+    try {
+      assert.throws(() => new EscalationCoordinator({ store, liveDelivery: true }), /example peer/);
+    } finally {
+      store.close();
+    }
   }
 });

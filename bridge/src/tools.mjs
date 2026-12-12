@@ -223,7 +223,7 @@ export function register(api, options = {}) {
         escalation = buildEscalation(activeStore, cfg, openclawContext);
 
         const listenPort = Number.isInteger(cfg.listenPort) ? cfg.listenPort : 8787;
-        const listenHost = cfg.listenHost || "0.0.0.0";
+        const listenHost = cfg.listenHost || "127.0.0.1";
         if (cfg.startServer !== false && listenPort >= 0) {
           server = createAdapterServer({ store: activeStore, escalation });
           await new Promise((resolve, reject) => {

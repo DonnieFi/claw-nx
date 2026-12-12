@@ -249,6 +249,9 @@ class WeatherIngressTests(unittest.TestCase):
         self.assertEqual(validator.validate_message(msg2, KEYRING), [])
         self.assertEqual(msg2["quality"], "unavailable")
         self.assertEqual(msg2["readings"], {})
+        future = {"tempf": 85, "humidity": 42, "dateutc": int((_MockAmbientHandler.now_epoch_s + 86400) * 1000)}
+        msg3, _ = agent.build_observation(future, wall_now_s=_MockAmbientHandler.now_epoch_s, mono_now_ms=12000)
+        self.assertEqual(msg3["quality"], "unavailable")
 
     def test_redirect_and_truncated_http_do_not_crash_or_leak(self) -> None:
         _MockAmbientHandler.mode = "redirect"

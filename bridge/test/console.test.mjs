@@ -41,6 +41,7 @@ test("console routes & offline hub docs serve zero-CDN HTML/CSS/JS with nosniff 
 
     /* Offline hub doc pages render server-side Markdown with zero CDN links. */
     const codelab = await (await fetch(`${srv.base}/codelab.html`)).text();
+    assert.ok(codelab.includes('href="/readiness.html"'));
     assert.doesNotMatch(codelab, /cdn\.jsdelivr\.net/);
     assert.match(codelab, /<h1>QNX 8\.0 Codelab/);
     assert.doesNotMatch(renderMarkdownToHtml("Hello </script><script>alert(1)</script>"), /<script>/i);
@@ -75,7 +76,7 @@ test("console projection distinguishes room_incident, weather, stale/missing out
     assert.equal(vmRoom.outdoor.badge.text, "[FRESH]");
     assert.equal(vmRoom.escalation.lampLabel, "PENNY'S LAMP");
     assert.equal(vmRoom.escalation.lampActive, true);
-    const route = (agent_model) => buildViewModel({ connected: true, state, escalations: { config: { live_delivery: true, agent_model } } }).escalation.agentModel;
+    const route = (agent_model) => buildViewModel({ connected: true, state, escalations: { config: { live_delivery: true, agent_model, bernie_route: agent_model === "openclaw/bernie" } } }).escalation.agentModel;
     assert.match(route("openclaw/main"), /Blocked/);
     assert.equal(route("openclaw/bernie"), "openclaw/bernie");
     assert.match(vmRoom.dexSvg, /<svg[\s\S]*HOT ROOM FAULT[\s\S]*<\/svg>/);
@@ -186,7 +187,7 @@ test("clean-host install, secrets exclusion, second-device extension, replay/out
 
     const srv1 = await listenLocal(installedServerMod.createAdapterServer({ store }));
     try {
-      for (const page of ["overview", "storyboard", "codelab", "qnx-tech", "fault-matrix"]) {
+      for (const page of ["overview", "storyboard", "codelab", "qnx-tech", "fault-matrix", "readiness"]) {
         const response = await fetch(`${srv1.base}/${page}.html`);
         assert.equal(response.status, 200, page);
         assert.match(await response.text(), /class="hub-nav"/);
@@ -234,4 +235,22 @@ test("missing, stale or Buoy-only data never proves the office rule input is nom
   }
   const vm = buildViewModel({ connected: false, state: { indoor_sensors: [buoy] } });
   assert.doesNotMatch(renderFlowchartSvg(vm) + renderSummaryRibbon(vm), /LOCAL OK|BUFFERING ON|QUEUED ON|NOMINAL|SYNCED/);
+});
+
+test("installer and uninstaller leave unrelated files alone", () => {
+  const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), "clawx-unrelated-"));
+  try {
+    const file = path.join(targetDir, "keep.txt");
+    fs.writeFileSync(file, "preserve");
+    for (const operation of [installPlugin, uninstallPlugin]) {
+      assert.throws(() => operation({ targetDir }), /unrelated directory/);
+      assert.equal(fs.readFileSync(file, "utf8"), "preserve");
+    }
+    fs.unlinkSync(file);
+    installPlugin({ targetDir });
+    installPlugin({ targetDir });
+    assert.ok(fs.existsSync(path.join(targetDir, "hub-docs/codelab-qnx-slow-fetch-vs-rule.md")));
+  } finally {
+    fs.rmSync(targetDir, { recursive: true, force: true });
+  }
 });

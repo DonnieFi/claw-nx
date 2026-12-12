@@ -21,6 +21,7 @@ const HUB_TABS = [
   { href: "/qnx-tech.html", label: "4. QNX Technologies", md: "qnx-technologies.md", title: "claw-nx — Best Use of QNX-Specific Technologies" },
   { href: "/fault-matrix.html", label: "5. 7-Scenario Fault Matrix", md: "fault-matrix-report.md", title: "claw-nx — QNX 8.0 Timing & Continuity Fault Matrix" },
   { href: "/overview.html", label: "6. Bead Progress Graph" },
+  { href: "/readiness.html", label: "7. Readiness review", md: "readiness-review.md", title: "claw-nx — Readiness review" },
 ];
 
 function renderHubNavHtml(activeHref) {
@@ -48,7 +49,8 @@ function renderInlineMarkdown(line) {
   });
   let out = withCode
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+|[^)\s]+)\)/g, (_, label, href) => {
-      const safeHref = /^javascript:/i.test(href) ? "#" : href;
+      const page = HUB_TABS.find((tab) => tab.md === href);
+      const safeHref = /^javascript:/i.test(href) ? "#" : (page?.href ?? href);
       const ext = /^https?:\/\//i.test(safeHref) ? ' target="_blank" rel="noopener"' : "";
       return `<a href="${safeHref}"${ext}>${label}</a>`;
     })
@@ -337,6 +339,9 @@ export function createAdapterServer({ store, escalation = null }) {
   const tools = new Map(createTools(store).map((t) => [t.name, t]));
 
   return http.createServer(async (req, res) => {
+    if (!store.keyring && !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)) {
+      return sendJson(res, 403, { error: "simulation_requires_loopback" });
+    }
     try {
       let url;
       try {
@@ -357,13 +362,16 @@ export function createAdapterServer({ store, escalation = null }) {
       if (req.method === "GET" && url.pathname.startsWith("/console/")) {
         return serveConsoleAsset(res, url.pathname.slice("/console/".length));
       }
-      if (req.method === "GET" && (url.pathname === "/storyboard.html" || url.pathname === "/codelab.html" || url.pathname === "/qnx-tech.html" || url.pathname === "/fault-matrix.html" || url.pathname === "/overview.html")) {
+      if (req.method === "GET" && HUB_TABS.some((tab) => tab.href === url.pathname && (tab.md || tab.href === "/overview.html"))) {
         return serveHubDocPage(res, url.pathname);
       }
       if (req.method === "GET" && url.pathname === "/health") {
         return sendJson(res, 200, { ok: true, adapter: "claw-nx-adapter", authority: "qnx" });
       }
       if (req.method === "POST" && url.pathname === "/ingest") {
+        if (escalation?.liveDelivery && nowMonoMs !== null) {
+          return sendJson(res, 400, { error: "virtual_clock_disabled_for_live_ingest" });
+        }
         const msg = await readJsonBody(req);
         const result = store.ingest(msg, nowMonoMs);
         if (escalation && (result.status === "accepted" || result.status === "reconciled")) {
@@ -387,6 +395,7 @@ export function createAdapterServer({ store, escalation = null }) {
             ? {
                 live_delivery: escalation.liveDelivery,
                 agent_model: escalation.agentModel,
+                bernie_route: escalation.hasBernieRoute(),
                 ha_entity_id: escalation.haEntityId,
                 discord_account: escalation.discordAccount,
                 lamp_active: escalation.lampActiveByEscalation,

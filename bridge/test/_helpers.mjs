@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +9,10 @@ export const BRIDGE = path.resolve(HERE, "..");
 export const REPO = path.resolve(BRIDGE, "..");
 export const VALID_DIR = path.join(REPO, "protocol/v1/fixtures/valid");
 export const KEYRING = loadKeyring(path.join(REPO, "protocol/v1/fixtures/test_keyring.json"));
+
+// Live-mode tests use process-local keys with no production permissions.
+export const EPHEMERAL_KEYS = structuredClone(KEYRING);
+for (const peer of Object.values(EPHEMERAL_KEYS)) peer.secret = randomBytes(32).toString("hex");
 
 export function loadFixture(name) {
   return JSON.parse(fs.readFileSync(path.join(VALID_DIR, name), "utf8"));

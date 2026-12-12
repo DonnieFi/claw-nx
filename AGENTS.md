@@ -1,5 +1,15 @@
 # Agent Instructions
 
+## Branch workflow
+
+For requested implementation or review work on a dedicated task branch, run the relevant
+checks, commit the scoped changes and push that branch to this repository’s existing
+`origin`. This is standing authorization for ordinary branch pushes. Honor requests for
+read-only, local-only or uncommitted work. Leave unrelated edits and other worktrees alone.
+Require explicit user direction for default-branch changes, force pushes, merges, public
+visibility changes, submissions and Dolt remote sync. This project policy takes precedence
+over the default Beads profile and the upstream QNX pack’s commit restrictions here.
+
 This project uses **bd** (beads) for issue tracking. Run `bd prime` for full workflow context.
 
 > **Architecture in one line:** Issues live in a local Dolt database
@@ -53,7 +63,11 @@ OpenClaw + QNX 8.0 for a home lab. QNX owns local device coordination, rule eval
 deadlines; OpenClaw owns language, memory and external services. QNX is not Linux — read the docs
 below before writing platform code, and prefer a command you ran over a pattern you remember.
 
-**Status (2026-12-05): Core contracts (`protocol/v1/`), pure C99 rule engine (`engine/`), QNX 8.0 QEMU runtime (`/dev/clawx` resmgr daemon `qnx/daemon/`, `qnx6` durable outbox `qnx/outbox/`, adapters `qnx/ingress/`, `qnx/buoy/`, `qnx/light/`, `qnx/weather_ingress/`, 7-scenario fault matrix `qnx/harness/`, `12/12` `x86_64`/`aarch64le` QNX SDP 8.0 builds), physical device slice (ESP8266EX + DHT22 `.4`, Office Claw Buoy `.5`, standalone `ha_local` `.15`, local slice gate `.16`), QNX bonus docs (`.22`, `.23`), live OpenClaw plugin + offline zero-CDN Control Tower Console + unified deterministic QNX → `openclaw/bernie` Discord/HA 3x red flash escalation (`bridge/`, `11/11` consolidated tests, `84.15%` line coverage; `54/54` total host suites), full physical hot-air dry run (`docs/openclaw-live-trace.md`), and storyboard (`docs/storyboard.md`, `.19`, `.27`) are implemented and verified (`25` leaf beads closed). Only the final demo video + reproducible bundle (`claw-nx-pxl.9`) and reviewed Devpost submission (`claw-nx-pxl.20`) remain open.** Do not describe planned behaviour as implemented, and do not close a bead whose acceptance criteria need a running target, finished video, or submission receipt.
+The OpenClaw adapter hosts the console. Only `openclaw/bernie` handles Discord and
+Home Assistant in the paired deployment. Keep the standalone light example out of the
+daemon. A signed display receipt is distinct from a user ACK. See
+[review evidence](docs/readiness-review.md) for the tested scope. Never claim physical
+actuation from a request alone or close a bead without its required evidence.
 
 ### Documentation map
 
@@ -86,8 +100,7 @@ Access: clone <https://github.com/qnx/qnx-agent-skills>, start the agent inside 
 reference already exists at `/mnt/adata/opt/qnx-src/agent-skills`. Do not load the whole pack at once;
 the router exists so the agent loads only the skill the task names.
 
-The pack's universal rules bind work in this repo: prove claims with command output, never patch an
-untested change, never `git push` or commit on a tree a human reviews, build natively on the target.
+Prove claims with command output. Test changes and validate QNX runtime behavior on the named target. Follow the branch workflow above for Git operations.
 
 ### Environment
 
@@ -112,6 +125,8 @@ make -C qnx/light test
 make -C qnx/outbox test
 python3 -m unittest discover -s qnx/weather_ingress -v
 npm --prefix bridge test
+npm --prefix tests/tear ci --ignore-scripts --omit=optional
+npm --prefix tests/tear test
 ```
 
 Run the host test suites above (and any QNX target checks once available) before closing a bead.

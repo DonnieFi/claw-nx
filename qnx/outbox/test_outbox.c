@@ -61,6 +61,8 @@ static void test_restart_during_warning_and_crc_corruption(void) {
     eng1.state = CLAWX_STATE_WARNING_1;
     eng1.classification = CLAWX_CLASS_ROOM_INCIDENT;
     eng1.acked = true;
+    eng1.warn1_raised_ms = 1234;
+    eng1.ack_deadline_ms = 16234;
 
     clawx_outbox_init(&ob1, dir, "qnx-boot-001", 0);
 
@@ -83,6 +85,7 @@ static void test_restart_during_warning_and_crc_corruption(void) {
     assert(eng2.event_id == 3 && eng2.revision == 2);
     assert(eng2.state == CLAWX_STATE_WARNING_1 && eng2.classification == CLAWX_CLASS_ROOM_INCIDENT);
     assert(eng2.acked);
+    assert(eng2.warn1_raised_ms == 1234 && eng2.ack_deadline_ms == 16234);
     assert(ob2.count == 1 && ob2.entries[0].seq == 1 && ob2.entries[0].durable);
     assert(ob2.next_seq == 2);
 

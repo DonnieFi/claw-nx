@@ -478,6 +478,22 @@ def main() -> int:
             t_alert_rx, _ = got_alert
             buoy_fanout_us.append(max(1.0, (t_alert_rx - t_w1) / 1000.0))
 
+            if cycle == 1:
+                now = mono_ms()
+                receipt = dict(
+                    applied_mono_ms=now, auth=dict(key_id="buoy-office", scheme="hmac-sha256"),
+                    command_id=got_alert[1]["command_id"], device_id="buoy.office.1",
+                    event_id=ev_id, kind="command_receipt", peer_id="buoy.office.1",
+                    reason="display_alert", receipt_id="matrix-applied-1", revision=st_w1["revision"],
+                    schema_version="1.0.0", sent_mono_ms=now, sent_utc=utc_iso(), stage="applied",
+                )
+                peer = ("127.0.0.1", 15511)
+                ack_tx.sendto(sign_protocol_v1(dict(receipt, receipt_id="invalid"), "wrong"), peer)
+                ack_tx.sendto(sign_protocol_v1(receipt, BUOY_SECRET), peer)
+                assert wait_for_http_ingest(0, lambda obj: obj.get("receipt_id") == "matrix-applied-1")
+                assert not wait_for_http_ingest(0, lambda obj: obj.get("receipt_id") == "invalid", timeout_s=0.1)
+                assert not read_dev_clawx()["acked"], "receipt must not acknowledge the incident"
+
             # 2) Send signed Buoy ack_event to daemon --buoy-port 15511 -> measure real Stage 3 until daemon emits sync_ack on :15520
             with buoy_cv:
                 b_ack_idx = len(buoy_rx)

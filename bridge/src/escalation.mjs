@@ -10,6 +10,38 @@
  *   is strictly rejected and cannot overwrite severity or recovery.
  */
 
+import { createHash } from "node:crypto";
+import { officeSensor } from "../console/dex.mjs";
+
+// The installed plugin has no fixture files. Match their SHA-256 fingerprints
+// even under a renamed key ID. Includes the matrix and second-device examples.
+const EXAMPLE_KEYS = new Set([
+  "7d9ad91716758197fc7ee8dee1c90f08974aa76573374043eb575d57cb22b4f9",
+  "3229b1b5eca463b1b52ddfecc5a3f0ac3c10f9f72a3d7c3189d74d3c9d8c20a6",
+  "0305a9500a8da50c42c48abad7d0a1e10ae5894565a2700030e5a8c4b5b46b13",
+  "295b84e65cf40d07bf9f7703cec3bcc483e50d25cea737932a84b0551b4d1970",
+  "f042a3f3f16f0cb1dbb4c40d9288102e7ad81d467890be3120d140ecf40b599a",
+  "dd906f6f0e1cb754ca37d8b31516183d9dfeebca0a0e4c93e3351425fc2b1b8f",
+  "dfa5857d8eee1beb279591d98a4ce8d68e19336765c833bd135e96a56b772c45",
+  "e437d956586702be6696ef2068eca8eb5969c8f76137df556caab85a4ed69070",
+  "e9aef02f5a020aa9005bc4b0d9d8fd5ba9decae03baaa5e634ae66885ae5c6dd",
+  "72b8d589cc13984ae2da6ec1099346f70c61c06e84d28c8bbcacdadefc932a05",
+  "c02c888d93c44dbdb2cb52c25b124a0aa9ad0f09573013169dc2d9bf00637a32",
+  "9398a4910590d3c8c2b5ff1378ec58f543828d1a66ec7dc4bc189b315953a744",
+  "65e49bf0586bd7bc91d2e0c0b56268f45305f718f6fe805cf7131026434a0200",
+]);
+
+function requireLiveKeys(keyring) {
+  const peers = Object.values(keyring ?? {});
+  if (!peers.length) throw new Error("Live Bernie delivery requires a peer keyring");
+  for (const peer of peers) {
+    if (typeof peer?.secret !== "string" || !peer.secret.trim() ||
+        EXAMPLE_KEYS.has(createHash("sha256").update(peer.secret).digest("hex"))) {
+      throw new Error("Replace all missing or example peer secrets before enabling live delivery");
+    }
+  }
+}
+
 const BERNIE = "openclaw/bernie";
 
 const LOCAL_DEX_DEFAULTS = {
@@ -151,6 +183,7 @@ export class EscalationCoordinator {
   } = {}) {
     this.store = store;
     this.liveDelivery = Boolean(liveDelivery);
+    if (this.liveDelivery) requireLiveKeys(store?.keyring);
     this.discordTarget = discordTarget || null;
     this.discordAccount = discordAccount || null;
     this.haBaseUrl = haBaseUrl ? haBaseUrl.replace(/\/+$/, "") : null;
@@ -424,7 +457,8 @@ export class EscalationCoordinator {
     }
 
     const classification = msg.params?.classification || active.classification || "unknown";
-    const indoorTempC = state.indoor_sensors?.[0]?.readings?.temp_c ?? null;
+    const sensor = officeSensor(state.indoor_sensors);
+    const indoorTempC = sensor?.freshness === "fresh" ? sensor.readings?.temp_c : null;
     const outdoorTempC =
       state.outdoor_context?.status === "fresh" ? (state.outdoor_context?.readings?.temp_c ?? null) : null;
 

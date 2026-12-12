@@ -527,7 +527,7 @@ static int on_inbox_pulse(message_context_t *ctp, int code, unsigned flags, void
         if (batch[i].kind == IN_KIND_OBS) {
             clawx_ingress_apply_obs(&ctx->eng, &batch[i].obs, now_ms, &out);
         } else if (batch[i].kind == IN_KIND_BUOY_ACK) {
-            clawx_on_ack(&ctx->eng, batch[i].ack_event_id, batch[i].ack_revision, now_ms, &out);
+            clawx_on_ack(&ctx->eng, batch[i].ack_event_id, batch[i].ack_revision, batch[i].rx_mono_ms, &out);
         } else if (batch[i].kind == IN_KIND_PERSONALITY) {
             char now_utc[32];
             char log_msg[256];
@@ -845,8 +845,11 @@ static void *net_ingress_thread(void *arg) {
                 clawx_buoy_inbound_t in;
                 inbound_item_t item;
                 memset(&item, 0, sizeof(item));
-                if (clawx_buoy_parse_inbound(&ctx->buoy_hub, pkt, (size_t)n, &in) == CLAWX_BUOY_OK &&
-                    in.kind == CLAWX_BUOY_MSG_ACK) {
+                const bool valid = clawx_buoy_parse_inbound(&ctx->buoy_hub, pkt, (size_t)n, &in) == CLAWX_BUOY_OK;
+                if (valid && in.kind == CLAWX_BUOY_MSG_RECEIPT) {
+                    /* A display receipt is evidence for the console, never a human ACK. */
+                    enqueue_telemetry_frame(ctx, pkt, (size_t)n, 0);
+                } else if (valid && in.kind == CLAWX_BUOY_MSG_ACK) {
                     item.kind = IN_KIND_BUOY_ACK;
                     item.urgent = true;
                     item.ack_event_id = in.event_id;
@@ -1073,14 +1076,17 @@ static void *selftest_driver_thread(void *arg) {
 
 static void rearm_restored_timers(daemon_ctx_t *ctx) {
     uint64_t now_ms = mono_now_ms();
-    if (ctx->eng.state == CLAWX_STATE_WARNING_1 ||
-        ctx->eng.state == CLAWX_STATE_WARNING_1_ESCALATED) {
+    if (ctx->eng.state != CLAWX_STATE_WARNING_1 && ctx->eng.state != CLAWX_STATE_WARNING_1_ESCALATED) return;
+    /* Legacy checkpoints and a reset monotonic clock have no reusable time base. */
+    if (!ctx->eng.ack_deadline_ms || ctx->eng.warn1_raised_ms > now_ms) {
         ctx->eng.warn1_raised_ms = now_ms;
+        ctx->eng.ack_deadline_ms = now_ms + ctx->eng.cfg.ack_window_ms;
+    }
+    if (ctx->eng.cfg.warn2_persist_ms) {
         arm_engine_timer(ctx, CLAWX_TIMER_WARN2_PERSIST, ctx->eng.event_id,
-                         now_ms + ctx->eng.cfg.warn2_persist_ms, now_ms);
+                         ctx->eng.warn1_raised_ms + ctx->eng.cfg.warn2_persist_ms, now_ms);
     }
     if (ctx->eng.state == CLAWX_STATE_WARNING_1 && !ctx->eng.acked) {
-        ctx->eng.ack_deadline_ms = now_ms + ctx->eng.cfg.ack_window_ms;
         arm_engine_timer(ctx, CLAWX_TIMER_ACK_DEADLINE, ctx->eng.event_id,
                          ctx->eng.ack_deadline_ms, now_ms);
     }

@@ -434,6 +434,7 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
     const cJSON *rev = cJSON_GetObjectItemCaseSensitive(root, "revision");
     const cJSON *issued = cJSON_GetObjectItemCaseSensitive(root, "issued_mono_ms");
     const cJSON *expires = cJSON_GetObjectItemCaseSensitive(root, "expires_mono_ms");
+    const cJSON *expires_utc = cJSON_GetObjectItemCaseSensitive(root, "expires_utc");
     const cJSON *issued_utc = cJSON_GetObjectItemCaseSensitive(root, "issued_utc");
     const cJSON *params = cJSON_GetObjectItemCaseSensitive(root, "params");
 
@@ -463,7 +464,9 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
     uint32_t event_id = (uint32_t)ev_u64;
     uint32_t revision = (uint32_t)rev_u64;
 
-    if (expires_ms <= issued_ms) {
+    if (expires_ms <= issued_ms || !cJSON_IsString(expires_utc) ||
+        strlen(expires_utc->valuestring) != 20 || strlen(issued_utc->valuestring) != 20 ||
+        strcmp(expires_utc->valuestring, issued_utc->valuestring) <= 0) {
         send_receipt(cid->valuestring, event_id, revision, "rejected", "invalid_expiry_window");
         cJSON_Delete(root);
         return;
@@ -491,15 +494,21 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
     bool duplicate = false;
     uint64_t local_now_ms = mono_now_ms();
 
+    /* Sender monotonic values only compare within one uptime. Use UTC for
+     * absolute expiry once the board has a wall clock, never a silence heuristic. */
+    if (time(NULL) > 1700000000) {
+        char now_utc[32];
+        format_utc_iso(now_utc, sizeof(now_utc), local_now_ms);
+        if (strcmp(now_utc, expires_utc->valuestring) >= 0) {
+            send_receipt(cid->valuestring, event_id, revision, "rejected", "expired");
+            cJSON_Delete(root);
+            return;
+        }
+    }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    /* Detect a genuine QNX reboot (sender monotonic clock reset + newer UTC or >10s local gap),
-     * preventing delayed pre-clear replays from resurrecting cleared incidents. */
-    bool qnx_rebooted = (event_id <= 1 && revision == 1 &&
-                         s_state.last_issued_mono_ms > 0 &&
-                         issued_ms < s_state.last_issued_mono_ms &&
-                         (strcmp(issued_utc->valuestring, s_state.last_issued_utc) > 0 ||
-                          (local_now_ms > s_state.last_rx_local_mono_ms &&
-                           (local_now_ms - s_state.last_rx_local_mono_ms) > 10000ULL)));
+    bool qnx_rebooted = event_id <= 1 && revision == 1 &&
+                        issued_ms < s_state.last_issued_mono_ms &&
+                        strcmp(issued_utc->valuestring, s_state.last_issued_utc) > 0;
     if (qnx_rebooted) {
         memset(s_idem_keys, 0, sizeof(s_idem_keys));
         s_idem_next = 0;
@@ -514,14 +523,14 @@ static void handle_qnx_packet(const char *pkt, size_t len) {
                                  revision >= s_state.revision &&
                                  issued_ms >= s_state.last_issued_mono_ms);
 
-    if (!idle_state_change && !restore_from_unavail && idem_seen_or_record(idem->valuestring)) {
-        duplicate = true;
-    } else if (!qnx_rebooted &&
+    if (!qnx_rebooted &&
                (event_id < s_state.event_id ||
                 (event_id == s_state.event_id && revision < s_state.revision) ||
                 (event_id == s_state.event_id && revision == s_state.revision &&
                  s_state.last_issued_mono_ms > 0 && issued_ms < s_state.last_issued_mono_ms))) {
         stale = true;
+    } else if (!idle_state_change && !restore_from_unavail && idem_seen_or_record(idem->valuestring)) {
+        duplicate = true;
     } else {
         bool same_event = (!qnx_rebooted && event_id == s_state.event_id);
         memset(&next_state, 0, sizeof(next_state));

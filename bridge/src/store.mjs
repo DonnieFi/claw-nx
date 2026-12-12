@@ -344,7 +344,7 @@ export class AdapterStore {
     const expired =
       nowMonoMs !== null
         ? nowMonoMs > msg.expires_mono_ms
-        : Number.isFinite(parsedExpUtc) && receivedEpochMs > parsedExpUtc;
+        : !Number.isFinite(parsedExpUtc) || receivedEpochMs > parsedExpUtc;
 
     return this._tx(() => {
       const bootGen = this._getMeta("qnx_boot_gen") || "0";
@@ -368,6 +368,12 @@ export class AdapterStore {
         return { status: "recorded_expired", expired: true };
       }
 
+      // A reconnect can report recovery before we have ever seen the incident.
+      // Preserve the per-boot floor independently of the bounded history table.
+      const recovered = Number(this._getMeta("recovered_through") || 0);
+      if (recovered > 0 && msg.event_id <= recovered) {
+        return { status: "ignored", reason: "recovered_incident" };
+      }
       const isEscalationAction = typeof msg.action === "string" && msg.action.startsWith("escalate");
       if (msg.action === "display_alert" || isEscalationAction || msg.action === "clear_alert") {
         const existing = this.db.prepare("SELECT revision, acked FROM incidents WHERE event_id = ?").get(msg.event_id);
@@ -426,7 +432,7 @@ export class AdapterStore {
 
   _ingestReceipt(msg) {
     const inserted = this._insertEvent({
-      dedupeKey: `rcpt:${msg.receipt_id}`,
+      dedupeKey: `rcpt:${msg.device_id}:${msg.receipt_id}`,
       kind: msg.kind,
       entityId: msg.device_id,
       eventId: msg.event_id,
@@ -477,6 +483,9 @@ export class AdapterStore {
         return { status: "ignored", reason: "duplicate_or_older_snapshot" };
       }
       const bootChanged = Boolean(prevBoot && prevBoot !== msg.qnx_boot_id);
+      if (bootChanged && this._getMeta(`retired_boot:${msg.qnx_boot_id}`)) {
+        return { status: "ignored", reason: "retired_boot" };
+      }
 
       this._setMeta("qnx_boot_id", msg.qnx_boot_id);
       this._setMeta("snapshot_seq", msg.snapshot_seq);
@@ -497,6 +506,8 @@ export class AdapterStore {
       if (bootChanged) {
         /* A new QNX boot resets event_id/revision numbering; advance boot generation and clear
          * prior-boot incident rows so an old revision cannot shadow a fresh boot's event_id=1. */
+        this._setMeta(`retired_boot:${prevBoot}`, "1");
+        this._setMeta("recovered_through", 0);
         const nextGen = Number(this._getMeta("qnx_boot_gen") || "0") + 1;
         this._setMeta("qnx_boot_gen", nextGen);
         this.db.prepare("DELETE FROM incidents").run();
@@ -505,6 +516,10 @@ export class AdapterStore {
 
       const inc = msg.active_incident;
       if (!inc || inc.state === "normal" || !(typeof inc.event_id === "number" && inc.event_id > 0)) {
+        const previous = Number(this._getMeta("recovered_through") || 0);
+        const active = this.db.prepare("SELECT MAX(event_id) AS id FROM incidents").get();
+        this._setMeta("recovered_through", Math.max(previous, active.id || 0,
+          Number.isSafeInteger(inc?.event_id) ? inc.event_id : 0));
         /* Recovery snapshot clears any previously active incident projection. */
         this.db
           .prepare("UPDATE incidents SET state = 'normal', classification = 'none', ack_deadline_mono_ms = NULL, ack_deadline_epoch_ms = NULL, updated_mono_ms = ?, updated_utc = ? WHERE state != 'normal'")

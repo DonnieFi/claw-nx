@@ -477,7 +477,6 @@ void clawx_on_outdoor_obs(clawx_engine_t *eng, const clawx_obs_t *obs, uint64_t 
 
 void clawx_on_ack(clawx_engine_t *eng, uint32_t event_id, uint32_t revision, uint64_t now_ms, clawx_output_t *out) {
     clawx_action_t a;
-    (void)now_ms;
     output_reset(out);
     if (!eng) {
         return;
@@ -487,7 +486,8 @@ void clawx_on_ack(clawx_engine_t *eng, uint32_t event_id, uint32_t revision, uin
         emit_drop(out, CLAWX_DROP_STALE_ACK, event_id, revision);
         return;
     }
-    if (eng->acked) {
+    /* A queued pulse can run late. Only an ACK received by the deadline may cancel it. */
+    if (eng->acked || (eng->state == CLAWX_STATE_WARNING_1 && now_ms > eng->ack_deadline_ms)) {
         emit_drop(out, CLAWX_DROP_STALE_ACK, event_id, revision);
         return;
     }

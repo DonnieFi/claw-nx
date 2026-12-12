@@ -19,18 +19,26 @@ Create a **local, non-tracked** peer keyring outside the repository (start from 
 ```json
 {
   "plugins": {
-    "claw-nx-adapter": {
-      "path": "~/.openclaw/plugins/claw-nx-adapter",
-      "config": {
-        "dbPath": "~/.local/share/claw-nx/adapter.sqlite",
-        "keyringPath": "~/.config/claw-nx/keyring.secrets.json",
-        "listenHost": "127.0.0.1",
-        "listenPort": 8787
+    "load": { "paths": ["~/.openclaw/plugins/claw-nx-adapter"] },
+    "entries": {
+      "claw-nx-adapter": {
+        "enabled": true,
+        "config": {
+          "dbPath": "~/.local/share/claw-nx/adapter.sqlite",
+          "keyringPath": "~/.config/claw-nx/keyring.secrets.json",
+          "listenHost": "127.0.0.1",
+          "listenPort": 8787,
+          "escalation": { "liveDelivery": false, "enableGeneration": false }
+        }
       }
     }
   }
 }
 ```
+
+Create the database parent directory first. Merge these settings into your existing configuration and run `openclaw config validate`. For a guest, use an SSH reverse tunnel to the loopback listener. Restrict access to the console and its read APIs. A peer keyring authenticates incoming frames only.
+
+For live delivery, configure `escalation.agentModel` as `openclaw/bernie`, `discordAccount` as `bernie`, and the intended Discord target and lamp before enabling `liveDelivery`. Provision unique keys for each peer. Keep the sample keys for simulation only. QNX controls Buoy alerts and deadlines. The plugin hosts the console and asks Bernie to perform external actions. A request to Bernie alone cannot confirm physical flashes.
 
 ## Clean Uninstall
 

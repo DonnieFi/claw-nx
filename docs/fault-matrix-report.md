@@ -1,5 +1,7 @@
 # QNX 8.0 Timing & Continuity Fault-Matrix Report (`claw-nx-pxl.18`)
 
+For the latest QEMU runs and separate operator touch test, see [readiness review](readiness-review.md). The historical serial exercise cannot establish a gateway or WAN outage.
+
 - **Target:** `QNX qnxqemu 8.0.0 2026/06/05-16:26:03EDT x86pc x86_64` (`192.168.122.158`, 8 vCPUs, 4095 MB RAM, `/dev/hd0t179 on /data type qnx6`)
 - **Measurement Harness:** [qnx/harness/run_fault_matrix_qnx.py](../qnx/harness/run_fault_matrix_qnx.py) (executed natively on QNX 8.0 via `/system/bin/python3`)
 - **Clock Source:** `CLOCK_MONOTONIC` (`1,000,000 ns` tick resolution on QSTI `x86_64`)
@@ -71,7 +73,7 @@ Following the stage-separation discipline in [docs/qnx-guide.md](qnx-guide.md) (
 
 ## 2a. Physical Hardware Stage Latencies (`claw-nx-pxl.16`, OpenClaw Stopped, No WAN)
 
-Measured via [qnx/harness/verify_physical_slice.py](../qnx/harness/verify_physical_slice.py) against the live QNX 8.0.0 `x86_64` daemon (`192.168.122.158`, `pidin` thread priorities `14r > 10r > 9r`), physical ESP32 Office Buoy (`192.168.1.190`, `MAC d8:13:2a:2e:84:28`, ESP-IDF v5.4.2, OpenClaw Gateway disconnected), and physical Penny's lamp (Philips Hue bulb via LAN Home Assistant `ha_local` on `192.168.1.178:8123`, entity `light.penny_s_lamp`):
+Historical serial measurements used an earlier version of [qnx/harness/verify_physical_slice.py](../qnx/harness/verify_physical_slice.py) against the live QNX 8.0.0 `x86_64` daemon (`192.168.122.158`, `pidin` thread priorities `14r > 10r > 9r`), physical ESP32 Office Buoy (`192.168.1.190`, `MAC d8:13:2a:2e:84:28`, ESP-IDF v5.4.2, OpenClaw Gateway disconnected), and physical Penny's lamp (Philips Hue bulb via LAN Home Assistant `ha_local` on `192.168.1.178:8123`, entity `light.penny_s_lamp`):
 
 - **Caveats:** `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT`, `wireless_caveat=LOCAL_WIFI_UDP_IS_BEST_EFFORT_NOT_HARD_REAL_TIME`.
 
@@ -82,7 +84,7 @@ Measured via [qnx/harness/verify_physical_slice.py](../qnx/harness/verify_physic
 | **QNX 8.0 -> `ha_local` Penny's Lamp HTTP Actuation + signed `applied` receipt** (`clawx_light_adapter_x86_64` over SSH -> `192.168.1.178:8123` `POST /api/services/light/turn_on` `light.penny_s_lamp`, HTTP 200) | `5` | `130.22` | `133.26` | `142.17` | `142.17` | `134.77` |
 
 - **Physical ESP8266EX + DHT22 (`192.168.1.78`, `MAC 24:4c:ab:51:c7:17`, `/dev/ttyUSB1`) live ambient ingestion:** Live UDP frame (`seq=15`, `quality="ok"`, `temp_c=23.5°C`, `humidity_pct=45.3% RH`) ingested directly into QNX `/dev/clawx` (`state=normal`, `eval_count=1`, `eval_max_us=258 µs`); the 5 alert/ACK cycles used signed threshold-crossing observations (`28.5°C`) carrying the same `esp8266.office.1` peer identity, and physical XPT2046 touchscreen ACK (`pixel=291,133`) was verified on `192.168.1.190` in `claw-nx-pxl.5` (`event_id=106`, `rtt_ms=4038` including human touch reaction time).
-- **Physical LAN-loss continuity check (`verify_physical_slice.py`):** Indoor `quality=unavailable` packet transitioned QNX `/dev/clawx` to `state=unavailable` and fanned out `display_unavailable` to the physical Office Buoy; fresh recovery observation restored `state=normal` without inventing cooling.
+- **Injected unavailable-sensor continuity check (`verify_physical_slice.py`):** Indoor `quality=unavailable` packet transitioned QNX `/dev/clawx` to `state=unavailable` and fanned out `display_unavailable` to the physical Office Buoy; fresh recovery observation restored `state=normal` without inventing cooling.
 
 ---
 

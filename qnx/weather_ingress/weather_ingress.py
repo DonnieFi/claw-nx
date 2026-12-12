@@ -273,7 +273,7 @@ class WeatherIngressAgent:
             tempf = _finite_float(last_data.get("tempf"))
             humidity = _finite_float(last_data.get("humidity"))
             parsed_ts = _parse_obs_epoch_s(last_data)
-            if tempf is not None and humidity is not None and parsed_ts is not None:
+            if tempf is not None and humidity is not None and parsed_ts is not None and parsed_ts[0] <= now_s + 5:
                 obs_epoch_s, obs_utc = parsed_ts
                 age_ms = max(0, int((now_s - obs_epoch_s) * 1000))
                 quality = "ok"

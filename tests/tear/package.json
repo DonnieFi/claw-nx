@@ -1,0 +1,11 @@
+{
+  "name": "claw-nx-tear-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node review.mjs"
+  },
+  "devDependencies": {
+    "@anomaly/tear": "0.3.1"
+  }
+}
