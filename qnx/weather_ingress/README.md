@@ -26,5 +26,5 @@ CLAWX_WEATHER_SECRET='<shared-secret>' python3 qnx/weather_ingress/weather_ingre
 
 ## Verification status
 
-- Unit, mock-HTTP (fresh, stale, missing station, stalled timeout), and C99 UDP cross-language integration tests run on the Linux host.
-- Bead `claw-nx-pxl.21` stays `in_progress` until this ingress process runs live on the QNX 8.0 target alongside `claw-nx-pxl.13`.
+- Unit, mock-HTTP (fresh, stale, missing station, stalled timeout), and C99 UDP cross-language integration tests (`5/5`) pass on the Linux host.
+- Verified live on QNX 8.0 Python 3.14 (`os.nice(10)`) streaming signed Downtown Halifax observations directly into `clawx_daemon_x86_64`, including a 4+ hour continuous soak (`243` sequential frames, `obs_fwd http=200`).

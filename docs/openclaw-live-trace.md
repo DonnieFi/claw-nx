@@ -149,3 +149,26 @@ End-to-end physical rehearsal with **zero synthetic sensor frames**: warm breath
     - **Discord `#shoptalk`:** `message_id: 1578855037151477913`
     - **Home Assistant `light.penny_s_lamp`:** `three flash calls and final ON command returned HTTP 200` (left ON after recovery with `clearLampOnRecovery: false`).
 
+---
+
+## December 13 Live Filming Dry Run & 4+ Hour Continuous Soak
+
+Pre-filming end-to-end verification and continuous soak on QNX 8.0 (`192.168.122.158`, `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT`, `wireless_caveat=LOCAL_WIFI_UDP_IS_BEST_EFFORT_NOT_HARD_REAL_TIME`) with live physical sensors, live Downtown Halifax weather, physical Office Claw Buoy, and live `openclaw/bernie` escalation.
+
+- **Unacknowledged Escalation Dry Run (`2026-12-13T20:20–20:22Z`, no Buoy touch ACK):**
+  - Trigger caveat: labeled signed `28.5°C` frames (`boot_id=sim-dryrun-1797193243`) against live Downtown Halifax outdoor reading **`4.9°C`** (`66% RH`, `status="fresh"`).
+  - QNX `/dev/clawx` transitioned `normal` -> `warning_1` (`classification="room_incident"`, `event_id=1`, `revision=1`, `eval_max_us=47 µs`), waited out the unacknowledged `15 s` `CLOCK_MONOTONIC` deadline -> `warning_1_escalated` (`revision=2`, `eval_max_us=52 µs`), and dispatched signed `escalate_upstream` to OpenClaw (`/ingest` `status=accepted`).
+  - `openclaw/bernie` completed live (`session_key=agent:bernie:claw-nx-ev1-rev2`, `run_id=chatcmpl_6326da52-d9a9-4e58-acaf-bf7f1af3a1f8`, `http_status=200`, `ok=true`):
+    - **Discord `#shoptalk`:** `message_id: 1581768161907314741`
+    - **Home Assistant `light.penny_s_lamp`:** `HTTP 200 for all commands` (visible flashes not independently verified programmatically)
+  - Cool recovery (`23.0°C`) returned QNX to `normal` (`revision=3`, `eval_max_us=63 µs`).
+- **Bidirectional Physical Office Buoy Round-Trip (`192.168.1.190:41236` via `:41235` relay):**
+  - `QNX->BUOY display_alert` (`ev=1 rev=1`) -> `BUOY->QNX command_receipt` (`stage=applied`, `reason=display_alert`)
+  - `QNX->BUOY clear_alert` (`ev=1 rev=2`) -> `BUOY->QNX command_receipt` (`stage=applied`, `reason=clear_alert`)
+  - Direct OpenClaw node check (`openclaw nodes invoke ... device.status`) independently returned `ok: true` (`connected: true`).
+- **4+ Hour Continuous Live Soak (`2026-12-13T20:48Z` -> `2026-12-14T00:51Z`, `boot_id=qnx-film-1797194917`):**
+  - **QNX `/dev/clawx` (`PID 3612702`):** `state="normal"`, `eval_count=3127`, `eval_max_us=112 µs`, `dropped_inbound=0`, `dropped_outbound=0`, `stale_pulse_drops=0`.
+  - **Physical ESP8266EX + DHT22 (`room.office.dht11`):** `fresh` (`3.6 s` age), `23.6°C`, `38% RH`, `seq=22384` (`obs_fwd http=200`).
+  - **Physical Office Buoy AHT20 (`buoy.office`):** `fresh` (`11 s` age), `25.9°C`, `30.5% RH`, `seq=17200` (`obs_fwd http=200`).
+  - **Live Downtown Halifax Weather (`outdoor.halifax.downtown`):** `fresh` (`100.7 s` age), `1.6°C`, `84% RH`, `seq=243` (`obs_fwd http=200`).
+

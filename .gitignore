@@ -123,5 +123,8 @@ firmware/claw-buoy-qnx/private_buoy_config.h
 # Agent session memory (kept local; durable facts live in beads)
 /memory/
 
+# Local OpenClaw runtime/compile cache
+.openclaw/
+
 # vendor installers
 *.run

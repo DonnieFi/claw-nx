@@ -36,4 +36,4 @@ CLAWX_QNX_SECRET=... \
   --adapter-ip 192.168.1.10 --adapter-port 8787
 ```
 
-*(Note: VM measurements carry `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT`. Bead `claw-nx-pxl.13` stays open until `--selftest` and live target metrics are captured on the booted QNX 8.0 guest.)*
+*(Note: Verified live on QNX 8.0 x86_64 QEMU (`--selftest`, `pidin` `14r > 10r > 9r`, `0.827 ms` loopback alert+ACK under blocked HTTP in `scripts/qnx-rehearsal.sh`, and `3,127`-eval 4+ hr continuous live soak with `0` drops). All VM measurements carry `target_caveat=QEMU_VM_HOST_SCHEDULING_NOT_BARE_METAL_RT`.)*
